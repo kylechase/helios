@@ -1,0 +1,22 @@
+# Offline AMD IRON / mlir-aie v1.4.5 + llvm-aie (Peano) kernel compiler image for Strix Halo (npu2).
+# Runs on CPU only to compile .xclbin + .insts.bin artifacts into /opt/helios/npu_kernels/build.
+
+FROM helios:main
+
+RUN apt-get update && apt-get install -y --no-install-recommends make cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/iron-venv \
+    && /opt/iron-venv/bin/pip install --upgrade pip \
+    && /opt/iron-venv/bin/pip install numpy ml_dtypes \
+    && /opt/iron-venv/bin/pip install mlir-aie==1.4.5 \
+         -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/v1.4.5 \
+    && /opt/iron-venv/bin/pip install llvm-aie \
+         -f https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly
+
+RUN git clone --depth 1 --branch v1.4.5 https://github.com/Xilinx/mlir-aie.git /opt/mlir-aie \
+    && /opt/iron-venv/bin/pip install -r /opt/mlir-aie/python/requirements_extras.txt || true
+
+ENV PATH="/opt/iron-venv/bin:${PATH}"
+ENV MLIR_AIE_DIR="/opt/mlir-aie"
+ENTRYPOINT ["/bin/bash"]

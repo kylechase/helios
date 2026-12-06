@@ -1,0 +1,1965 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "server.hpp"
+#include "ple_cache.hpp"
+#include "moe_cache.hpp"
+#include "prefix_disk_cache.hpp"
+#include "speculative_policy.hpp"
+#include "json_schema_constraint.hpp"
+#include "sampling_utils.hpp"
+#include "lora.hpp"
+
+namespace fs = std::filesystem;
+
+static void write_text(const fs::path& p, const std::string& s) {
+    fs::create_directories(p.parent_path());
+    std::ofstream f(p);
+    assert(f.is_open());
+    f << s;
+}
+
+static std::string http_exchange(int port, const std::string& method, const std::string& path,
+                                 const std::string& body, const std::string& content_type = "application/json") {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(uint16_t(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    assert(rc == 0);
+
+    std::ostringstream req;
+    req << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    std::string raw = req.str();
+    ssize_t wr = ::send(fd, raw.data(), raw.size(), 0);
+    assert(wr == ssize_t(raw.size()));
+
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, size_t(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+static void test_fabric_guard() {
+    fs::path tmp = fs::temp_directory_path() / "helios_npu_test_sysfs";
+    fs::remove_all(tmp);
+    fs::path dev = tmp / "card1" / "device";
+
+    const std::string fclk_locked =
+        "0: 400Mhz \n"
+        "1: 1000Mhz \n"
+        "7: 2000Mhz *\n";
+    write_text(dev / "power_dpm_force_performance_level", "manual\n");
+    write_text(dev / "pp_dpm_fclk", fclk_locked);
+
+    auto st1 = halo::npu::FabricGuard::inspect({tmp.string()});
+    assert(st1.found);
+    assert(st1.locked);
+    assert(st1.active_level == 7 && st1.active_mhz == 2000);
+    assert(st1.max_level == 7 && st1.max_mhz == 2000);
+
+    // Unlocked case: auto + 1000Mhz active
+    write_text(dev / "power_dpm_force_performance_level", "auto\n");
+    write_text(dev / "pp_dpm_fclk", "0: 400Mhz \n1: 1000Mhz *\n7: 2000Mhz \n");
+    auto st2 = halo::npu::FabricGuard::inspect({tmp.string()});
+    assert(st2.found);
+    assert(!st2.locked);
+    assert(st2.active_level == 1 && st2.max_level == 7);
+
+    // Auto-pin attempt writes "manual\n" and "7\n"
+    auto st3 = halo::npu::FabricGuard::ensure_locked(true, {tmp.string()});
+    (void)st3;
+    std::string written_mode, written_fclk;
+    assert(halo::npu::FabricGuard::read_file_text((dev / "power_dpm_force_performance_level").string(), written_mode));
+    assert(halo::npu::FabricGuard::read_file_text((dev / "pp_dpm_fclk").string(), written_fclk));
+    assert(halo::npu::FabricGuard::trim(written_mode) == "manual");
+    assert(halo::npu::FabricGuard::trim(written_fclk) == "7");
+
+    fs::remove_all(tmp);
+    fprintf(stderr, "[PASS] test_fabric_guard\n");
+}
+
+static void test_model_config_parser() {
+    assert(halo::npu::NpuManager::parse_model_list("").empty());
+    assert(halo::npu::NpuManager::parse_model_list("none").empty());
+    auto all = halo::npu::NpuManager::parse_model_list("all");
+    assert(all.size() == 7);
+    auto sub = halo::npu::NpuManager::parse_model_list(" qwen3-embedding-0.6b , decider-0.8b, qwen3-embedding-0.6b ");
+    assert(sub.size() == 2);
+    assert(sub[0] == "qwen3-embedding-0.6b");
+    assert(sub[1] == "decider-0.8b");
+
+    halo::npu::NpuManager bad;
+    halo::npu::NpuConfig cfg;
+    cfg.requested_models = {"nonexistent-model"};
+    cfg.allow_without_hw = true;
+    assert(!bad.init(cfg));
+    fprintf(stderr, "[PASS] test_model_config_parser\n");
+}
+
+static void test_priority_preemption_scheduler() {
+    halo::npu::NpuScheduler sched;
+    sched.start();
+
+    std::mutex log_mu;
+    std::vector<std::string> log;
+    std::atomic<bool> step0_started{false};
+    std::atomic<bool> jobs_queued{false};
+
+    int flux_step = 0;
+    auto f_flux = sched.submit_stepped(halo::npu::NpuPriority::LOW_PREEMPTIBLE, "flux2", [&]() {
+        int s = flux_step++;
+        if (s == 0) {
+            step0_started.store(true);
+            while (!jobs_queued.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        {
+            std::lock_guard<std::mutex> lk(log_mu);
+            log.push_back("flux-" + std::to_string(s));
+        }
+        return flux_step < 3;
+    });
+
+    while (!step0_started.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    // Queue NORMAL then HIGH while flux step 0 is running; HIGH must run before NORMAL, both before flux-1
+    auto f_norm = sched.submit_once(halo::npu::NpuPriority::NORMAL, "qwen35", [&]() {
+        std::lock_guard<std::mutex> lk(log_mu);
+        log.push_back("normal-chat");
+    });
+    auto f_high = sched.submit_once(halo::npu::NpuPriority::HIGH, "decider", [&]() {
+        std::lock_guard<std::mutex> lk(log_mu);
+        log.push_back("high-decider");
+    });
+    jobs_queued.store(true);
+
+    f_high.get();
+    f_norm.get();
+    f_flux.get();
+    sched.stop();
+
+    assert(log.size() == 5);
+    assert(log[0] == "flux-0");
+    assert(log[1] == "high-decider");
+    assert(log[2] == "normal-chat");
+    assert(log[3] == "flux-1");
+    assert(log[4] == "flux-2");
+    fprintf(stderr, "[PASS] test_priority_preemption_scheduler\n");
+}
+
+static void test_http_routing() {
+    halo::npu::NpuManager mgr;
+    halo::npu::NpuConfig cfg;
+    cfg.requested_models = halo::npu::NpuManager::parse_model_list(
+        "qwen3-embedding-0.6b,decider-0.8b,qwen3.5-2b,qwen3-asr-0.6b");
+    cfg.allow_without_hw = true;
+    cfg.require_fclk_lock = false;
+    assert(mgr.init(cfg, {}, {}));
+
+    std::atomic<int> gpu_calls{0};
+    halo::OpenAIServer srv;
+    srv.model_name = "helios";
+    srv.npu = &mgr;
+    srv.handler = [&](const halo::GenRequest&, std::function<void(const std::string&, const std::string&)>) {
+        gpu_calls.fetch_add(1);
+        halo::GenStats st;
+        st.content = "gpu-ok";
+        return st;
+    };
+
+    // Bind ephemeral port on loopback
+    int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(sfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(sfd, 16) == 0);
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thr([&]() {
+        while (!stop_srv.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sfd, &rfds);
+            timeval tv{0, 50000};
+            if (::select(sfd + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+                int cfd = ::accept(sfd, nullptr, nullptr);
+                if (cfd >= 0) srv.handle_client(cfd);
+            }
+        }
+        ::close(sfd);
+    });
+
+    auto r_health = http_exchange(port, "GET", "/health", "");
+    assert(r_health.find("200 OK") != std::string::npos);
+    assert(r_health.find("\"enabled\":true") != std::string::npos);
+    assert(r_health.find("\"decider-0.8b\"") != std::string::npos);
+
+    auto r_models = http_exchange(port, "GET", "/v1/models", "");
+    assert(r_models.find("200 OK") != std::string::npos);
+    assert(r_models.find("\"helios\"") != std::string::npos);
+    assert(r_models.find("\"qwen3-embedding-0.6b\"") != std::string::npos);
+    assert(r_models.find("\"flux2-klein-4b\"") == std::string::npos); // not enabled!
+
+    // Enabled NPU endpoints return structured 501 Phase 0 response
+    auto r_emb = http_exchange(port, "POST", "/v1/embeddings",
+                               "{\"model\":\"qwen3-embedding-0.6b\",\"input\":\"hello\"}");
+    assert(r_emb.find("501 Not Implemented") != std::string::npos);
+    assert(r_emb.find("\"phase\":1") != std::string::npos);
+
+    auto r_dec = http_exchange(port, "POST", "/v1/systemone",
+                               "{\"model\":\"decider-0.8b\",\"state\":\"hi\",\"questions\":{}}");
+    assert(r_dec.find("501 Not Implemented") != std::string::npos);
+    assert(r_dec.find("\"phase\":2") != std::string::npos);
+
+    // Multipart ASR model field extraction
+    std::string mp = "--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen3-asr-0.6b\r\n--BOUND--\r\n";
+    auto r_asr = http_exchange(port, "POST", "/v1/audio/transcriptions", mp, "multipart/form-data; boundary=BOUND");
+    assert(r_asr.find("501 Not Implemented") != std::string::npos);
+    assert(r_asr.find("\"phase\":3") != std::string::npos);
+
+    // Disabled NPU model returns 404 model_not_enabled
+    auto r_img = http_exchange(port, "POST", "/v1/images/generations",
+                               "{\"model\":\"flux2-klein-4b\",\"prompt\":\"a cat\"}");
+    assert(r_img.find("404 Not Found") != std::string::npos);
+    assert(r_img.find("model_not_enabled") != std::string::npos);
+
+    // Chat completions: qwen3.5-2b routes to NPU; helios routes to GPU handler
+    auto r_npu_chat = http_exchange(port, "POST", "/v1/chat/completions",
+                                    "{\"model\":\"qwen3.5-2b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_npu_chat.find("501 Not Implemented") != std::string::npos);
+    assert(gpu_calls.load() == 0);
+
+    auto r_gpu_chat = http_exchange(port, "POST", "/v1/chat/completions",
+                                    "{\"model\":\"helios\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_gpu_chat.find("200 OK") != std::string::npos);
+    assert(r_gpu_chat.find("gpu-ok") != std::string::npos);
+    assert(gpu_calls.load() == 1);
+
+    // Circuit breaker isolation: 3 consecutive NPU faults trip breaker -> NPU returns 503 while GPU stays 200 OK!
+    mgr.record_npu_fault("simulated timeout 1");
+    mgr.record_npu_fault("simulated timeout 2");
+    assert(!mgr.device.breaker.is_open());
+    mgr.record_npu_fault("simulated timeout 3");
+    assert(mgr.device.breaker.is_open());
+
+    auto r_tripped_npu = http_exchange(port, "POST", "/v1/embeddings",
+                                       "{\"model\":\"qwen3-embedding-0.6b\",\"input\":\"hello\"}");
+    assert(r_tripped_npu.find("503 Service Unavailable") != std::string::npos);
+    assert(r_tripped_npu.find("npu_circuit_open") != std::string::npos);
+
+    auto r_tripped_health = http_exchange(port, "GET", "/health", "");
+    assert(r_tripped_health.find("\"circuit_open\":true") != std::string::npos);
+
+    auto r_gpu_still_ok = http_exchange(port, "POST", "/v1/chat/completions",
+                                        "{\"model\":\"helios\",\"messages\":[{\"role\":\"user\",\"content\":\"still alive?\"}]}");
+    assert(r_gpu_still_ok.find("200 OK") != std::string::npos);
+    assert(gpu_calls.load() == 2);
+
+    mgr.device.breaker.reset();
+    assert(!mgr.device.breaker.is_open());
+
+    stop_srv.store(true);
+    srv_thr.join();
+    mgr.shutdown();
+    fprintf(stderr, "[PASS] test_http_routing\n");
+}
+
+static std::unique_ptr<halo::npu::Qwen3NpuModel> make_tiny_qwen3(bool reranker) {
+    auto m = std::make_unique<halo::npu::Qwen3NpuModel>();
+    m->cfg.n_layers = 2;
+    m->cfg.d_model = 32;
+    m->cfg.n_q_heads = 4;
+    m->cfg.n_kv_heads = 2;
+    m->cfg.head_dim = 8;
+    m->cfg.ffn_dim = 64;
+    m->cfg.max_seq = 256;
+    m->is_reranker = reranker;
+
+    // Minimal byte-level vocab covering printable ASCII + special tokens + yes/no
+    std::vector<std::string> vocab;
+    std::vector<int32_t> ttypes;
+    for (int b = 33; b <= 126; ++b) {
+        vocab.push_back(std::string(1, char(b)));
+        ttypes.push_back(1);
+    }
+    vocab.push_back("\xC4\xA0"); ttypes.push_back(1); // space byte in GPT-2 BPE
+    vocab.push_back("\xC4\x8A"); ttypes.push_back(1); // newline byte
+    vocab.push_back("<|endoftext|>"); ttypes.push_back(3);
+    vocab.push_back("<|im_start|>");  ttypes.push_back(3);
+    vocab.push_back("<|im_end|>");    ttypes.push_back(3);
+    vocab.push_back("yes");           ttypes.push_back(1);
+    vocab.push_back("no");            ttypes.push_back(1);
+    m->tokenizer.init(vocab, {}, ttypes);
+    m->cfg.vocab_size = int(vocab.size());
+    m->id_yes = int32_t(vocab.size() - 2);
+    m->id_no  = int32_t(vocab.size() - 1);
+
+    auto det_val = [](size_t idx, float scale) -> uint16_t {
+        uint64_t h = (idx * 6364136223846793005ULL + 1442695040888963407ULL) >> 33;
+        float v = (float(int(h % 2001) - 1000) / 1000.0f) * scale;
+        return halo::npu::fp32_to_bf16(v);
+    };
+
+    m->tok_embd.resize(size_t(m->cfg.vocab_size) * m->cfg.d_model);
+    for (size_t i = 0; i < m->tok_embd.size(); ++i) m->tok_embd[i] = det_val(i + 7, 0.5f);
+    m->output_norm.assign(size_t(m->cfg.d_model), 1.0f);
+
+    m->layers.resize(size_t(m->cfg.n_layers));
+    for (int l = 0; l < m->cfg.n_layers; ++l) {
+        auto& lw = m->layers[size_t(l)];
+        lw.attn_norm.assign(size_t(m->cfg.d_model), 1.0f);
+        lw.ffn_norm.assign(size_t(m->cfg.d_model), 1.0f);
+        lw.q_norm.assign(size_t(m->cfg.head_dim), 1.0f);
+        lw.k_norm.assign(size_t(m->cfg.head_dim), 1.0f);
+        auto fill_w = [&](std::vector<uint16_t>& w, int N, int K, size_t salt) {
+            w.resize(size_t(N) * K);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = det_val(i + salt + size_t(l) * 997, 0.12f);
+        };
+        int Q = m->cfg.n_q_heads * m->cfg.head_dim;
+        int KV = m->cfg.n_kv_heads * m->cfg.head_dim;
+        fill_w(lw.wq, Q, m->cfg.d_model, 101);
+        fill_w(lw.wk, KV, m->cfg.d_model, 202);
+        fill_w(lw.wv, KV, m->cfg.d_model, 303);
+        fill_w(lw.wo, m->cfg.d_model, Q, 404);
+        fill_w(lw.wgate, m->cfg.ffn_dim, m->cfg.d_model, 505);
+        fill_w(lw.wup,   m->cfg.ffn_dim, m->cfg.d_model, 606);
+        fill_w(lw.wdown, m->cfg.d_model, m->cfg.ffn_dim, 707);
+    }
+    m->loaded = true;
+    return m;
+}
+
+static void test_qwen3_embed_and_rerank() {
+    halo::npu::NpuManager mgr;
+    halo::npu::NpuConfig cfg;
+    cfg.requested_models = {"qwen3-embedding-0.6b", "qwen3-reranker-0.6b"};
+    cfg.allow_without_hw = true;
+    cfg.require_fclk_lock = false;
+    assert(mgr.init(cfg, {}, {}));
+    mgr.embed_model = make_tiny_qwen3(false);
+    mgr.rerank_model = make_tiny_qwen3(true);
+
+    // 1. Direct OpenAI /v1/embeddings execution with MRL dimensions=16 + batch of 2 inputs
+    auto re = halo::OpenAIServer::handle_npu_request(
+        mgr, "POST", "/v1/embeddings",
+        "{\"model\":\"qwen3-embedding-0.6b\",\"input\":[\"hello world\",\"different text\"],\"dimensions\":16}");
+    assert(re.status == 200);
+    halo::JsonParser jp1{re.body, 0};
+    auto j1 = jp1.parse();
+    assert(j1.at("object").str == "list");
+    assert(j1.at("data").arr.size() == 2);
+    const auto& v0 = j1.at("data").arr[0].at("embedding").arr;
+    const auto& v1 = j1.at("data").arr[1].at("embedding").arr;
+    assert(v0.size() == 16 && v1.size() == 16);
+    double n0 = 0.0, n1 = 0.0, dot = 0.0;
+    for (size_t i = 0; i < 16; ++i) {
+        n0 += v0[i].num * v0[i].num;
+        n1 += v1[i].num * v1[i].num;
+        dot += v0[i].num * v1[i].num;
+    }
+    assert(std::abs(std::sqrt(n0) - 1.0) < 1e-4);
+    assert(std::abs(std::sqrt(n1) - 1.0) < 1e-4);
+    assert(dot < 0.9999); // distinct texts produce distinct embeddings
+
+    // 2. Direct Cohere/Jina /v1/rerank execution with top_n=2 + return_documents=true
+    auto rr = halo::OpenAIServer::handle_npu_request(
+        mgr, "POST", "/v1/rerank",
+        "{\"model\":\"qwen3-reranker-0.6b\",\"query\":\"strix halo npu\","
+        "\"documents\":[\"doc A\",\"doc B\",\"doc C\"],\"top_n\":2,\"return_documents\":true}");
+    assert(rr.status == 200);
+    halo::JsonParser jp2{rr.body, 0};
+    auto j2 = jp2.parse();
+    assert(j2.at("results").arr.size() == 2);
+    double s0 = j2.at("results").arr[0].at("relevance_score").num;
+    double s1 = j2.at("results").arr[1].at("relevance_score").num;
+    assert(s0 >= s1 && s0 >= 0.0 && s0 <= 1.0 && s1 >= 0.0 && s1 <= 1.0);
+    assert(j2.at("results").arr[0].at("document").has("text"));
+
+    mgr.shutdown();
+    fprintf(stderr, "[PASS] test_qwen3_embed_and_rerank (norm=%.4f, cos=%.4f, top_rerank=%.4f)\n",
+            std::sqrt(n0), dot, s0);
+}
+
+static void test_isolated_supervisor_recovery(const char* self_exe) {
+    std::string sock = "/tmp/helios_npu_test_sup_" + std::to_string(int(getpid())) + ".sock";
+    halo::npu::NpuSupervisor sup;
+    bool ok = sup.start({self_exe, "--child-worker", sock}, {"qwen3-embedding-0.6b"}, sock);
+    assert(ok);
+    pid_t pid1 = sup.current_pid();
+    assert(pid1 > 0);
+
+    std::atomic<int> gpu_calls{0};
+    halo::OpenAIServer srv;
+    srv.model_name = "helios";
+    srv.npu_sup = &sup;
+    srv.handler = [&](const halo::GenRequest&, std::function<void(const std::string&, const std::string&)>) {
+        gpu_calls.fetch_add(1);
+        halo::GenStats st;
+        st.content = "gpu-alive";
+        return st;
+    };
+
+    int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(sfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(sfd, 16) == 0);
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thr([&]() {
+        while (!stop_srv.load()) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(sfd, &rfds);
+            timeval tv{0, 50000};
+            if (::select(sfd + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+                int cfd = ::accept(sfd, nullptr, nullptr);
+                if (cfd >= 0) srv.handle_client(cfd);
+            }
+        }
+        ::close(sfd);
+    });
+
+    // 1. Verify isolated child serves real embeddings over Unix socket
+    auto r1 = http_exchange(port, "POST", "/v1/embeddings",
+                            "{\"model\":\"qwen3-embedding-0.6b\",\"input\":\"hello\",\"dimensions\":8}");
+    assert(r1.find("200 OK") != std::string::npos);
+    assert(r1.find("\"embedding\":[") != std::string::npos);
+
+    // 2. Hard SIGKILL the NPU child (simulates fatal libxrt/driver crash!)
+    ::kill(pid1, SIGKILL);
+
+    // GPU server MUST stay 100% unaffected immediately
+    auto rgpu = http_exchange(port, "POST", "/v1/chat/completions",
+                              "{\"model\":\"helios\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}");
+    assert(rgpu.find("200 OK") != std::string::npos);
+    assert(rgpu.find("gpu-alive") != std::string::npos);
+
+    // 3. Wait for supervisor auto-restart (new PID) and verify /v1/embeddings self-healed!
+    for (int i = 0; i < 60; ++i) {
+        if (sup.restart_count.load() >= 1 && sup.is_ready()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    assert(sup.restart_count.load() >= 1);
+    assert(sup.current_pid() != pid1);
+
+    auto r2 = http_exchange(port, "POST", "/v1/embeddings",
+                            "{\"model\":\"qwen3-embedding-0.6b\",\"input\":\"recovered\",\"dimensions\":8}");
+    assert(r2.find("200 OK") != std::string::npos);
+    assert(r2.find("\"embedding\":[") != std::string::npos);
+
+    stop_srv.store(true);
+    srv_thr.join();
+    sup.stop();
+    fprintf(stderr, "[PASS] test_isolated_supervisor_recovery (old_pid=%d -> restarted=%d, gpu_calls=%d)\n",
+            int(pid1), sup.restart_count.load(), gpu_calls.load());
+}
+
+static void test_per_model_ttl_and_lazy_unload() {
+    bool ok = false;
+    auto ttls = halo::npu::NpuManager::parse_ttl_spec(
+        "default=5m,qwen3-embedding-0.6b=0,flux2-klein-4b=1s:lazy,qwen3-asr-0.6b=2h", &ok);
+    assert(ok);
+    assert(ttls["qwen3-embedding-0.6b"].ttl_sec == 0 && !ttls["qwen3-embedding-0.6b"].lazy);
+    assert(ttls["qwen3-reranker-0.6b"].ttl_sec == 300 && !ttls["qwen3-reranker-0.6b"].lazy);
+    assert(ttls["flux2-klein-4b"].ttl_sec == 1 && ttls["flux2-klein-4b"].lazy);
+    assert(ttls["qwen3-asr-0.6b"].ttl_sec == 7200 && !ttls["qwen3-asr-0.6b"].lazy);
+
+    // Live auto-unload test: pin embed (ttl=0) and set reranker ttl=1s, verify only reranker unloads!
+    halo::npu::NpuManager mgr;
+    halo::npu::NpuConfig cfg;
+    cfg.requested_models = {"qwen3-embedding-0.6b", "qwen3-reranker-0.6b"};
+    cfg.model_ttls = halo::npu::NpuManager::parse_ttl_spec("qwen3-embedding-0.6b=0,qwen3-reranker-0.6b=1s");
+    cfg.ttl_poll_ms = 50;
+    cfg.allow_without_hw = true;
+    cfg.require_fclk_lock = false;
+    assert(mgr.init(cfg, {}, {}));
+    mgr.embed_model = make_tiny_qwen3(false);
+    mgr.rerank_model = make_tiny_qwen3(true);
+    mgr.touch_model("qwen3-embedding-0.6b");
+    mgr.touch_model("qwen3-reranker-0.6b");
+    assert(mgr.is_model_loaded("qwen3-embedding-0.6b"));
+    assert(mgr.is_model_loaded("qwen3-reranker-0.6b"));
+
+    // Wait up to 2s for 1s TTL reaper to unload reranker while keeping embed pinned
+    for (int i = 0; i < 40; ++i) {
+        if (!mgr.is_model_loaded("qwen3-reranker-0.6b")) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    assert(!mgr.is_model_loaded("qwen3-reranker-0.6b"));
+    assert(mgr.is_model_loaded("qwen3-embedding-0.6b"));
+    assert(mgr.unload_count == 1);
+
+    std::string h = mgr.health_json_fragment();
+    assert(h.find("\"model_states\":{") != std::string::npos);
+    assert(h.find("\"qwen3-reranker-0.6b\":{\"loaded\":false,\"ttl_sec\":1") != std::string::npos);
+    assert(h.find("\"qwen3-embedding-0.6b\":{\"loaded\":true,\"ttl_sec\":0") != std::string::npos);
+    mgr.shutdown();
+    fprintf(stderr, "[PASS] test_per_model_ttl_and_lazy_unload\n");
+}
+
+static void test_safetensors_roundtrip() {
+    std::string path = "/tmp/halo_test_st_" + std::to_string(::getpid()) + ".safetensors";
+    std::string hdr = "{\"w_f32\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},"
+                      "\"w_bf16\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[16,20]}}";
+    uint64_t hlen = hdr.size();
+    float fvals[4] = {1.5f, -2.25f, 0.5f, 4.0f};
+    uint16_t bvals[2] = {halo::npu::f32_to_bf16_rtne(3.5f), halo::npu::f32_to_bf16_rtne(-1.25f)};
+    {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+        ofs.write(hdr.data(), std::streamsize(hdr.size()));
+        ofs.write(reinterpret_cast<const char*>(fvals), sizeof(fvals));
+        ofs.write(reinterpret_cast<const char*>(bvals), sizeof(bvals));
+    }
+    halo::npu::SafetensorsArchive ar;
+    assert(ar.load_path(path));
+    std::vector<float> rf, rb;
+    assert(ar.read_f32("w_f32", rf) && rf.size() == 4);
+    assert(std::fabs(rf[1] - (-2.25f)) < 1e-6f);
+    assert(ar.read_f32("w_bf16", rb) && rb.size() == 2);
+    assert(std::fabs(rb[0] - 3.5f) < 1e-2f && std::fabs(rb[1] - (-1.25f)) < 1e-2f);
+    ::unlink(path.c_str());
+    fprintf(stderr, "[PASS] test_safetensors_roundtrip\n");
+}
+
+static void test_asr_wav_and_mel() {
+    assert(halo::npu::Qwen3AsrNpuModel::feat_extract_out_len(100) == 13);
+    assert(halo::npu::Qwen3AsrNpuModel::feat_extract_out_len(1100) == 143);
+
+    // Build synthetic 0.5s 44.1 kHz stereo 16-bit PCM WAV with 440 Hz tone
+    const uint32_t sr = 44100, n_frames = sr / 2;
+    const uint16_t ch = 2, bits = 16;
+    const uint32_t data_bytes = n_frames * ch * (bits / 8);
+    std::vector<uint8_t> wav(44 + data_bytes, 0);
+    auto put32 = [&](size_t o, uint32_t v) { std::memcpy(wav.data() + o, &v, 4); };
+    auto put16 = [&](size_t o, uint16_t v) { std::memcpy(wav.data() + o, &v, 2); };
+    std::memcpy(wav.data() + 0, "RIFF", 4); put32(4, 36 + data_bytes);
+    std::memcpy(wav.data() + 8, "WAVEfmt ", 8); put32(16, 16);
+    put16(20, 1); put16(22, ch); put32(24, sr); put32(28, sr * ch * 2);
+    put16(32, ch * 2); put16(34, bits);
+    std::memcpy(wav.data() + 36, "data", 4); put32(40, data_bytes);
+    for (uint32_t i = 0; i < n_frames; ++i) {
+        int16_t s = int16_t(12000.0 * std::sin(2.0 * 3.141592653589793 * 440.0 * i / sr));
+        std::memcpy(wav.data() + 44 + i * 4 + 0, &s, 2);
+        std::memcpy(wav.data() + 44 + i * 4 + 2, &s, 2);
+    }
+
+    std::vector<float> pcm16k;
+    double dur = 0.0;
+    std::string err;
+    assert(halo::npu::Qwen3AsrNpuModel::decode_wav_16k(wav.data(), wav.size(), pcm16k, dur, err));
+    assert(std::fabs(dur - 0.5) < 0.01);
+    assert(pcm16k.size() >= 7990 && pcm16k.size() <= 8010);
+
+    halo::npu::Qwen3AsrNpuModel asr;
+    asr.init_tables();
+    std::vector<float> mel;
+    int T_mel = asr.compute_mel_spectrogram(pcm16k.data(), int(pcm16k.size()), mel);
+    assert(T_mel == 50 && mel.size() == size_t(128 * T_mel));
+    for (float v : mel) assert(std::isfinite(v));
+    fprintf(stderr, "[PASS] test_asr_wav_and_mel (44.1kHz stereo -> %zu @16kHz, mel=128x%d)\n", pcm16k.size(), T_mel);
+}
+
+static void test_flux2_png_and_schedule() {
+    std::vector<uint8_t> rgb(32 * 32 * 3);
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 32; ++x) {
+            rgb[(y * 32 + x) * 3 + 0] = uint8_t(x * 8);
+            rgb[(y * 32 + x) * 3 + 1] = uint8_t(y * 8);
+            rgb[(y * 32 + x) * 3 + 2] = 128;
+        }
+    }
+    auto png = halo::npu::Flux2KleinNpuModel::encode_png_rgb(rgb.data(), 32, 32);
+    const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    assert(png.size() > 64 && std::memcmp(png.data(), sig, 8) == 0);
+    std::string b64 = halo::npu::Flux2KleinNpuModel::base64_encode(png.data(), png.size());
+    assert(!b64.empty() && b64.size() % 4 == 0);
+
+    halo::npu::Flux2KleinNpuModel fm;
+    halo::npu::Flux2KleinNpuModel::GenState st;
+    fm.prepare_gen_state(st, "test", 512, 512, 4, 1, 42);
+    assert(st.sigmas.size() == 5);
+    assert(std::fabs(st.sigmas[0] - 1.0f) < 1e-5f && st.sigmas[4] == 0.0f);
+    for (size_t i = 0; i + 1 < st.sigmas.size(); ++i) assert(st.sigmas[i] > st.sigmas[i + 1]);
+    fprintf(stderr, "[PASS] test_flux2_png_and_schedule (png=%zuB, b64=%zuB)\n", png.size(), b64.size());
+}
+
+static void test_atb_bfp16ebs8_pack_and_gemm() {
+    // Test packing non-aligned [N=140, K=300] BF16 weights into 256x256? No, tile_dim=1024 (e.g. N=300, K=1200 -> 2 K-tiles!)
+    // Verify multi-K accumulation (accum=false then accum=true) + M=15 (non-multiple of 4) vs exact FP32!
+    const int M = 15, K = 1152, N = 300, T = 1024;
+    std::vector<float> A(size_t(M) * K);
+    std::vector<uint16_t> W_nk(size_t(N) * K);
+    std::vector<float> W_f32(size_t(N) * K);
+    for (size_t i = 0; i < A.size(); ++i) {
+        A[i] = float(int((i * 2654435761u) % 2001) - 1000) * 0.001f;
+    }
+    for (size_t i = 0; i < W_nk.size(); ++i) {
+        float v = float(int(((i + 31) * 2246822519u) % 2001) - 1000) * 0.001f;
+        W_nk[i] = halo::npu::fp32_to_bf16(v);
+        W_f32[i] = halo::npu::bf16_to_fp32(W_nk[i]);
+    }
+    // Pack 2 K-tiles (ki=0: k=0..1023, ki=1: k=1024..1151 padded to 1024)
+    std::vector<uint8_t> b0(size_t(T) * T * 9u / 8u);
+    std::vector<uint8_t> b1(size_t(T) * T * 9u / 8u);
+    halo::npu::pack_bfp16ebs8_atb_tile(W_nk.data(), N, K, 0, 0, T, b0.data());
+    halo::npu::pack_bfp16ebs8_atb_tile(W_nk.data(), N, K, 0, T, T, b1.data());
+
+    std::vector<float> C(size_t(M) * N, -999.0f);
+    std::vector<uint16_t> A_bf(size_t(M) * T, 0);
+
+    // K-tile 0 (accum = false)
+    for (int m = 0; m < M; ++m) halo::npu::fp32_to_bf16_vec(A.data() + size_t(m) * K, A_bf.data() + size_t(m) * T, T);
+    halo::npu::AtbCpuTileTask t0{b0.data(), C.data(), N, 0, N};
+    halo::npu::gemm_cpu_bfp16_atb_tasks(A_bf.data(), M, T, &t0, 1, false);
+
+    // K-tile 1 (accum = true, k_valid = 128)
+    std::fill(A_bf.begin(), A_bf.end(), 0);
+    for (int m = 0; m < M; ++m) halo::npu::fp32_to_bf16_vec(A.data() + size_t(m) * K + T, A_bf.data() + size_t(m) * T, K - T);
+    halo::npu::AtbCpuTileTask t1{b1.data(), C.data(), N, 0, N};
+    halo::npu::gemm_cpu_bfp16_atb_tasks(A_bf.data(), M, T, &t1, 1, true);
+
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) ref += double(A[size_t(m) * K + k]) * double(W_f32[size_t(n) * K + k]);
+            double got = double(C[size_t(m) * N + n]);
+            dot += ref * got; na += ref * ref; nb += got * got;
+        }
+    }
+    double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    assert(cos_sim > 0.9998);
+    fprintf(stderr, "[PASS] test_atb_bfp16ebs8_pack_and_gemm (M=%d K=%d N=%d cos=%.6f)\n", M, K, N, cos_sim);
+}
+
+static void test_attn_head_bf16_128() {
+    constexpr int HD = 128;
+    const int kv_base = 7, q_len = 19, kv_len = kv_base + q_len;
+    const float scale = 1.0f / std::sqrt(float(HD));
+    std::vector<float> Q(size_t(q_len) * HD), K(size_t(kv_len) * HD), V(size_t(kv_len) * HD);
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = float(int((i * 1103515245u + 12345u) % 2001) - 1000) * 0.002f;
+    for (size_t i = 0; i < K.size(); ++i) K[i] = float(int((i * 214013u + 2531011u) % 2001) - 1000) * 0.002f;
+    for (size_t i = 0; i < V.size(); ++i) V[i] = float(int((i * 1664525u + 1013904223u) % 2001) - 1000) * 0.002f;
+
+    std::vector<uint16_t> q_bf, k_bf, vp_bf;
+    std::vector<float> sc0, sc1, sc2, sc3;
+    for (bool causal : {false, true}) {
+        std::vector<float> O(size_t(q_len) * HD, 0.0f);
+        halo::npu::attn_head_bf16_128(Q.data(), HD, q_len, K.data(), V.data(), kv_len,
+                                      O.data(), HD, scale, causal, kv_base,
+                                      q_bf, k_bf, vp_bf, sc0, sc1, sc2, sc3);
+        double max_err = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+        for (int t = 0; t < q_len; ++t) {
+            int kl = causal ? (kv_base + t + 1) : kv_len;
+            std::vector<double> sc(static_cast<size_t>(kl));
+            double mx = -1e30;
+            for (int s = 0; s < kl; ++s) {
+                double d = 0.0;
+                for (int i = 0; i < HD; ++i) d += double(Q[size_t(t) * HD + i]) * double(K[size_t(s) * HD + i]);
+                sc[size_t(s)] = d * double(scale);
+                if (sc[size_t(s)] > mx) mx = sc[size_t(s)];
+            }
+            double sm = 0.0;
+            for (int s = 0; s < kl; ++s) { sc[size_t(s)] = std::exp(sc[size_t(s)] - mx); sm += sc[size_t(s)]; }
+            for (int i = 0; i < HD; ++i) {
+                double ref = 0.0;
+                for (int s = 0; s < kl; ++s) ref += (sc[size_t(s)] / sm) * double(V[size_t(s) * HD + i]);
+                double got = double(O[size_t(t) * HD + i]);
+                max_err = std::max(max_err, std::abs(ref - got));
+                dot += ref * got; na += ref * ref; nb += got * got;
+            }
+        }
+        double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+        assert(cos_sim > 0.9999 && max_err < 3e-3);
+    }
+    fprintf(stderr, "[PASS] test_attn_head_bf16_128 (causal + bidirectional exact parity)\n");
+}
+
+static void test_openai_tool_calling_format_and_parse() {
+    // 1. Parse OpenAI request with tools, tool_choice, null-content assistant tool_calls, and out-of-order tool results
+    const std::string req_json = R"JSON({
+        "model": "helios",
+        "tool_choice": "auto",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "issue_refund",
+                    "description": "Issue a refund for an order",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "order_id": {"type": "string"},
+                            "amount_usd": {"type": "number"},
+                            "dry_run": {"type": "boolean"},
+                            "zip_code": {"type": "string"},
+                            "tags": {"type": "array"}
+                        },
+                        "required": ["order_id", "amount_usd"]
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "unit": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": "Refund ORD-9012 for $42.50 and check Tokyo weather."},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_A", "type": "function", "function": {"name": "issue_refund", "arguments": "{\"order_id\":\"ORD-9012\",\"amount_usd\":42.5}"}},
+                    {"id": "call_B", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\",\"unit\":\"celsius\"}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_B", "content": "{\"temp_c\": 21}"},
+            {"role": "tool", "tool_call_id": "call_A", "content": "{\"status\": \"refunded\"}"}
+        ]
+    })JSON";
+
+    halo::JsonParser jp{req_json, 0};
+    halo::JsonVal root = jp.parse();
+    std::vector<halo::JsonVal> tools;
+    std::string tc_mode, tc_name;
+    halo::parse_tools_and_choice(root, tools, tc_mode, tc_name);
+    assert(tools.size() == 2);
+    assert(tc_mode == "auto" && tc_name.empty());
+
+    auto msgs = halo::OpenAIServer::parse_chat_messages(root.at("messages"));
+    assert(msgs.size() == 4);
+    assert(msgs[1].role == "assistant" && msgs[1].content.empty() && msgs[1].tool_calls.size() == 2);
+
+    std::string prompt = halo::format_qwen4_prompt(msgs, true, tools, tc_mode, tc_name);
+    assert(prompt.find("# Tools") != std::string::npos);
+    assert(prompt.find("<tools>\n") != std::string::npos);
+    assert(prompt.find("<function=issue_refund>") != std::string::npos);
+    assert(prompt.find("<parameter=amount_usd>\n42.5\n</parameter>") != std::string::npos);
+    // Out-of-order tool results (call_B then call_A) must be reordered to call_A then call_B!
+    size_t pos_a = prompt.find("refunded");
+    size_t pos_b = prompt.find("temp_c");
+    assert(pos_a != std::string::npos && pos_b != std::string::npos && pos_a < pos_b);
+
+    // tool_choice == "none" must NOT inject <tools>
+    std::string prompt_none = halo::format_qwen4_prompt(msgs, false, tools, "none", "");
+    assert(prompt_none.find("<tools>") == std::string::npos);
+
+    // 2. Parse Qwen4 XML parallel tool calls with schema-aware JSON typing
+    const std::string xml_out =
+        "<tool_call>\n"
+        "<function=issue_refund>\n"
+        "<parameter=order_id>\nORD-9012\n</parameter>\n"
+        "<parameter=amount_usd>\n42.5\n</parameter>\n"
+        "<parameter=dry_run>\ntrue\n</parameter>\n"
+        "<parameter=zip_code>\n01234\n</parameter>\n"
+        "<parameter=tags>\n[\"urgent\", \"vip\"]\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        "<function=get_weather>\n"
+        "<parameter=city>\nTokyo\n</parameter>\n"
+        "<parameter=unit>\ncelsius\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+    std::string cleaned;
+    auto parsed = halo::parse_qwen_tool_calls(xml_out, tools, cleaned);
+    assert(parsed.size() == 2);
+    assert(cleaned.empty());
+    assert(parsed[0].name == "issue_refund");
+    assert(parsed[1].name == "get_weather");
+
+    halo::JsonParser ap0{parsed[0].arguments, 0};
+    halo::JsonVal a0 = ap0.parse();
+    assert(a0.type == halo::JsonVal::J_OBJ);
+    assert(a0.at("order_id").type == halo::JsonVal::J_STR && a0.at("order_id").str == "ORD-9012");
+    assert(a0.at("amount_usd").type == halo::JsonVal::J_NUM && std::fabs(a0.at("amount_usd").num - 42.5) < 1e-9);
+    assert(a0.at("dry_run").type == halo::JsonVal::J_BOOL && a0.at("dry_run").b == true);
+    // Schema says string -> leading-zero digits MUST stay string!
+    assert(a0.at("zip_code").type == halo::JsonVal::J_STR && a0.at("zip_code").str == "01234");
+    assert(a0.at("tags").type == halo::JsonVal::J_ARR && a0.at("tags").arr.size() == 2);
+
+    // 3. Parse Qwen3 JSON fallback format
+    const std::string json_tc = "Checking now.\n<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"unit\":\"celsius\"}}\n</tool_call>";
+    std::string cleaned2;
+    auto parsed2 = halo::parse_qwen_tool_calls(json_tc, tools, cleaned2);
+    assert(parsed2.size() == 1 && parsed2[0].name == "get_weather" && cleaned2 == "Checking now.");
+
+    // 4. Plain content without tool_call passes through unchanged
+    std::string cleaned3;
+    auto parsed3 = halo::parse_qwen_tool_calls("Hello, 2 < 3!", tools, cleaned3);
+    assert(parsed3.empty() && cleaned3 == "Hello, 2 < 3!");
+
+    // 5. Serialized OpenAI JSON parses cleanly (both non-streaming and streaming)
+    std::string s_non = halo::serialize_tool_calls_json(parsed, false);
+    std::string s_str = halo::serialize_tool_calls_json(parsed, true);
+    halo::JsonParser sp1{s_non, 0}, sp2{s_str, 0};
+    halo::JsonVal j1 = sp1.parse(), j2 = sp2.parse();
+    assert(j1.type == halo::JsonVal::J_ARR && j1.arr.size() == 2 && !j1.arr[0].has("index"));
+    assert(j2.type == halo::JsonVal::J_ARR && j2.arr.size() == 2 && j2.arr[0].has("index") && int(j2.arr[1].at("index").num) == 1);
+
+    fprintf(stderr, "[PASS] test_openai_tool_calling_format_and_parse (XML + JSON fallback + multi-turn + schema typing)\n");
+}
+
+static void test_ttl_presets_and_memory_json() {
+    bool ok = false;
+    auto bal = halo::npu::NpuManager::parse_ttl_spec("balanced", &ok);
+    assert(ok);
+    assert(bal["qwen3-embedding-0.6b"].ttl_sec == 0 && !bal["qwen3-embedding-0.6b"].lazy);
+    assert(bal["qwen3-reranker-0.6b"].ttl_sec == 0 && !bal["qwen3-reranker-0.6b"].lazy);
+    assert(bal["decider-0.8b"].ttl_sec == 0 && !bal["decider-0.8b"].lazy);
+    assert(bal["flux2-klein-4b"].ttl_sec == 300 && bal["flux2-klein-4b"].lazy);
+    assert(bal["qwen3-asr-0.6b"].ttl_sec == 300 && bal["qwen3-asr-0.6b"].lazy);
+    assert(bal["qwen3.5-2b"].ttl_sec == 600 && bal["qwen3.5-2b"].lazy);
+
+    auto ov = halo::npu::NpuManager::parse_ttl_spec("balanced,qwen3.5-2b=0", &ok);
+    assert(ok && ov["qwen3.5-2b"].ttl_sec == 0 && !ov["qwen3.5-2b"].lazy && ov["flux2-klein-4b"].lazy);
+
+    auto agg = halo::npu::NpuManager::parse_ttl_spec("aggressive", &ok);
+    assert(ok && agg["qwen3-embedding-0.6b"].ttl_sec == 120 && agg["qwen3-embedding-0.6b"].lazy);
+
+    auto off = halo::npu::NpuManager::parse_ttl_spec("off", &ok);
+    assert(ok && off["flux2-klein-4b"].ttl_sec == 0 && !off["flux2-klein-4b"].lazy);
+
+    halo::OpenAIServer srv;
+    srv.memory_json_provider = []() { return std::string("{\"quant\":{\"profile\":\"hybrid\"}}"); };
+    std::string mj = srv.build_memory_json();
+    halo::JsonParser jp{mj, 0};
+    halo::JsonVal root = jp.parse();
+    assert(root.type == halo::JsonVal::J_OBJ);
+    assert(root.has("process") && root.at("process").has("vm_rss_mib"));
+    assert(root.has("engine") && root.at("engine").at("quant").at("profile").str == "hybrid");
+    fprintf(stderr, "[PASS] test_ttl_presets_and_memory_json (balanced/aggressive/off + /v1/memory JSON)\n");
+}
+
+static void test_ple_nvme_row_cache_parity() {
+    std::string path = "/tmp/halo_test_ple_" + std::to_string(::getpid()) + ".bin";
+    constexpr uint64_t BASE_OFF = 128; // intentionally non-4K aligned like GGUF data_offset!
+    constexpr int N_ROWS = 4096;
+    constexpr int DIM = 128;
+    constexpr size_t RB = 4 * sizeof(halo::block_q8_0); // 136 B (straddles 4K pages every ~30 rows!)
+    std::vector<uint8_t> raw(BASE_OFF + size_t(N_ROWS) * RB, 0);
+    for (int r = 0; r < N_ROWS; ++r) {
+        auto* blks = reinterpret_cast<halo::block_q8_0*>(raw.data() + BASE_OFF + size_t(r) * RB);
+        for (int b = 0; b < 4; ++b) {
+            // fp16 0.25 = 0x3400, 0.5 = 0x3800
+            blks[b].d = ((r + b) & 1) ? 0x3400u : 0x3800u;
+            for (int j = 0; j < 32; ++j) {
+                blks[b].qs[j] = int8_t(((r * 13 + b * 7 + j * 3) % 251) - 125);
+            }
+        }
+    }
+    {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(raw.data()), std::streamsize(raw.size()));
+    }
+
+    // Test both io_uring (if allowed by sandbox) AND pread fallback, plus 0-MB bypass and cached LRU hits
+    for (bool use_uring : {true, false}) {
+        for (size_t cache_mb : {size_t(0), size_t(1)}) {
+            halo::PleRowCache cache;
+            assert(cache.init(path, BASE_OFF, halo::GGML_Q8_0, DIM, cache_mb, use_uring, true));
+            // Query rows including 0, 4K-straddling rows (29, 30, 31, 60, 61), duplicates, and last EOF row N_ROWS-1!
+            std::vector<uint64_t> qrows = {0, 29, 30, 31, 60, 61, 1023, 2048, 3000, 4094, 4095, 30, 4095, 29};
+            std::vector<float> out(qrows.size() * DIM, -999.0f);
+            std::vector<halo::PleRowCache::RowReq> reqs(qrows.size());
+            for (size_t i = 0; i < qrows.size(); ++i) reqs[i] = {qrows[i], out.data() + i * DIM};
+            cache.fetch_and_dequant_batch(reqs.data(), int(reqs.size()));
+
+            // Verify bit-exact parity against direct memory dequantization!
+            for (size_t i = 0; i < qrows.size(); ++i) {
+                float ref[DIM];
+                halo::dequant_row_q8_0_host(raw.data() + BASE_OFF + qrows[i] * RB, ref, DIM);
+                for (int d = 0; d < DIM; ++d) {
+                    assert(out[i * DIM + d] == ref[d]);
+                }
+            }
+            if (cache_mb > 0) {
+                uint64_t reads_before = cache.total_nvme_reads;
+                cache.fetch_and_dequant_batch(reqs.data(), int(reqs.size()));
+                // Second identical batch must be 100% cache hits (0 new NVMe reads)!
+                assert(cache.total_nvme_reads == reads_before);
+                assert(cache.total_hits >= qrows.size());
+            }
+            cache.shutdown();
+        }
+    }
+    ::unlink(path.c_str());
+
+    // Also verify GGML_Q4_0 host dequantization
+    halo::block_q4_0 q4{};
+    q4.d = 0x3C00u; // 1.0 in fp16
+    for (int j = 0; j < 16; ++j) q4.qs[j] = uint8_t(((j & 0xF)) | (((15 - j) & 0xF) << 4));
+    float q4_out[32];
+    halo::dequant_row_q4_0_host(&q4, q4_out, 32);
+    assert(q4_out[0] == -8.0f && q4_out[8] == 0.0f && q4_out[16] == 7.0f && q4_out[31] == -8.0f);
+    fprintf(stderr, "[PASS] test_ple_nvme_row_cache_parity (4K-straddle + EOF + LRU + pread/uring + Q4_0)\n");
+}
+
+static void test_moe_nvme_lru_slab_cache() {
+    std::string path = "/tmp/halo_test_moe_" + std::to_string(::getpid()) + ".halo_moe";
+    constexpr int NL = 4;
+    constexpr int NE = 32;
+    constexpr size_t G_BYTES = 4096;
+    constexpr size_t U_BYTES = 4096;
+    constexpr size_t D_BYTES = 4096;
+    constexpr size_t BUNDLE  = G_BYTES + U_BYTES + D_BYTES; // 12288 B (3x 4K pages)
+
+    // Write a synthetic .halo_moe file with distinct deterministic bytes per (layer, expert, part)
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    halo::HaloMoeFileHeader hdr{};
+    std::memcpy(hdr.magic, halo::HALO_MOE_MAGIC, 8);
+    hdr.version = halo::HALO_MOE_VERSION;
+    hdr.n_layers = NL;
+    hdr.n_experts = NE;
+    hdr.moe_q4_mode = 3;
+    hdr.src_file_size = 12345678ULL;
+    hdr.slot_stride = BUNDLE;
+    uint64_t foff = halo::HALO_MOE_HEADER_DISK_BYTES;
+
+    auto tag_byte = [](int il, int e, int part) -> uint8_t {
+        return uint8_t(((il * 53 + e * 7 + part * 19 + 11) & 0xFF));
+    };
+
+    for (int il = 0; il < NL; ++il) {
+        auto& m = hdr.layers[il];
+        m.type_gate = m.type_up = m.type_down = halo::GGML_HALO_Q4_1_64;
+        m.gate_bytes = G_BYTES; m.up_bytes = U_BYTES; m.down_bytes = D_BYTES;
+        m.gate_off = 0; m.up_off = G_BYTES; m.down_off = G_BYTES + U_BYTES;
+        m.bundle_bytes = BUNDLE;
+        m.layer_file_off = foff;
+        std::vector<uint8_t> g(NE * G_BYTES), u(NE * U_BYTES), d(NE * D_BYTES);
+        for (int e = 0; e < NE; ++e) {
+            std::memset(g.data() + e * G_BYTES, tag_byte(il, e, 0), G_BYTES);
+            std::memset(u.data() + e * U_BYTES, tag_byte(il, e, 1), U_BYTES);
+            std::memset(d.data() + e * D_BYTES, tag_byte(il, e, 2), D_BYTES);
+        }
+        halo::MoeExpertCache::write_layer_bundles(fd, m, NE, g.data(), u.data(), d.data());
+        foff += BUNDLE * NE;
+    }
+    halo::MoeExpertCache::write_header(fd, hdr);
+    ::close(fd);
+
+    halo::HaloMoeFileHeader chk{};
+    assert(halo::MoeExpertCache::validate_cache_file(path, 12345678ULL, NL, NE, 3, chk));
+    assert(!halo::MoeExpertCache::validate_cache_file(path, 99999999ULL, NL, NE, 3, chk));
+    assert(!halo::MoeExpertCache::validate_cache_file(path, 12345678ULL, NL, NE, 0, chk));
+
+    halo::MoeExpertCache mc;
+    // Force 48-slot slab across 4x32 = 128 total experts to heavily exercise Clock-Pro/2Q eviction!
+    assert(mc.init_from_file(path, 0.5, true, true, true, -1, 48));
+    assert(mc.enabled && mc.num_slots == 48);
+
+    // 1. Warm up a decode hot set (8 experts/layer = 32 hot experts -> fits inside 48-slot slab!)
+    for (int step = 0; step < 3; ++step) {
+        for (int il = 0; il < NL; ++il) {
+            int32_t exps[8] = {0, 3, 7, 11, 15, 20, 25, 31};
+            int32_t slots[8] = {};
+            mc.resolve_experts(il, exps, 8, slots, false);
+            for (int k = 0; k < 8; ++k) {
+                int s = slots[k];
+                assert(s >= 0 && s < mc.num_slots);
+                const uint8_t* gp = mc.layer_gate_base(il) + size_t(s) * mc.slot_stride;
+                const uint8_t* up = mc.layer_up_base(il)   + size_t(s) * mc.slot_stride;
+                const uint8_t* dp = mc.layer_down_base(il) + size_t(s) * mc.slot_stride;
+                assert(gp[0] == tag_byte(il, exps[k], 0) && gp[G_BYTES - 1] == tag_byte(il, exps[k], 0));
+                assert(up[0] == tag_byte(il, exps[k], 1) && up[U_BYTES - 1] == tag_byte(il, exps[k], 1));
+                assert(dp[0] == tag_byte(il, exps[k], 2) && dp[D_BYTES - 1] == tag_byte(il, exps[k], 2));
+            }
+            mc.prefetch_next_layer(il + 1);
+        }
+    }
+    assert(mc.total_hits >= 64);
+
+    // 2. Run a full-layer prefill sweep across all 4 layers (32 experts/layer = 128 > 48 slots -> triggers evictions!)
+    for (int il = 0; il < NL; ++il) {
+        int32_t all_e[NE], slots[NE];
+        for (int e = 0; e < NE; ++e) all_e[e] = e;
+        mc.resolve_experts(il, all_e, NE, slots, /*is_prefill=*/true);
+        for (int e = 0; e < NE; ++e) {
+            int s = slots[e];
+            assert(s >= 0 && s < mc.num_slots);
+            const uint8_t* gp = mc.layer_gate_base(il) + size_t(s) * mc.slot_stride;
+            const uint8_t* dp = mc.layer_down_base(il) + size_t(s) * mc.slot_stride;
+            assert(gp[0] == tag_byte(il, e, 0) && dp[D_BYTES - 1] == tag_byte(il, e, 2));
+        }
+    }
+    assert(mc.total_evictions > 0);
+    mc.shutdown();
+    ::unlink(path.c_str());
+    fprintf(stderr, "[PASS] test_moe_nvme_lru_slab_cache (.halo_moe validate + 48/128 eviction + bit-exact + prefetch)\n");
+}
+
+static void test_npu_pool_generation_barrier_stress() {
+    halo::npu::NpuThreadPool pool(16);
+    const int sizes[] = {2, 5, 3, 256, 4, 128, 7, 64, 5, 192, 1, 16, 6, 32};
+    for (int iter = 0; iter < 1500; ++iter) {
+        int n = sizes[iter % (sizeof(sizes) / sizeof(sizes[0]))];
+        // Deliberately stack-allocated per iteration to catch any worker lagging after return!
+        int stack_buf[256];
+        int* ptr = stack_buf;
+        for (int i = 0; i < n; ++i) ptr[i] = 0;
+        pool.parallel_for(n, [&](int a, int b) {
+            for (int i = a; i < b; ++i) ptr[i] = i * 3 + iter;
+        });
+        for (int i = 0; i < n; ++i) {
+            assert(stack_buf[i] == i * 3 + iter);
+        }
+    }
+    fprintf(stderr, "[PASS] test_npu_pool_generation_barrier_stress (1500 alternating small/full iters, 16 threads)\n");
+}
+
+static void test_utf8_stream_buffering_and_json_escape() {
+    // 1. 3-byte UTF-8 em-dash (0xE2 0x80 0x94) split byte-by-byte across 3 streaming tokens
+    std::string pending;
+    pending += "hi ";
+    pending.push_back(char(0xE2));
+    assert(halo::utf8_extract_complete(pending) == "hi ");
+    assert(pending.size() == 1);
+    pending.push_back(char(0x80));
+    assert(halo::utf8_extract_complete(pending).empty());
+    assert(pending.size() == 2);
+    pending.push_back(char(0x94));
+    pending += " ok";
+    assert(halo::utf8_extract_complete(pending) == "\xE2\x80\x94 ok");
+    assert(pending.empty());
+
+    // 2. 4-byte UTF-8 emoji (0xF0 0x9F 0x9A 0x80) split 2+2
+    pending.push_back(char(0xF0));
+    pending.push_back(char(0x9F));
+    assert(halo::utf8_extract_complete(pending).empty());
+    pending.push_back(char(0x9A));
+    pending.push_back(char(0x80));
+    assert(halo::utf8_extract_complete(pending) == "\xF0\x9F\x9A\x80");
+    assert(pending.empty());
+
+    // 3. Invalid/truncated UTF-8 in json_escape replaced cleanly with U+FFFD
+    std::string bad = "A";
+    bad.push_back(char(0xE2));
+    bad += "B";
+    std::string esc = halo::json_escape(bad);
+    assert(esc == "A\xEF\xBF\xBD" "B");
+
+    // 4. Monotonic globally-unique tool call IDs
+    std::string id1 = halo::next_tool_call_id(0);
+    std::string id2 = halo::next_tool_call_id(0);
+    assert(id1 != id2 && id1.rfind("call_", 0) == 0);
+    fprintf(stderr, "[PASS] test_utf8_stream_buffering_and_json_escape (split 3B/4B UTF-8 + U+FFFD sanitize + unique tool IDs)\n");
+}
+
+static void test_prefix_slot_routing_and_reasoning_effort() {
+    // 1. Prefix-aware 2-slot routing protects large Hermes session on slot 0
+    std::vector<int32_t> hermes_100k(1000, 42);
+    std::vector<int32_t> hermes_next = hermes_100k; hermes_next.push_back(99);
+    std::vector<int32_t> tiny_other(50, 7);
+    std::vector<int32_t> tiny_other2(200, 11);
+    std::vector<int32_t> sess2(400, 88);
+    std::vector<int32_t> sess2_next = sess2; sess2_next.push_back(123);
+
+    bool active[2] = {false, false};
+    std::vector<int32_t> cached[2] = {hermes_100k, {}};
+    // Unrelated tiny request MUST go to empty slot 1, NOT evict slot 0!
+    assert(halo::select_best_free_slot(tiny_other, false, active, cached, 2) == 1);
+    // Even when slot 1 holds a 50-tok cache, another unrelated request evicts slot 1 (smaller), protecting slot 0!
+    cached[1] = tiny_other;
+    assert(halo::select_best_free_slot(tiny_other2, false, active, cached, 2) == 1);
+    // Hermes follow-up routes back to slot 0 (100% prefix hit!)
+    assert(halo::select_best_free_slot(hermes_next, false, active, cached, 2) == 0);
+    // Two big sessions coexist: each routes to its matching slot!
+    cached[1] = sess2;
+    assert(halo::select_best_free_slot(sess2_next, false, active, cached, 2) == 1);
+    assert(halo::select_best_free_slot(hermes_next, false, active, cached, 2) == 0);
+    // Busy slot 0 forces slot 1
+    active[0] = true;
+    assert(halo::select_best_free_slot(hermes_next, false, active, cached, 2) == 1);
+
+    // 2. Qwen4 native reasoning_effort normalization & prompt formatting
+    assert(halo::normalize_qwen4_reasoning_effort("off") == "off");
+    assert(halo::normalize_qwen4_reasoning_effort("none") == "off");
+    assert(halo::normalize_qwen4_reasoning_effort("minimal") == "low");
+    assert(halo::normalize_qwen4_reasoning_effort("low") == "low");
+    assert(halo::normalize_qwen4_reasoning_effort("medium") == "low");
+    assert(halo::normalize_qwen4_reasoning_effort("high") == "high");
+    assert(halo::normalize_qwen4_reasoning_effort("xhigh") == "xhigh");
+    assert(halo::normalize_qwen4_reasoning_effort("max") == "xhigh");
+
+    std::vector<halo::ChatMessage> msgs = {{"user", "What is 2+2?", "", {}, {}, ""}};
+    std::string p_low = halo::format_qwen4_prompt(msgs, true, {}, "auto", "", "low", true);
+    assert(p_low.find("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n") == 0);
+    assert(p_low.rfind("<|im_start|>assistant\n<think>") == p_low.size() - std::string("<|im_start|>assistant\n<think>").size());
+
+    std::string p_high = halo::format_qwen4_prompt(msgs, true, {}, "auto", "", "high", true);
+    assert(p_high.find("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n") == 0);
+
+    std::string p_off = halo::format_qwen4_prompt(msgs, false, {}, "auto", "", "high", true);
+    assert(p_off.find("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n") == 0);
+    assert(p_off.find("<think></think>") != std::string::npos);
+
+    // 3. HTTP server reasoning_effort parsing (default=low, per-request overrides)
+    int port = 18994;
+    halo::OpenAIServer srv;
+    srv.model_name = "helios";
+    srv.default_reasoning_effort = "low";
+    std::string last_eff;
+    bool last_think = false;
+    srv.handler = [&](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)>) {
+        last_eff = req.reasoning_effort;
+        last_think = req.enable_thinking;
+        halo::GenStats st;
+        st.content = "ok";
+        return st;
+    };
+    int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1; setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(uint16_t(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(sfd, 8) == 0);
+    std::atomic<bool> done{false};
+    std::thread thr([&]() {
+        while (!done.load()) {
+            pollfd pfd{sfd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) > 0) {
+                int cfd = ::accept(sfd, nullptr, nullptr);
+                if (cfd >= 0) srv.handle_client(cfd);
+            }
+        }
+        ::close(sfd);
+    });
+    auto r_def = http_exchange(port, "POST", "/v1/chat/completions",
+                               "{\"model\":\"helios\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_def.find("200 OK") != std::string::npos && last_eff == "low" && last_think);
+
+    auto r_hi = http_exchange(port, "POST", "/v1/chat/completions",
+                              "{\"model\":\"helios\",\"reasoning_effort\":\"high\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_hi.find("200 OK") != std::string::npos && last_eff == "high" && last_think);
+
+    auto r_xh = http_exchange(port, "POST", "/v1/chat/completions",
+                              "{\"model\":\"helios\",\"reasoning\":{\"effort\":\"xhigh\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_xh.find("200 OK") != std::string::npos && last_eff == "xhigh" && last_think);
+
+    auto r_no = http_exchange(port, "POST", "/v1/chat/completions",
+                              "{\"model\":\"helios\",\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
+    assert(r_no.find("200 OK") != std::string::npos && last_eff == "off" && !last_think);
+
+    done.store(true);
+    thr.join();
+    fprintf(stderr, "[PASS] test_prefix_slot_routing_and_reasoning_effort (dual-slot protect + Qwen4 off/low/high/xhigh)\n");
+}
+
+static void test_prefix_disk_cache_store() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/helios_test_disk_cache_" + std::to_string(::getpid());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const uint64_t fp = halo::PrefixDiskCache::compute_model_fp("Qwen4-35B-A3B.gguf", 24720000000ULL, 40, 248320, 262144);
+    std::vector<int32_t> sessA_100(100), sessA_200(200), sessB_150(150), sessC_160(160);
+    for (int i = 0; i < 100; ++i) sessA_100[size_t(i)] = 1000 + i;
+    for (int i = 0; i < 200; ++i) sessA_200[size_t(i)] = 1000 + i; // superset of sessA_100!
+    for (int i = 0; i < 150; ++i) sessB_150[size_t(i)] = 5000 + i;
+    for (int i = 0; i < 160; ++i) sessC_160[size_t(i)] = 9000 + i;
+
+    std::vector<uint8_t> payA100(4096, 0x11);
+    std::vector<uint8_t> payA200(4096, 0x22);
+    std::vector<uint8_t> payB150(4096, 0x33);
+    std::vector<uint8_t> payC160(4096, 0x44);
+
+    // 1. Save 3 checkpoints asynchronously and verify longest-prefix + mid-prompt edit fallback
+    {
+        halo::PrefixDiskCache dc;
+        assert(dc.init(dir, 1024ULL * 1024ULL, fp));
+        assert(dc.enqueue_save(sessA_100, 0, 30, 11, payA100));
+        dc.flush_writes();
+        assert(dc.enqueue_save(sessA_200, 12, 30, 11, payA200));
+        dc.flush_writes();
+        assert(dc.enqueue_save(sessB_150, 8, 30, 11, payB150));
+        dc.flush_writes();
+
+        std::vector<int32_t> qA = sessA_200; qA.push_back(777);
+        halo::PrefixDiskCache::Entry e;
+        assert(dc.find_best_prefix(qA, 0, e) && e.n_tokens == 200 && e.mtp_kv_len == 12);
+        std::vector<uint8_t> loaded;
+        assert(dc.load_payload(e, loaded) && loaded == payA200);
+
+        // Edited conversation diverging at token 120 -> falls back to mid-prompt checkpoint 100!
+        std::vector<int32_t> qA_edit = sessA_100;
+        for (int i = 0; i < 40; ++i) qA_edit.push_back(8888 + i);
+        assert(dc.find_best_prefix(qA_edit, 0, e) && e.n_tokens == 100);
+        assert(dc.load_payload(e, loaded) && loaded == payA100);
+
+        // Stray .tmp file should be cleaned on restart
+        {
+            std::ofstream ofs(dir + "/orphan.hck.tmp", std::ios::binary);
+            ofs << "partial";
+        }
+        dc.shutdown();
+    }
+
+    // 2. Restart persistence + frontier-preserving eviction (evict superseded sessA_100 before frontiers!)
+    {
+        // Budget fits 3 files (~4.9 KiB each -> 16 KiB fits 3, NOT 4!)
+        halo::PrefixDiskCache dc;
+        assert(dc.init(dir, 16000, fp));
+        assert(dc.entries.size() == 3);
+        assert(!fs::exists(dir + "/orphan.hck.tmp"));
+
+        // Add Session C -> triggers eviction of 1 file; MUST evict superseded sessA_100, keeping A_200, B_150, C_160!
+        assert(dc.enqueue_save(sessC_160, 4, 30, 11, payC160));
+        dc.flush_writes();
+        assert(dc.total_evictions >= 1);
+
+        halo::PrefixDiskCache::Entry e;
+        std::vector<int32_t> qA = sessA_200; qA.push_back(1);
+        std::vector<int32_t> qB = sessB_150; qB.push_back(1);
+        std::vector<int32_t> qC = sessC_160; qC.push_back(1);
+        std::vector<int32_t> qA_old = sessA_100; qA_old.push_back(99999);
+        assert(dc.find_best_prefix(qA, 0, e) && e.n_tokens == 200);
+        assert(dc.find_best_prefix(qB, 0, e) && e.n_tokens == 150);
+        assert(dc.find_best_prefix(qC, 0, e) && e.n_tokens == 160);
+        assert(!dc.find_best_prefix(qA_old, 0, e)); // superseded ancestor was evicted first!
+        assert(dc.stats_json().find("\"enabled\":true") != std::string::npos);
+        dc.shutdown();
+    }
+
+    fs::remove_all(dir, ec);
+    fprintf(stderr, "[PASS] test_prefix_disk_cache_store (async save + restart recovery + mid-prompt fallback + frontier LRU)\n");
+}
+
+static void test_socket_disconnect_and_cancellation() {
+    int fds[2] = {-1, -1};
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    // Open socket is connected
+    assert(!halo::socket_is_disconnected(fds[0]));
+    assert(!halo::socket_is_disconnected(fds[1]));
+    // Closing peer immediately triggers disconnect detection via poll/MSG_PEEK
+    ::close(fds[1]);
+    assert(halo::socket_is_disconnected(fds[0]));
+    ::close(fds[0]);
+    assert(halo::socket_is_disconnected(-1));
+    fprintf(stderr, "[PASS] test_socket_disconnect_and_cancellation (socketpair peer close + EOF detection)\n");
+}
+
+static void test_resume_prompt_lookup_and_adaptive_draft() {
+    halo::ResumePromptLookup lk;
+    // Build a 40-token prompt containing a repeated 20-token code block
+    std::vector<int32_t> hist;
+    for (int i = 0; i < 40; ++i) hist.push_back(100 + i);
+    lk.begin_request(hist.size());
+    lk.sync(hist);
+
+    // First step skips lookup (Gufo chat-wrapper safety rule)
+    int32_t drafts[4] = {};
+    size_t ms = halo::ResumePromptLookup::kNoResume;
+    assert(lk.propose(hist, 110, true, 4, drafts, ms) == 0);
+
+    // Greedy 4-token match inside prompt: [107, 108, 109] + cur_tok=110 -> drafts [111, 112, 113, 114]
+    hist.push_back(107); hist.push_back(108); hist.push_back(109);
+    int n = lk.propose(hist, 110, true, 4, drafts, ms);
+    assert(n == 4 && drafts[0] == 111 && drafts[1] == 112 && drafts[2] == 113 && drafts[3] == 114);
+    assert(ms == 11);
+
+    // Sampled request rejects a short 4-token match before resume is armed
+    assert(lk.propose(hist, 110, false, 4, drafts, ms) == 0);
+
+    // Arm resume window after accepting 3/4 drafts -> resume_pos = 14!
+    lk.observe(11, 4, 3);
+    assert(lk.resume_pos() == 14);
+
+    // Now even a SAMPLED request re-locks with just 4 matching tokens inside the 512-tok resume window!
+    hist.push_back(999); // edited token
+    hist.push_back(116); hist.push_back(117); hist.push_back(118);
+    n = lk.propose(hist, 119, false, 4, drafts, ms);
+    assert(n == 4 && drafts[0] == 120 && drafts[1] == 121 && drafts[2] == 122 && drafts[3] == 123);
+
+    // O(1) 4-gram suffix extension after MTP pair
+    std::vector<int32_t> h2;
+    for (int i = 0; i < 30; ++i) h2.push_back(200 + i);
+    h2.push_back(205); h2.push_back(206);
+    halo::ResumePromptLookup lk2;
+    lk2.begin_request(30);
+    int ext = lk2.propose_after_pair(h2, 207, 208, true, 3, drafts);
+    assert(ext == 3 && drafts[0] == 209 && drafts[1] == 210 && drafts[2] == 211);
+
+    // AdaptiveDraftController: probes up to d=3/4 on high full-acceptance streaks, drops to d=1 on low acceptance
+    halo::AdaptiveDraftController ctrl;
+    ctrl.reset();
+    int d_init = ctrl.choose_depth(4, false);
+    assert(d_init >= 2 && d_init <= 3);
+    for (int i = 0; i < 6; ++i) ctrl.observe(2, 2);
+    int d_high = ctrl.choose_depth(4, false);
+    assert(d_high >= 3);
+    for (int i = 0; i < 12; ++i) ctrl.observe(3, 0);
+    int d_low = ctrl.choose_depth(4, false);
+    assert(d_low == 1);
+    fprintf(stderr, "[PASS] test_resume_prompt_lookup_and_adaptive_draft (O(1) 3-gram + resume window + d=%d->%d->%d)\n",
+            d_init, d_high, d_low);
+}
+
+static void test_sys_boundary_prompt_split() {
+    std::vector<halo::ChatMessage> msgs;
+    msgs.push_back({"system", "You are Hermes, a concise coding assistant.", "", {}, {}, ""});
+    msgs.push_back({"user", "Fix main.cpp please.", "", {}, {}, ""});
+    size_t sys_b = 0;
+    std::string full = halo::format_qwen4_prompt(msgs, true, {}, "auto", "", "low", true, &sys_b);
+    assert(sys_b > 0 && sys_b < full.size());
+    std::string prefix = full.substr(0, sys_b);
+    std::string suffix = full.substr(sys_b);
+    assert(prefix.find("You are Hermes") != std::string::npos);
+    assert(prefix.find("Fix main.cpp") == std::string::npos);
+    assert(suffix.rfind("<|im_start|>user\nFix main.cpp", 0) == 0);
+    fprintf(stderr, "[PASS] test_sys_boundary_prompt_split (sys_boundary=%zu/%zu bytes)\n", sys_b, full.size());
+}
+
+static void test_json_schema_constraint_and_masking() {
+    // 1. json_object mode
+    {
+        halo::JsonSchemaState st(halo::JsonSchemaCompiled::compile_json_object());
+        assert(!st.can_stop());
+        assert(!st.can_accept("Hello"));
+        assert(st.can_accept("{\"a\":1,\"b\":[true,null,\"hi\\n\"]}"));
+        assert(st.advance("{\"a\":1,\"b\":[true,null,\"hi\\n\"]}"));
+        assert(st.can_stop());
+        assert(!st.can_accept("extra"));
+    }
+
+    // 2. Strict json_schema with properties, required, additionalProperties:false, enum, integer, nullable array, $defs/$ref
+    const std::string schema_str = R"({
+        "$defs": {
+            "Tag": {"type": "string", "minLength": 1}
+        },
+        "type": "object",
+        "properties": {
+            "city": {"type": "string"},
+            "temp": {"type": "integer"},
+            "status": {"enum": ["ok", "warn", "err"]},
+            "note": {"type": ["string", "null"]},
+            "tags": {"type": "array", "items": {"$ref": "#/$defs/Tag"}, "minItems": 1, "maxItems": 2}
+        },
+        "required": ["city", "temp", "status"],
+        "additionalProperties": false
+    })";
+    halo::JsonVal schema_v = halo::JsonParser{schema_str}.parse();
+    auto compiled = halo::JsonSchemaCompiled::compile_schema(schema_v);
+    {
+        halo::JsonSchemaState st(compiled);
+        assert(!st.can_accept("[1,2]"));
+        assert(!st.can_accept("{\"unknown\":1}"));
+        assert(!st.can_accept("{\"city\":\"Paris\"}")); // missing required temp & status
+        assert(!st.can_accept("{\"city\":\"Paris\",\"temp\":21.5,\"status\":\"ok\"}")); // float not integer!
+        assert(!st.can_accept("{\"city\":\"Paris\",\"temp\":21,\"status\":\"bad\"}")); // invalid enum!
+        assert(!st.can_accept("{\"city\":\"Paris\",\"temp\":21,\"status\":\"ok\",\"tags\":[]}")); // violates minItems=1!
+        assert(!st.can_accept("{\"city\":\"Paris\",\"temp\":21,\"status\":\"ok\",\"tags\":[\"a\",\"b\",\"c\"]}")); // violates maxItems=2!
+        assert(st.can_accept("{\"city\":\"Paris\",\"temp\":-5,\"status\":\"ok\",\"note\":null,\"tags\":[\"eu\"]}"));
+
+        // Incremental token-by-token advance
+        std::vector<std::string> pieces = {"{\"ci", "ty\":\"Par", "is\",\"te", "mp\":", "21,\"stat", "us\":\"ok\"", ",\"note\":null}"};
+        for (const auto& p : pieces) {
+            assert(st.can_accept(p));
+            assert(st.advance(p));
+        }
+        assert(st.can_stop());
+    }
+
+    // 3. TokenConstraintSampler top-32 filter + full-vocab fallback
+    struct MockTok {
+        int32_t id_im_end = 10, id_eos = 11, id_eot = 11;
+        std::vector<std::string> v = {
+            "Here", " is", "{", "\"city\"", ":", "\"Paris\"", ",", "\"temp\"", "21", "}", "<|im_end|>", "<|endoftext|>", "\"status\"", "\"ok\""
+        };
+        bool is_stop(int32_t id) const { return id == id_im_end || id == id_eos || id == id_eot; }
+        std::string decode_token(int32_t id) const { return (id >= 0 && id < int(v.size())) ? v[size_t(id)] : ""; }
+    } mtok;
+
+    halo::JsonSchemaState st(compiled);
+    // Simulate full-vocab fallback when model strongly prefers prose "Here" over "{"
+    std::vector<float> logits(mtok.v.size(), -10.0f);
+    logits[0] = 9.0f;  // "Here" (invalid!)
+    logits[1] = 8.0f;  // " is"  (valid? starts with space, wait: space is valid ws before '{'!)
+    logits[2] = 5.0f;  // "{"    (valid!)
+    logits[10] = 7.0f; // <|im_end|> (invalid because not complete!)
+    float out_v[32]; int32_t out_i[32];
+    int nk = halo::TokenConstraintSampler::scan_full_vocab_top32(st, mtok, logits.data(), int(logits.size()), true, out_v, out_i);
+    assert(nk == 1 && out_i[0] == 2); // rejects "Here", " is" ('i' invalid after ws), and <|im_end|>, picks "{"!
+    fprintf(stderr, "[PASS] test_json_schema_constraint_and_masking (json_object + strict schema + $ref + enum + full-vocab fallback)\n");
+}
+
+static void test_sampling_min_p_penalties_and_logprobs() {
+    // 1. min_p filtering
+    float vals[4] = {10.0f, 9.0f, 5.0f, 1.0f};
+    int32_t ids[4] = {100, 101, 102, 103};
+    float probs[32];
+    int K = halo::build_probs_topK_filtered(vals, ids, 4, 1.0f, 32, 1.0f, 0.1f, probs);
+    // exp(0)=1, exp(-1)=0.368 (>=0.1), exp(-5)=0.0067 (<0.1) -> keeps only 2 tokens!
+    assert(K == 2);
+    assert(std::fabs((probs[0] + probs[1]) - 1.0f) < 1e-5f);
+    assert(probs[2] == 0.0f && probs[3] == 0.0f);
+
+    // 2. Penalties (presence, frequency, repetition on both positive and negative logits)
+    float p_in[3] = {4.0f, 3.5f, -2.0f};
+    int32_t id_in[3] = {10, 20, 30};
+    std::unordered_map<int32_t, int> counts = {{10, 2}, {30, 1}};
+    float p_out[3]; int32_t id_out[3];
+    // token 10: 4.0 / 2.0 - 0.5*2 - 0.5 = 2.0 - 1.5 = 0.5
+    // token 20: 3.5 (untouched -> becomes rank 0!)
+    // token 30: -2.0 * 2.0 - 0.5*1 - 0.5 = -5.0
+    halo::apply_penalties_topK(p_in, id_in, 3, 0.5f, 0.5f, 2.0f, counts, p_out, id_out);
+    assert(id_out[0] == 20 && std::fabs(p_out[0] - 3.5f) < 1e-5f);
+    assert(id_out[1] == 10 && std::fabs(p_out[1] - 0.5f) < 1e-5f);
+    assert(id_out[2] == 30 && std::fabs(p_out[2] - (-5.0f)) < 1e-5f);
+
+    // 3. Logprobs + JSON serializers
+    auto dec = [](int32_t tid) -> std::string {
+        if (tid == 100) return "Hello";
+        if (tid == 101) return "Hi";
+        if (tid == 102) return "Hey";
+        return "?";
+    };
+    auto lp = halo::compute_token_logprob_from_topK(vals, ids, 4, 100, 3, dec);
+    assert(lp.token == "Hello");
+    assert(lp.logprob < 0.0f && lp.logprob > -1.0f);
+    assert(lp.top_logprobs.size() == 3 && lp.top_logprobs[0].token == "Hello" && lp.top_logprobs[1].token == "Hi");
+    std::vector<halo::TokenLogprobInfo> lpv = {lp};
+    std::string chat_lp = halo::serialize_chat_logprobs_json(lpv);
+    std::string cmpl_lp = halo::serialize_completion_logprobs_json(lpv);
+    halo::JsonParser jp1{chat_lp, 0}, jp2{cmpl_lp, 0};
+    halo::JsonVal j1 = jp1.parse(), j2 = jp2.parse();
+    assert(j1.type == halo::JsonVal::J_OBJ && j1.has("content") && j1.at("content").arr.size() == 1);
+    assert(j1.at("content").arr[0].at("token").str == "Hello");
+    assert(j1.at("content").arr[0].at("bytes").arr.size() == 5);
+    assert(j1.at("content").arr[0].at("top_logprobs").arr.size() == 3);
+    assert(j2.type == halo::JsonVal::J_OBJ && j2.at("tokens").arr[0].str == "Hello");
+    assert(j2.at("token_logprobs").arr.size() == 1 && j2.at("top_logprobs").arr[0].has("Hi"));
+
+    // 4. Streaming-safe StopSequenceFilter (split across tokens + clean flush)
+    halo::StopSequenceFilter sf;
+    sf.reset({"STOP", "\n\n"});
+    std::string emitted;
+    auto r1 = sf.push("Hel");   assert(!r1.stopped); emitted += r1.emit;
+    auto r2 = sf.push("loST");  assert(!r2.stopped); emitted += r2.emit;
+    assert(emitted == "Hello"); // "ST" held back!
+    auto r3 = sf.push("OPworld"); assert(r3.stopped); emitted += r3.emit;
+    assert(emitted == "Hello"); // stop sequence and suffix never emitted!
+
+    // Partial match followed by normal end -> flush preserves held suffix
+    sf.reset({"STOP"});
+    std::string emitted2;
+    auto a1 = sf.push("abS"); assert(!a1.stopped); emitted2 += a1.emit;
+    assert(emitted2 == "ab" && sf.pending() == "S");
+    emitted2 += sf.flush();
+    assert(emitted2 == "abS");
+
+    fprintf(stderr, "[PASS] test_sampling_min_p_penalties_and_logprobs (min_p + penalties + logprobs JSON + StopSequenceFilter)\n");
+}
+
+static void test_prometheus_metrics_and_new_endpoints() {
+    // 1. ServerMetrics Prometheus rendering
+    halo::ServerMetrics m;
+    m.requests_total.store(5);
+    m.active_slots.store(1);
+    halo::GenStats gs;
+    gs.prompt_n = 120; gs.cached_n = 100; gs.pred_n = 40;
+    gs.prompt_ms = 10.0; gs.pred_ms = 400.0;
+    gs.draft_n = 20; gs.draft_accepted = 15;
+    m.record_completion(gs);
+    halo::GenStats cs; cs.cancelled = true;
+    m.record_completion(cs);
+    std::string prom = m.render_prometheus("helios_custom_gauge 1\n");
+    assert(prom.find("helios_requests_total 5\n") != std::string::npos);
+    assert(prom.find("helios_requests_completed_total 1\n") != std::string::npos);
+    assert(prom.find("helios_requests_cancelled_total 1\n") != std::string::npos);
+    assert(prom.find("helios_prompt_tokens_evaluated_total 20\n") != std::string::npos);
+    assert(prom.find("helios_prompt_tokens_cached_total 100\n") != std::string::npos);
+    assert(prom.find("helios_generated_tokens_total 40\n") != std::string::npos);
+    assert(prom.find("helios_speculative_draft_accepted_total 15\n") != std::string::npos);
+    assert(prom.find("helios_custom_gauge 1\n") != std::string::npos);
+
+    // 2. Live loopback HTTP roundtrip for /metrics, /v1/completions, and /v1/responses (non-stream + SSE)
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 8) == 0);
+
+    halo::OpenAIServer srv;
+    srv.model_name = "helios";
+    srv.metrics_provider = [&]() { return m.render_prometheus(); };
+    srv.handler = [](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)> cb) {
+        halo::GenStats st;
+        st.prompt_n = 10; st.cached_n = 4; st.pred_n = 2;
+        st.finish_reason = (req.max_tokens == 2) ? "length" : "stop";
+        if (req.raw_prompt_mode) {
+            st.content = " Paris";
+            if (req.logprobs) {
+                halo::TokenLogprobInfo lp; lp.token = " Paris"; lp.logprob = -0.1f;
+                lp.top_logprobs.push_back({" Paris", -0.1f});
+                st.logprobs.push_back(lp);
+            }
+        } else if (req.response_format_type == "json_schema") {
+            st.content = "{\"ok\":true}";
+        } else {
+            st.content = "Hi!";
+        }
+        if (cb) cb(st.content, "");
+        return st;
+    };
+
+    std::atomic<bool> stop_srv{false};
+    std::thread th([&]() {
+        for (int i = 0; i < 4; ++i) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            srv.handle_client(cfd);
+        }
+        stop_srv.store(true);
+    });
+
+    auto http_call = [port](const std::string& raw_req) -> std::string {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        assert(::send(c, raw_req.data(), raw_req.size(), 0) == ssize_t(raw_req.size()));
+        std::string resp;
+        char buf[4096];
+        ssize_t n;
+        while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) resp.append(buf, size_t(n));
+        ::close(c);
+        return resp;
+    };
+
+    // (a) GET /metrics
+    std::string r_met = http_call("GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert(r_met.find("200 OK") != std::string::npos);
+    assert(r_met.find("text/plain; version=0.0.4") != std::string::npos);
+    assert(r_met.find("helios_requests_total 5\n") != std::string::npos);
+
+    // (b) POST /v1/completions
+    std::string b_cmpl = "{\"model\":\"helios\",\"prompt\":\"Capital of France:\",\"echo\":true,\"logprobs\":1,\"max_tokens\":16}";
+    std::string r_cmpl = http_call("POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                   std::to_string(b_cmpl.size()) + "\r\n\r\n" + b_cmpl);
+    assert(r_cmpl.find("200 OK") != std::string::npos);
+    assert(r_cmpl.find("\"object\":\"text_completion\"") != std::string::npos);
+    assert(r_cmpl.find("Capital of France: Paris") != std::string::npos);
+    assert(r_cmpl.find("\"token_logprobs\":[-0.1]") != std::string::npos);
+
+    // (c) POST /v1/responses (non-streaming with text.format json_schema)
+    std::string b_resp = "{\"model\":\"helios\",\"instructions\":\"Be brief\",\"input\":\"ping\","
+                         "\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"r\",\"schema\":{\"type\":\"object\"}}}}";
+    std::string r_resp = http_call("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                   std::to_string(b_resp.size()) + "\r\n\r\n" + b_resp);
+    assert(r_resp.find("200 OK") != std::string::npos);
+    assert(r_resp.find("\"object\":\"response\"") != std::string::npos);
+    assert(r_resp.find("\"output_text\":\"{\\\"ok\\\":true}\"") != std::string::npos);
+
+    // (d) POST /v1/responses (streaming SSE)
+    std::string b_rsse = "{\"model\":\"helios\",\"input\":\"hi\",\"stream\":true}";
+    std::string r_rsse = http_call("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+                                   std::to_string(b_rsse.size()) + "\r\n\r\n" + b_rsse);
+    assert(r_rsse.find("text/event-stream") != std::string::npos);
+    assert(r_rsse.find("event: response.created") != std::string::npos);
+    assert(r_rsse.find("event: response.output_text.delta") != std::string::npos);
+    assert(r_rsse.find("event: response.completed") != std::string::npos);
+
+    th.join();
+    ::close(lfd);
+    fprintf(stderr, "[PASS] test_prometheus_metrics_and_new_endpoints (GET /metrics + /v1/completions + /v1/responses JSON & SSE)\n");
+}
+
+static void write_minimal_safetensors(const fs::path& path,
+                                      const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& tensors) {
+    fs::create_directories(path.parent_path());
+    std::ostringstream hdr;
+    hdr << "{";
+    size_t off = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& [name, dtype, shape, bytes] = tensors[i];
+        if (i) hdr << ",";
+        hdr << "\"" << name << "\":{\"dtype\":\"" << dtype << "\",\"shape\":[";
+        for (size_t s = 0; s < shape.size(); ++s) { if (s) hdr << ","; hdr << shape[s]; }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + bytes.size()) << "]}";
+        off += bytes.size();
+    }
+    hdr << "}";
+    std::string hs = hdr.str();
+    uint64_t hlen = hs.size();
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+    ofs.write(hs.data(), std::streamsize(hs.size()));
+    for (const auto& [n, dt, sh, bytes] : tensors) {
+        ofs.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    }
+}
+
+static std::vector<uint8_t> to_f32_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 4);
+    std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+static std::vector<uint8_t> to_bf16_bytes(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+        uint16_t bf = halo::npu::f32_to_bf16_rtne(v[i]);
+        std::memcpy(b.data() + i * 2, &bf, 2);
+    }
+    return b;
+}
+
+static void test_lora_safetensors_and_gguf_loader() {
+    fs::path tmp = fs::temp_directory_path() / ("helios_test_lora_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    // 1. CLI spec parser
+    auto sp = halo::parse_lora_cli_spec("/models/my_lora.safetensors:0.75:coder");
+    assert(sp.path == "/models/my_lora.safetensors" && std::fabs(sp.scale - 0.75f) < 1e-6f && sp.name == "coder");
+
+    // 2. HuggingFace PEFT safetensors + adapter_config.json (r=2, alpha=4 -> scale=2.0)
+    write_text(tmp / "adapter_config.json", "{\"r\": 2, \"lora_alpha\": 4.0, \"peft_type\": \"LORA\"}");
+    std::vector<float> A = {1.0f, 0.5f, -0.5f, 2.0f,   0.0f, 1.0f, 1.0f, -1.0f}; // [2, 4]
+    std::vector<float> B = {0.5f, -1.0f,   2.0f, 0.25f,   -0.5f, 0.5f};          // [3, 2]
+    write_minimal_safetensors(tmp / "adapter_model.safetensors", {
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", "F32", {2, 4}, to_f32_bytes(A)},
+        {"base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight", "BF16", {3, 2}, to_bf16_bytes(B)},
+    });
+
+    halo::LoraAdapter ad;
+    std::string err;
+    assert(ad.load(tmp.string(), 0.5f, "peft_test", &err));
+    assert(ad.name == "peft_test" && ad.format == "safetensors");
+    assert(ad.modules.size() == 1 && ad.min_rank == 2 && ad.max_rank == 2);
+    assert(ad.modules[0].target == "blk.0.attn_q.weight");
+    assert(std::fabs(ad.modules[0].scale - 2.0f) < 1e-5f);
+
+    // Exact FP32 reference check: X=[1, 2, 3, 4], strength=0.5 -> eff = 0.5 * 2.0 = 1.0
+    // tmp = A*X = [1 + 1 - 1.5 + 8, 0 + 2 + 3 - 4] = [8.5, 1.0]
+    // dY = B*tmp = [4.25 - 1.0, 17.0 + 0.25, -4.25 + 0.5] = [3.25, 17.25, -3.75]
+    float X[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float Y[3] = {10.0f, 20.0f, 30.0f};
+    ad.modules[0].apply_cpu(X, Y, 1, 0.5f);
+    assert(std::fabs(Y[0] - 13.25f) < 1e-3f);
+    assert(std::fabs(Y[1] - 37.25f) < 1e-3f);
+    assert(std::fabs(Y[2] - 26.25f) < 1e-3f);
+
+    // 3. Synthetic GGUF v3 LoRA file
+    fs::path gpath = tmp / "synth.gguf";
+    {
+        std::ofstream ofs(gpath, std::ios::binary);
+        auto w_u32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_u64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char*>(&v), 8); };
+        auto w_f32 = [&](float v)    { ofs.write(reinterpret_cast<const char*>(&v), 4); };
+        auto w_str = [&](const std::string& s) { w_u64(s.size()); ofs.write(s.data(), std::streamsize(s.size())); };
+        ofs.write("GGUF", 4);
+        w_u32(3); // version 3
+        w_u64(2); // 2 tensors
+        w_u64(1); // 1 kv
+        w_str("adapter.lora.alpha"); w_u32(6); w_f32(6.0f); // F32 alpha=6 -> scale = 6/2 = 3.0
+        w_str("blk.3.ssm_out.weight.lora_a"); w_u32(2); w_u64(4); w_u64(2); w_u32(0); w_u64(0);
+        w_str("blk.3.ssm_out.weight.lora_b"); w_u32(2); w_u64(2); w_u64(3); w_u32(0); w_u64(32);
+        // Align to 32 bytes
+        size_t cur = size_t(ofs.tellp());
+        size_t pad = (32 - (cur % 32)) % 32;
+        std::vector<char> zeros(pad, 0);
+        if (pad) ofs.write(zeros.data(), std::streamsize(pad));
+        ofs.write(reinterpret_cast<const char*>(A.data()), 32);
+        ofs.write(reinterpret_cast<const char*>(B.data()), 24);
+    }
+    halo::LoraAdapter gad;
+    assert(gad.load(gpath.string(), 1.0f, "", &err));
+    assert(gad.format == "gguf" && gad.modules.size() == 1);
+    assert(gad.modules[0].target == "blk.3.ssm_out.weight");
+    assert(std::fabs(gad.modules[0].scale - 3.0f) < 1e-5f);
+
+    fs::remove_all(tmp);
+    fprintf(stderr, "[PASS] test_lora_safetensors_and_gguf_loader (PEFT safetensors + GGUF v3 + HF->GGUF map + FP32 parity)\n");
+}
+
+static void test_qwen3_tts_pipeline_and_speech_api() {
+    fs::path tmp = fs::temp_directory_path() / ("helios_test_tts_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "speech_tokenizer");
+
+    // Tiny synthetic Qwen3-TTS model (H=16, F=32, 2H/2KV/8HD, 1 talker L, 1 pred L, 4 code groups, 1 dec L)
+    const int H = 16, TH = 16, F = 32, nH = 2, nKV = 2, HD = 8, G = 4;
+    const int TV = 64, CV = 32, PV = 16, CB_SZ = 16, CB_DIM = 8, DH = 16, DL = 16, DD = 16, DF = 32;
+    write_text(tmp / "config.json", R"JSON({
+      "tts_model_type": "custom_voice",
+      "im_start_token_id": 10, "im_end_token_id": 11,
+      "tts_pad_token_id": 12, "tts_bos_token_id": 13, "tts_eos_token_id": 14,
+      "talker_config": {
+        "vocab_size": 32, "text_vocab_size": 64, "hidden_size": 16, "text_hidden_size": 16,
+        "intermediate_size": 32, "num_hidden_layers": 1, "num_attention_heads": 2,
+        "num_key_value_heads": 2, "head_dim": 8, "num_code_groups": 4,
+        "codec_eos_token_id": 20, "codec_bos_id": 19, "codec_pad_id": 18,
+        "codec_think_id": 21, "codec_nothink_id": 22, "codec_think_bos_id": 23, "codec_think_eos_id": 24,
+        "spk_id": {"ryan": 25, "serena": 26},
+        "codec_language_id": {"english": 27},
+        "code_predictor_config": {
+          "vocab_size": 16, "hidden_size": 16, "intermediate_size": 32,
+          "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8
+        }
+      }
+    })JSON");
+    write_text(tmp / "speech_tokenizer/config.json", R"JSON({
+      "output_sample_rate": 24000,
+      "decoder_config": {
+        "codebook_size": 16, "codebook_dim": 16, "hidden_size": 16, "latent_dim": 16,
+        "decoder_dim": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+        "num_attention_heads": 2, "head_dim": 8, "sliding_window": 16
+      }
+    })JSON");
+    write_text(tmp / "vocab.json", "{\"H\":0,\"e\":1,\"l\":2,\"o\":3,\"a\":4,\"s\":5,\"i\":6,\"t\":7,\"n\":8,\"\\n\":9}");
+    write_text(tmp / "merges.txt", "#version: 0.2\n");
+
+    auto fill_bf16 = [](size_t n, float v) { return to_bf16_bytes(std::vector<float>(n, v)); };
+    auto fill_f32  = [](size_t n, float v) { return to_f32_bytes(std::vector<float>(n, v)); };
+
+    std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>> mt, dt;
+    mt.push_back({"talker.model.text_embedding.weight", "BF16", {TV, TH}, fill_bf16(TV * TH, 0.05f)});
+    mt.push_back({"talker.model.codec_embedding.weight", "BF16", {CV, H}, fill_bf16(CV * H, 0.05f)});
+    mt.push_back({"talker.text_projection.linear_fc1.weight", "BF16", {TH, TH}, fill_bf16(TH * TH, 0.02f)});
+    mt.push_back({"talker.text_projection.linear_fc1.bias", "F32", {TH}, fill_f32(TH, 0.0f)});
+    mt.push_back({"talker.text_projection.linear_fc2.weight", "BF16", {H, TH}, fill_bf16(H * TH, 0.02f)});
+    mt.push_back({"talker.text_projection.linear_fc2.bias", "F32", {H}, fill_f32(H, 0.0f)});
+    mt.push_back({"talker.model.norm.weight", "F32", {H}, fill_f32(H, 1.0f)});
+    mt.push_back({"talker.codec_head.weight", "BF16", {CV, H}, fill_bf16(CV * H, 0.01f)});
+    auto add_qwen_layer = [&](const std::string& p) {
+        mt.push_back({p + "input_layernorm.weight", "F32", {H}, fill_f32(H, 1.0f)});
+        mt.push_back({p + "post_attention_layernorm.weight", "F32", {H}, fill_f32(H, 1.0f)});
+        mt.push_back({p + "self_attn.q_norm.weight", "F32", {HD}, fill_f32(HD, 1.0f)});
+        mt.push_back({p + "self_attn.k_norm.weight", "F32", {HD}, fill_f32(HD, 1.0f)});
+        mt.push_back({p + "self_attn.q_proj.weight", "BF16", {nH * HD, H}, fill_bf16(nH * HD * H, 0.02f)});
+        mt.push_back({p + "self_attn.k_proj.weight", "BF16", {nKV * HD, H}, fill_bf16(nKV * HD * H, 0.02f)});
+        mt.push_back({p + "self_attn.v_proj.weight", "BF16", {nKV * HD, H}, fill_bf16(nKV * HD * H, 0.02f)});
+        mt.push_back({p + "self_attn.o_proj.weight", "BF16", {H, nH * HD}, fill_bf16(H * nH * HD, 0.02f)});
+        mt.push_back({p + "mlp.gate_proj.weight", "BF16", {F, H}, fill_bf16(F * H, 0.02f)});
+        mt.push_back({p + "mlp.up_proj.weight", "BF16", {F, H}, fill_bf16(F * H, 0.02f)});
+        mt.push_back({p + "mlp.down_proj.weight", "BF16", {H, F}, fill_bf16(H * F, 0.02f)});
+    };
+    add_qwen_layer("talker.model.layers.0.");
+    add_qwen_layer("talker.code_predictor.model.layers.0.");
+    mt.push_back({"talker.code_predictor.model.norm.weight", "F32", {H}, fill_f32(H, 1.0f)});
+    for (int g = 0; g + 1 < G; ++g) {
+        mt.push_back({"talker.code_predictor.lm_head." + std::to_string(g) + ".weight", "BF16", {PV, H}, fill_bf16(PV * H, 0.01f)});
+        mt.push_back({"talker.code_predictor.model.codec_embedding." + std::to_string(g) + ".weight", "BF16", {PV, H}, fill_bf16(PV * H, 0.02f)});
+    }
+    write_minimal_safetensors(tmp / "model.safetensors", mt);
+
+    // SpeechTokenizer decoder safetensors (use single upsample ratio/rate? Note defaults upsample_ratios={2,2}, upsample_rates={8,5,4,3} -> 1920 samples/frame!)
+    dt.push_back({"decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum", "F32", {CB_SZ, CB_DIM}, fill_f32(CB_SZ * CB_DIM, 0.1f)});
+    dt.push_back({"decoder.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage", "F32", {CB_SZ}, fill_f32(CB_SZ, 1.0f)});
+    for (int g = 0; g + 1 < G; ++g) {
+        dt.push_back({"decoder.quantizer.rvq_rest.vq.layers." + std::to_string(g) + "._codebook.embedding_sum", "F32", {CB_SZ, CB_DIM}, fill_f32(CB_SZ * CB_DIM, 0.1f)});
+        dt.push_back({"decoder.quantizer.rvq_rest.vq.layers." + std::to_string(g) + "._codebook.cluster_usage", "F32", {CB_SZ}, fill_f32(CB_SZ, 1.0f)});
+    }
+    dt.push_back({"decoder.quantizer.rvq_first.output_proj.weight", "BF16", {DH, CB_DIM}, fill_bf16(DH * CB_DIM, 0.05f)});
+    dt.push_back({"decoder.quantizer.rvq_rest.output_proj.weight",  "BF16", {DH, CB_DIM}, fill_bf16(DH * CB_DIM, 0.05f)});
+    dt.push_back({"decoder.pre_conv.conv.weight", "F32", {DL, DH, 3}, fill_f32(DL * DH * 3, 0.02f)});
+    dt.push_back({"decoder.pre_conv.conv.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+    dt.push_back({"decoder.pre_transformer.input_proj.weight", "BF16", {DH, DL}, fill_bf16(DH * DL, 0.02f)});
+    dt.push_back({"decoder.pre_transformer.input_proj.bias", "F32", {DH}, fill_f32(DH, 0.0f)});
+    dt.push_back({"decoder.pre_transformer.norm.weight", "F32", {DH}, fill_f32(DH, 1.0f)});
+    dt.push_back({"decoder.pre_transformer.output_proj.weight", "BF16", {DL, DH}, fill_bf16(DL * DH, 0.02f)});
+    dt.push_back({"decoder.pre_transformer.output_proj.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+    {
+        std::string p = "decoder.pre_transformer.layers.0";
+        dt.push_back({p + ".input_layernorm.weight", "F32", {DH}, fill_f32(DH, 1.0f)});
+        dt.push_back({p + ".post_attention_layernorm.weight", "F32", {DH}, fill_f32(DH, 1.0f)});
+        dt.push_back({p + ".self_attn_layer_scale.scale", "F32", {DH}, fill_f32(DH, 0.01f)});
+        dt.push_back({p + ".mlp_layer_scale.scale", "F32", {DH}, fill_f32(DH, 0.01f)});
+        dt.push_back({p + ".self_attn.q_proj.weight", "BF16", {DH, DH}, fill_bf16(DH * DH, 0.02f)});
+        dt.push_back({p + ".self_attn.k_proj.weight", "BF16", {DH, DH}, fill_bf16(DH * DH, 0.02f)});
+        dt.push_back({p + ".self_attn.v_proj.weight", "BF16", {DH, DH}, fill_bf16(DH * DH, 0.02f)});
+        dt.push_back({p + ".self_attn.o_proj.weight", "BF16", {DH, DH}, fill_bf16(DH * DH, 0.02f)});
+        dt.push_back({p + ".mlp.gate_proj.weight", "BF16", {DF, DH}, fill_bf16(DF * DH, 0.02f)});
+        dt.push_back({p + ".mlp.up_proj.weight", "BF16", {DF, DH}, fill_bf16(DF * DH, 0.02f)});
+        dt.push_back({p + ".mlp.down_proj.weight", "BF16", {DH, DF}, fill_bf16(DH * DF, 0.02f)});
+    }
+    for (int s = 0; s < 2; ++s) {
+        std::string p = "decoder.upsample." + std::to_string(s);
+        dt.push_back({p + ".0.conv.weight", "F32", {DL, DL, 2}, fill_f32(DL * DL * 2, 0.01f)});
+        dt.push_back({p + ".0.conv.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+        dt.push_back({p + ".1.dwconv.conv.weight", "F32", {DL, 1, 7}, fill_f32(DL * 7, 0.01f)});
+        dt.push_back({p + ".1.dwconv.conv.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+        dt.push_back({p + ".1.norm.weight", "F32", {DL}, fill_f32(DL, 1.0f)});
+        dt.push_back({p + ".1.norm.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+        dt.push_back({p + ".1.gamma", "F32", {DL}, fill_f32(DL, 0.1f)});
+        dt.push_back({p + ".1.pwconv1.weight", "BF16", {DL * 4, DL}, fill_bf16(DL * 4 * DL, 0.01f)});
+        dt.push_back({p + ".1.pwconv1.bias", "F32", {DL * 4}, fill_f32(DL * 4, 0.0f)});
+        dt.push_back({p + ".1.pwconv2.weight", "BF16", {DL, DL * 4}, fill_bf16(DL * DL * 4, 0.01f)});
+        dt.push_back({p + ".1.pwconv2.bias", "F32", {DL}, fill_f32(DL, 0.0f)});
+    }
+    dt.push_back({"decoder.decoder.0.conv.weight", "F32", {DD, DL, 7}, fill_f32(DD * DL * 7, 0.01f)});
+    dt.push_back({"decoder.decoder.0.conv.bias", "F32", {DD}, fill_f32(DD, 0.0f)});
+    const int rates[4] = {8, 5, 4, 3};
+    int ch = DD;
+    for (int b = 0; b < 4; ++b) {
+        int out_c = ch / 2;
+        std::string p = "decoder.decoder." + std::to_string(b + 1) + ".block";
+        dt.push_back({p + ".0.alpha", "F32", {ch}, fill_f32(ch, 0.0f)});
+        dt.push_back({p + ".0.beta", "F32", {ch}, fill_f32(ch, 0.0f)});
+        dt.push_back({p + ".1.conv.weight", "F32", {ch, out_c, rates[b] * 2}, fill_f32(ch * out_c * rates[b] * 2, 0.01f)});
+        dt.push_back({p + ".1.conv.bias", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+        for (int u = 0; u < 3; ++u) {
+            std::string up = p + "." + std::to_string(u + 2);
+            dt.push_back({up + ".act1.alpha", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+            dt.push_back({up + ".act1.beta", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+            dt.push_back({up + ".conv1.conv.weight", "F32", {out_c, out_c, 7}, fill_f32(out_c * out_c * 7, 0.01f)});
+            dt.push_back({up + ".conv1.conv.bias", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+            dt.push_back({up + ".act2.alpha", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+            dt.push_back({up + ".act2.beta", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+            dt.push_back({up + ".conv2.conv.weight", "F32", {out_c, out_c, 1}, fill_f32(out_c * out_c, 0.01f)});
+            dt.push_back({up + ".conv2.conv.bias", "F32", {out_c}, fill_f32(out_c, 0.0f)});
+        }
+        ch = out_c;
+    }
+    dt.push_back({"decoder.decoder.5.alpha", "F32", {ch}, fill_f32(ch, 0.0f)});
+    dt.push_back({"decoder.decoder.5.beta", "F32", {ch}, fill_f32(ch, 0.0f)});
+    dt.push_back({"decoder.decoder.6.conv.weight", "F32", {1, ch, 7}, fill_f32(ch * 7, 0.05f)});
+    dt.push_back({"decoder.decoder.6.conv.bias", "F32", {1}, fill_f32(1, 0.02f)});
+    write_minimal_safetensors(tmp / "speech_tokenizer/model.safetensors", dt);
+
+    // Load via NpuManager and invoke /v1/audio/voices and /v1/audio/speech (WAV + PCM)!
+    halo::npu::NpuManager mgr;
+    halo::npu::NpuConfig cfg;
+    cfg.requested_models = {"qwen3-tts"};
+    cfg.models_dir = tmp.parent_path().string();
+    cfg.allow_without_hw = true;
+    cfg.require_fclk_lock = false;
+    assert(mgr.init(cfg, {}, {}));
+    mgr.tts_model = std::make_unique<halo::npu::Qwen3TtsNpuModel>();
+    assert(mgr.tts_model->load_dir(tmp.string(), &mgr.shared_xdna));
+
+    auto vr = halo::OpenAIServer::handle_npu_request(mgr, "GET", "/v1/audio/voices", "");
+    assert(vr.status == 200 && vr.body.find("\"ryan\"") != std::string::npos && vr.body.find("\"serena\"") != std::string::npos);
+
+    auto wr = halo::OpenAIServer::handle_npu_request(mgr, "POST", "/v1/audio/speech",
+        "{\"model\":\"qwen3-tts\",\"input\":\"Hello\",\"voice\":\"ryan\",\"language\":\"english\",\"response_format\":\"wav\",\"max_frames\":2,\"seed\":42}");
+    assert(wr.status == 200 && wr.content_type == "audio/wav");
+    assert(wr.body.size() == 44 + 2 * 1920 * 2); // 2 frames * 1920 samples/frame * 2 bytes/sample + 44B WAV header!
+    assert(std::memcmp(wr.body.data(), "RIFF", 4) == 0 && std::memcmp(wr.body.data() + 8, "WAVE", 4) == 0);
+
+    auto pr = halo::OpenAIServer::handle_npu_request(mgr, "POST", "/v1/audio/speech",
+        "{\"model\":\"qwen3-tts\",\"input\":\"Hello\",\"voice\":\"serena\",\"response_format\":\"pcm\",\"speed\":2.0,\"max_frames\":2,\"seed\":42}");
+    assert(pr.status == 200 && pr.content_type == "audio/pcm");
+    assert(pr.body.size() == 1920 * 2); // speed=2.0 halves sample count!
+
+    mgr.shutdown();
+    fs::remove_all(tmp);
+    fprintf(stderr, "[PASS] test_qwen3_tts_pipeline_and_speech_api (Talker + CodePredictor + 12Hz Vocoder + WAV/PCM + /v1/audio/voices)\n");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--child-worker") {
+        halo::npu::NpuManager mgr;
+        halo::npu::NpuConfig cfg;
+        cfg.requested_models = {"qwen3-embedding-0.6b"};
+        cfg.allow_without_hw = true;
+        cfg.require_fclk_lock = false;
+        assert(mgr.init(cfg, {}, {}));
+        mgr.embed_model = make_tiny_qwen3(false);
+
+        static halo::npu::NpuWorkerServer* g_w = nullptr;
+        halo::npu::NpuWorkerServer w;
+        g_w = &w;
+        std::signal(SIGTERM, [](int) { if (g_w) g_w->stop_flag.store(true); });
+        int rc = w.serve(argv[2], [&](const std::string& m, const std::string& p, const std::string& b) {
+            return halo::OpenAIServer::handle_npu_request(mgr, m, p, b);
+        });
+        mgr.shutdown();
+        return rc;
+    }
+
+    test_fabric_guard();
+    test_model_config_parser();
+    test_priority_preemption_scheduler();
+    test_http_routing();
+    test_qwen3_embed_and_rerank();
+    test_isolated_supervisor_recovery(argv[0]);
+    test_per_model_ttl_and_lazy_unload();
+    test_safetensors_roundtrip();
+    test_asr_wav_and_mel();
+    test_flux2_png_and_schedule();
+    test_atb_bfp16ebs8_pack_and_gemm();
+    test_attn_head_bf16_128();
+    test_openai_tool_calling_format_and_parse();
+    test_ttl_presets_and_memory_json();
+    test_ple_nvme_row_cache_parity();
+    test_moe_nvme_lru_slab_cache();
+    test_npu_pool_generation_barrier_stress();
+    test_utf8_stream_buffering_and_json_escape();
+    test_prefix_slot_routing_and_reasoning_effort();
+    test_prefix_disk_cache_store();
+    test_socket_disconnect_and_cancellation();
+    test_resume_prompt_lookup_and_adaptive_draft();
+    test_sys_boundary_prompt_split();
+    test_json_schema_constraint_and_masking();
+    test_sampling_min_p_penalties_and_logprobs();
+    test_prometheus_metrics_and_new_endpoints();
+    test_lora_safetensors_and_gguf_loader();
+    test_qwen3_tts_pipeline_and_speech_api();
+    fprintf(stderr, "ALL 28 NPU + SERVER + OFFLOAD UNIT TESTS PASSED!\n");
+    return 0;
+}

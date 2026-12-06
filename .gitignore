@@ -1,0 +1,22 @@
+# Compiled binaries and objects
+/helios
+/halo-qwen4
+/tests/test_npu_phase0
+*.o
+*.so
+
+# Local model weights, caches, and dumps
+models/
+models_q8/
+npu_models/
+moe_cache/
+prefix_cache/
+core.*
+*.gguf
+*.safetensors
+*.hck
+
+# Local benchmark/comparison artifacts
+eval_*.png
+halo_*.png
+scorecard_*.png
