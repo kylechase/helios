@@ -20,7 +20,7 @@ LDFLAGS  += -lze_loader -lopenvino
 endif
 TARGET_BIN ?= helios-sycl
 all: $(TARGET_BIN)
-$(TARGET_BIN): src/engine_sycl.cpp src/sycl_runtime.hpp src/kernels_sycl.hpp src/wmma_sycl.hpp src/vision_sycl.hpp src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
+$(TARGET_BIN): src/engine_sycl.cpp src/sycl_runtime.hpp src/kernels_sycl.hpp src/decode_simd16_sycl.hpp src/wmma_sycl.hpp src/vision_sycl.hpp src/repack_cache.hpp src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
 	$(ICPX) $(CXXFLAGS) src/engine_sycl.cpp -o $(TARGET_BIN) $(LDFLAGS)
 else
 CXXFLAGS = -O3 -std=c++20 --offload-arch=gfx1151 -I/opt/rocm/include

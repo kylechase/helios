@@ -21,6 +21,9 @@
 #elif defined(HALO_USE_INTEL_NPU)
 #include <level_zero/ze_api.h>
 #include <openvino/openvino.hpp>
+#include <openvino/op/constant.hpp>
+#include <openvino/op/convert.hpp>
+#include <openvino/op/fake_quantize.hpp>
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/result.hpp>
@@ -288,28 +291,74 @@ struct NpuDevice {
             return res;
         }
         try {
-            auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(M), size_t(K)});
-            auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(N), size_t(K)});
-            auto mm = std::make_shared<ov::op::v0::MatMul>(pA, pB, false, true);
-            auto rs = std::make_shared<ov::op::v0::Result>(mm);
-            auto model = std::make_shared<ov::Model>(ov::ResultVector{rs}, ov::ParameterVector{pA, pB}, "helios_npu5_soak");
-            auto compiled = ov_core->compile_model(model, "NPU");
-            auto req = compiled.create_infer_request();
-            auto tA = req.get_input_tensor(0);
-            auto tB = req.get_input_tensor(1);
-            auto* pa = tA.data<ov::float16>();
-            auto* pb = tB.data<ov::float16>();
-            for (size_t i = 0; i < size_t(M) * K; ++i) pa[i] = ov::float16(0.0625f);
-            for (size_t i = 0; i < size_t(N) * K; ++i) pb[i] = ov::float16(0.125f);
-            req.infer(); // warmup
+            const bool use_fp16 = (std::getenv("HELIOS_NPU_FP16") != nullptr);
+            if (use_fp16) {
+                auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(M), size_t(K)});
+                auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(N), size_t(K)});
+                auto mm = std::make_shared<ov::op::v0::MatMul>(pA, pB, false, true);
+                auto rs = std::make_shared<ov::op::v0::Result>(mm);
+                auto model = std::make_shared<ov::Model>(ov::ResultVector{rs}, ov::ParameterVector{pA, pB}, "helios_npu5_soak_f16");
+                auto compiled = ov_core->compile_model(model, "NPU", ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+                auto req = compiled.create_infer_request();
+                auto* pa = req.get_input_tensor(0).data<ov::float16>();
+                auto* pb = req.get_input_tensor(1).data<ov::float16>();
+                for (size_t i = 0; i < size_t(M) * K; ++i) pa[i] = ov::float16(0.0625f);
+                for (size_t i = 0; i < size_t(N) * K; ++i) pb[i] = ov::float16(0.125f);
+                req.infer();
+                auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it) req.infer();
+                auto t1 = std::chrono::steady_clock::now();
+                const auto* pc = req.get_output_tensor(0).data<ov::float16>();
+                const float expected = float(K) * 0.0625f * 0.125f;
+                float max_err = 0.0f;
+                for (size_t i = 0; i < size_t(M) * N; ++i) {
+                    float err = std::abs(float(pc[i]) - expected);
+                    if (err > max_err) max_err = err;
+                }
+                breaker.record_success();
+                res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                res.avg_ms = res.elapsed_ms / std::max(1, iters);
+                double ops = 2.0 * double(M) * double(K) * double(N);
+                res.gops = (ops / (res.avg_ms * 1e-3)) / 1e9;
+                res.max_abs_err = max_err;
+                res.ok = (max_err < 0.05f);
+                res.message = res.ok ? "Intel NPU 5 FP16 GEMM soak passed" : "Intel NPU 5 FP16 GEMM parity mismatch";
+                return res;
+            }
+            constexpr int SOAK_SLOTS = 4;
+            auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::Shape{size_t(M), size_t(K)});
+            auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::Shape{size_t(N), size_t(K)});
+            auto cA = std::make_shared<ov::op::v0::Convert>(pA, ov::element::f16);
+            auto cB = std::make_shared<ov::op::v0::Convert>(pB, ov::element::f16);
+            auto c_lo = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {-127.0f});
+            auto c_hi = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {127.0f});
+            auto fqA = std::make_shared<ov::op::v0::FakeQuantize>(cA, c_lo, c_hi, c_lo, c_hi, 255);
+            auto fqB = std::make_shared<ov::op::v0::FakeQuantize>(cB, c_lo, c_hi, c_lo, c_hi, 255);
+            auto mm = std::make_shared<ov::op::v0::MatMul>(fqA, fqB, false, true);
+            auto out = std::make_shared<ov::op::v0::Convert>(mm, ov::element::f32);
+            auto rs = std::make_shared<ov::op::v0::Result>(out);
+            auto model = std::make_shared<ov::Model>(ov::ResultVector{rs}, ov::ParameterVector{pA, pB}, "helios_npu5_soak_i8");
+            auto compiled = ov_core->compile_model(model, "NPU", ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+            ov::InferRequest reqs[SOAK_SLOTS];
+            for (int s = 0; s < SOAK_SLOTS; ++s) {
+                reqs[s] = compiled.create_infer_request();
+                std::memset(reqs[s].get_input_tensor(0).data<int8_t>(), 4, size_t(M) * K);
+                std::memset(reqs[s].get_input_tensor(1).data<int8_t>(), 2, size_t(N) * K);
+                reqs[s].infer();
+            }
             auto t0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < iters; ++it) req.infer();
+            for (int it = 0; it < iters; ++it) {
+                int s = it % SOAK_SLOTS;
+                if (it >= SOAK_SLOTS) reqs[s].wait();
+                reqs[s].start_async();
+            }
+            for (int s = 0; s < std::min(iters, SOAK_SLOTS); ++s) reqs[s].wait();
             auto t1 = std::chrono::steady_clock::now();
-            const auto* pc = req.get_output_tensor(0).data<ov::float16>();
-            const float expected = float(K) * 0.0625f * 0.125f;
+            const float* pc = reqs[0].get_output_tensor(0).data<float>();
+            const float expected = float(K) * 8.0f;
             float max_err = 0.0f;
             for (size_t i = 0; i < size_t(M) * N; ++i) {
-                float err = std::abs(float(pc[i]) - expected);
+                float err = std::abs(pc[i] - expected);
                 if (err > max_err) max_err = err;
             }
             breaker.record_success();
@@ -318,8 +367,8 @@ struct NpuDevice {
             double ops = 2.0 * double(M) * double(K) * double(N);
             res.gops = (ops / (res.avg_ms * 1e-3)) / 1e9;
             res.max_abs_err = max_err;
-            res.ok = true;
-            res.message = "Intel NPU 5 FP16 GEMM soak passed";
+            res.ok = (max_err < 0.05f);
+            res.message = res.ok ? "Intel NPU 5 INT8 pipelined GEMM soak passed" : "Intel NPU 5 INT8 GEMM parity mismatch";
         } catch (const std::exception& e) {
             std::string err = std::string("Intel NPU 5 GEMM execution failed: ") + e.what();
             if (breaker.record_fault(err)) close();
