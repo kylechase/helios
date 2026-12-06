@@ -62,7 +62,7 @@ struct Qwen3LayerWeights {
 
     // Row-major [N, K] BF16 for CPU ref & unit tests
     std::vector<uint16_t> wq, wk, wv, wo, wgate, wup, wdown;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
     std::unique_ptr<Xdna1024Engine::PinnedMatrix> pq, pk, pv, po, pgate, pup, pdown;
 #endif
 };
@@ -187,7 +187,7 @@ struct Qwen3NpuModel {
                 lw.wup   = read_tensor_bf16(gf.get(p + "ffn_up.weight"));
                 lw.wdown = read_tensor_bf16(gf.get(p + "ffn_down.weight"));
 
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                 lw.pq    = xdna->pin_weight_padded(lw.wq, cfg.n_q_heads * cfg.head_dim, cfg.d_model);
                 lw.pk    = xdna->pin_weight_padded(lw.wk, cfg.n_kv_heads * cfg.head_dim, cfg.d_model);
                 lw.pv    = xdna->pin_weight_padded(lw.wv, cfg.n_kv_heads * cfg.head_dim, cfg.d_model);
@@ -482,7 +482,7 @@ struct Qwen3NpuModel {
             if (prof) { t_norm_rope += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
 
             // 2. Fused async-pipelined Q+K+V on XDNA2 NPU (4 overlapped tiles, 1 bo_a sync!)
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (!xdna->gemm_pipelined_multi(xn.data(), T, D,
                     {{lw.pq.get(), q.data()}, {lw.pk.get(), k.data()}, {lw.pv.get(), v.data()}})) {
                 xdna->gemm_cpu(xn.data(), lw.wq.data(), q.data(), T, D, Q_dim);
@@ -608,7 +608,7 @@ struct Qwen3NpuModel {
             if (prof) { t_attn += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
 
             // 5. O projection on XDNA2 + residual
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (!xdna->gemm_pipelined(attn_out.data(), lw.po.get(), proj.data(), T, Q_dim)) {
                 xdna->gemm_cpu(attn_out.data(), lw.wo.data(), proj.data(), T, Q_dim, D);
             }
@@ -626,7 +626,7 @@ struct Qwen3NpuModel {
             if (prof) { t_act_res += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
 
             // 6. Fused async-pipelined Gate+Up on XDNA2 (6 overlapped tiles, 1 bo_a sync!)
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (!xdna->gemm_pipelined_multi(xn.data(), T, D,
                     {{lw.pgate.get(), gate.data()}, {lw.pup.get(), up.data()}})) {
                 xdna->gemm_cpu(xn.data(), lw.wgate.data(), gate.data(), T, D, F);
@@ -645,7 +645,7 @@ struct Qwen3NpuModel {
             if (prof) { t_act_res += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
 
             // 7. Down projection on XDNA2 + residual
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (!xdna->gemm_pipelined(gate.data(), lw.pdown.get(), proj.data(), T, F)) {
                 xdna->gemm_cpu(gate.data(), lw.wdown.data(), proj.data(), T, F, D);
             }

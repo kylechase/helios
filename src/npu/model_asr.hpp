@@ -83,7 +83,7 @@ struct Qwen3AsrNpuModel {
     struct WeightMat {
         int N = 0, K = 0;
         std::vector<uint16_t> bf16;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         std::unique_ptr<Xdna1024Engine::PinnedMatrix> xdna_pm;
 #endif
     };
@@ -248,7 +248,7 @@ struct Qwen3AsrNpuModel {
         wm.K = expected_K;
         bool pinned = false;
         (void)pin_npu;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (pin_npu && xdna && xdna->dev && xdna->dev->info.open_ok) {
             wm.xdna_pm = xdna->pin_weight_padded(tmp, expected_N, expected_K);
             pinned = (wm.xdna_pm != nullptr);
@@ -341,7 +341,7 @@ struct Qwen3AsrNpuModel {
             wm.N = N; wm.K = K;
             q4.pack_from_bf16(tmp, N, K);
             bool pinned = false;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (xdna && xdna->dev && xdna->dev->info.open_ok) {
                 wm.xdna_pm = xdna->pin_weight_padded(tmp, N, K);
                 pinned = (wm.xdna_pm != nullptr);
@@ -381,7 +381,7 @@ struct Qwen3AsrNpuModel {
     // ---- Linear Dispatch Helpers ----
     void linear_multi(const float* A, int M, int K,
                       const std::vector<std::pair<WeightMat*, float*>>& outs) {
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (xdna && M >= 2) {
             std::vector<std::pair<Xdna1024Engine::PinnedMatrix*, float*>> xouts;
             bool all_ok = true;

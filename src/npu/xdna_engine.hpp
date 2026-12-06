@@ -519,6 +519,366 @@ struct Xdna1024Engine {
     bool gemm_pipelined(const float* A, PinnedMatrix* pm, float* C, int M, int K, bool accum_out = false) {
         return gemm_pipelined_multi(A, M, K, {{pm, C}}, accum_out);
     }
+#elif defined(HALO_USE_INTEL_NPU)
+    static constexpr int INTEL_PIPE_SLOTS = 4;
+
+    struct IntelBucket {
+        int tile_dim = TILE;
+        int M_tile = 0;
+        bool use_int8 = true;
+        ov::CompiledModel compiled;
+        std::vector<ov::InferRequest> reqs;
+        bool valid = false;
+    };
+    std::unordered_map<uint64_t, std::unique_ptr<IntelBucket>> intel_buckets;
+
+    struct PinnedMatrix {
+        int N = 0;
+        int K = 0;
+        int kb = 0;
+        int nb = 0;
+        int tile_dim = TILE;
+        bool is_atb = false;
+        bool is_int8 = true;
+        // Each tile is [tile_dim, tile_dim] INT8 (default, 2x faster on NPU 5 + 0.5x RAM) or FP16 backed by ov::Tensor
+        std::vector<ov::Tensor> tiles;
+        // Per-tile, per-row weight scales [kb * nb][tile_dim] (used when is_int8 == true)
+        std::vector<std::vector<float>> row_scales;
+    };
+
+    static uint64_t intel_bucket_key(int tile_dim, int M_tile, bool use_int8) {
+        return (uint64_t(use_int8 ? 1 : 0) << 62) | (uint64_t(tile_dim) << 32) | uint64_t(M_tile);
+    }
+
+    IntelBucket* get_intel_bucket(int tile_dim, int M_tile, bool use_int8) {
+        if (!dev || !dev->info.open_ok || !dev->ov_core || dev->breaker.is_open()) return nullptr;
+        uint64_t key = intel_bucket_key(tile_dim, M_tile, use_int8);
+        auto it = intel_buckets.find(key);
+        if (it != intel_buckets.end()) return (it->second && it->second->valid) ? it->second.get() : nullptr;
+
+        try {
+            auto bk = std::make_unique<IntelBucket>();
+            bk->tile_dim = tile_dim;
+            bk->M_tile = M_tile;
+            bk->use_int8 = use_int8;
+            std::shared_ptr<ov::Model> model;
+            if (use_int8) {
+                auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::Shape{size_t(M_tile), size_t(tile_dim)});
+                auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::Shape{size_t(tile_dim), size_t(tile_dim)});
+                auto cA = std::make_shared<ov::op::v0::Convert>(pA, ov::element::f16);
+                auto cB = std::make_shared<ov::op::v0::Convert>(pB, ov::element::f16);
+                auto c_lo = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {-127.0f});
+                auto c_hi = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {127.0f});
+                auto fqA = std::make_shared<ov::op::v0::FakeQuantize>(cA, c_lo, c_hi, c_lo, c_hi, 255);
+                auto fqB = std::make_shared<ov::op::v0::FakeQuantize>(cB, c_lo, c_hi, c_lo, c_hi, 255);
+                auto mm = std::make_shared<ov::op::v0::MatMul>(fqA, fqB, false, true);
+                auto out = std::make_shared<ov::op::v0::Convert>(mm, ov::element::f32);
+                auto rs = std::make_shared<ov::op::v0::Result>(out);
+                model = std::make_shared<ov::Model>(
+                    ov::ResultVector{rs}, ov::ParameterVector{pA, pB},
+                    "helios_npu5_i8_" + std::to_string(M_tile) + "x" + std::to_string(tile_dim));
+            } else {
+                auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(M_tile), size_t(tile_dim)});
+                auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(tile_dim), size_t(tile_dim)});
+                auto mm = std::make_shared<ov::op::v0::MatMul>(pA, pB, false, true);
+                auto rs = std::make_shared<ov::op::v0::Result>(mm);
+                model = std::make_shared<ov::Model>(
+                    ov::ResultVector{rs}, ov::ParameterVector{pA, pB},
+                    "helios_npu5_f16_" + std::to_string(M_tile) + "x" + std::to_string(tile_dim));
+            }
+            bk->compiled = dev->ov_core->compile_model(
+                model, "NPU", ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+            bk->reqs.reserve(INTEL_PIPE_SLOTS);
+            for (int s = 0; s < INTEL_PIPE_SLOTS; ++s) {
+                bk->reqs.push_back(bk->compiled.create_infer_request());
+            }
+            bk->valid = true;
+            IntelBucket* ptr = bk.get();
+            intel_buckets[key] = std::move(bk);
+            fprintf(stderr, "[helios-npu] Intel NPU 5 OpenVINO %s pipeline ready: %dx%dx%d (%d async slots)\n",
+                    use_int8 ? "INT8" : "FP16", M_tile, tile_dim, tile_dim, INTEL_PIPE_SLOTS);
+            return ptr;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[helios-npu] Failed to compile Intel NPU 5 bucket %dx%d (%s): %s\n",
+                    M_tile, tile_dim, use_int8 ? "INT8" : "FP16", e.what());
+            intel_buckets[key] = nullptr;
+            return nullptr;
+        }
+    }
+
+    std::unique_ptr<PinnedMatrix> pin_weight_padded(const std::vector<uint16_t>& w_nk, int N, int K,
+                                                    bool prefer_tile3072 = false) {
+        if (!dev || !dev->info.open_ok || !dev->ov_core) return nullptr;
+        const bool use_int8 = (std::getenv("HELIOS_NPU_FP16") == nullptr);
+        // Use 2048x2048 tiles on large projections (11.8+ TOPS INT8 vs 6.2 TOPS at 1024)
+        const int tile_dim = (use_int8 && (prefer_tile3072 || (K >= 1536 && N >= 1536))) ? 2048 : TILE;
+        auto pm = std::make_unique<PinnedMatrix>();
+        pm->N = N;
+        pm->K = K;
+        pm->tile_dim = tile_dim;
+        pm->is_int8 = use_int8;
+        pm->kb = (K + tile_dim - 1) / tile_dim;
+        pm->nb = (N + tile_dim - 1) / tile_dim;
+        pm->tiles.reserve(size_t(pm->kb) * pm->nb);
+        if (use_int8) pm->row_scales.reserve(size_t(pm->kb) * pm->nb);
+
+        for (int ki = 0; ki < pm->kb; ++ki) {
+            int k0 = ki * tile_dim;
+            int k_valid = std::min(tile_dim, K - k0);
+            for (int ni = 0; ni < pm->nb; ++ni) {
+                int n0 = ni * tile_dim;
+                int n_valid = std::min(tile_dim, N - n0);
+                if (use_int8) {
+                    ov::Tensor t(ov::element::i8, ov::Shape{size_t(tile_dim), size_t(tile_dim)});
+                    auto* dst = t.data<int8_t>();
+                    if (k_valid < tile_dim || n_valid < tile_dim) {
+                        std::memset(dst, 0, size_t(tile_dim) * tile_dim);
+                    }
+                    std::vector<float> scales(static_cast<size_t>(tile_dim), 0.0f);
+                    NpuThreadPool::global().parallel_for(n_valid, [&](int r0, int r1) {
+                        std::vector<float> tmp(static_cast<size_t>(k_valid));
+                        for (int n = r0; n < r1; ++n) {
+                            const uint16_t* src_row = w_nk.data() + size_t(n0 + n) * K + k0;
+                            float amax = 0.0f;
+                            for (int k = 0; k < k_valid; ++k) {
+                                uint32_t u = uint32_t(src_row[k]) << 16;
+                                float f = 0.0f;
+                                std::memcpy(&f, &u, 4);
+                                tmp[k] = f;
+                                float af = std::abs(f);
+                                if (af > amax) amax = af;
+                            }
+                            float sc = amax / 127.0f;
+                            float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                            scales[n] = sc;
+                            int8_t* dst_row = dst + size_t(n) * tile_dim;
+                            for (int k = 0; k < k_valid; ++k) {
+                                int qv = int(std::lrintf(tmp[k] * inv_sc));
+                                dst_row[k] = int8_t(std::clamp(qv, -127, 127));
+                            }
+                        }
+                    });
+                    pm->tiles.push_back(std::move(t));
+                    pm->row_scales.push_back(std::move(scales));
+                } else {
+                    ov::Tensor t(ov::element::f16, ov::Shape{size_t(tile_dim), size_t(tile_dim)});
+                    auto* dst = t.data<ov::float16>();
+                    if (k_valid < tile_dim || n_valid < tile_dim) {
+                        std::memset(dst, 0, size_t(tile_dim) * tile_dim * sizeof(uint16_t));
+                    }
+                    NpuThreadPool::global().parallel_for(n_valid, [&](int r0, int r1) {
+                        for (int n = r0; n < r1; ++n) {
+                            const uint16_t* src_row = w_nk.data() + size_t(n0 + n) * K + k0;
+                            ov::float16* dst_row = dst + size_t(n) * tile_dim;
+                            for (int k = 0; k < k_valid; ++k) {
+                                uint32_t u = uint32_t(src_row[k]) << 16;
+                                float f = 0.0f;
+                                std::memcpy(&f, &u, 4);
+                                dst_row[k] = ov::float16(f);
+                            }
+                        }
+                    });
+                    pm->tiles.push_back(std::move(t));
+                }
+            }
+        }
+        return pm;
+    }
+
+    // Small-M CPU fast path reading directly from PinnedMatrix INT8 or FP16 tiles (AVX2+FMA via NpuThreadPool!)
+    bool gemm_intel_cpu_tiles(const float* A, int M, int K,
+                              const std::vector<std::pair<PinnedMatrix*, float*>>& outs,
+                              bool accum_out) {
+        if (outs.empty()) return false;
+        const int tile_dim = outs[0].first->tile_dim;
+        const int kb = (K + tile_dim - 1) / tile_dim;
+        for (const auto& kv : outs) {
+            PinnedMatrix* pm = kv.first;
+            float* C = kv.second;
+            if (!pm || !C) continue;
+            if (!accum_out) std::memset(C, 0, size_t(M) * pm->N * sizeof(float));
+            NpuThreadPool::global().parallel_for(pm->N, [&](int n0, int n1) {
+                std::vector<float> w_row(static_cast<size_t>(tile_dim));
+                for (int n = n0; n < n1; ++n) {
+                    int ni = n / tile_dim;
+                    int nl = n % tile_dim;
+                    for (int ki = 0; ki < kb; ++ki) {
+                        int k0 = ki * tile_dim;
+                        int k_valid = std::min(tile_dim, K - k0);
+                        size_t tidx = size_t(ki) * pm->nb + ni;
+                        if (pm->is_int8) {
+                            const int8_t* src = pm->tiles[tidx].data<const int8_t>() + size_t(nl) * tile_dim;
+                            float sc = pm->row_scales[tidx][nl];
+                            for (int k = 0; k < k_valid; ++k) w_row[k] = float(src[k]) * sc;
+                        } else {
+                            const ov::float16* src = pm->tiles[tidx].data<const ov::float16>() + size_t(nl) * tile_dim;
+                            for (int k = 0; k < k_valid; ++k) w_row[k] = float(src[k]);
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            C[size_t(m) * pm->N + n] += dot_f32_simd(A + size_t(m) * K + k0, w_row.data(), k_valid);
+                        }
+                    }
+                }
+            });
+            cpu_dispatches++;
+        }
+        return true;
+    }
+
+    bool gemm_pipelined_multi(const float* A, int M, int K,
+                              const std::vector<std::pair<PinnedMatrix*, float*>>& outs,
+                              bool accum_out = false) {
+        if (outs.empty() || !outs[0].first) return false;
+        if (!prefer_npu || !dev || !dev->info.open_ok || !dev->ov_core || dev->breaker.is_open()) {
+            return gemm_intel_cpu_tiles(A, M, K, outs, accum_out);
+        }
+        if (M < 16) {
+            return gemm_intel_cpu_tiles(A, M, K, outs, accum_out);
+        }
+        const int tile_dim = outs[0].first->tile_dim;
+        const bool use_int8 = outs[0].first->is_int8;
+        int M_tile = (M >= 384) ? 512 : ((M >= 192) ? 256 : ((M >= 96) ? 128 : ((M >= 48) ? 64 : ((M >= 24) ? 32 : 16))));
+        IntelBucket* bk = get_intel_bucket(tile_dim, M_tile, use_int8);
+        if (!bk) return gemm_intel_cpu_tiles(A, M, K, outs, accum_out);
+
+        const int kb = (K + tile_dim - 1) / tile_dim;
+        struct TileTask { PinnedMatrix* pm; float* C; int ki; int ni; int slot; };
+        try {
+            for (int m0 = 0; m0 < M; m0 += M_tile) {
+                int m_cur = std::min(M_tile, M - m0);
+                std::vector<ov::Tensor> a_kbufs;
+                std::vector<std::vector<float>> a_scales;
+                a_kbufs.reserve(size_t(kb));
+                if (use_int8) a_scales.reserve(size_t(kb));
+
+                for (int ki = 0; ki < kb; ++ki) {
+                    int k0 = ki * tile_dim;
+                    int k_valid = std::min(tile_dim, K - k0);
+                    if (use_int8) {
+                        ov::Tensor ta(ov::element::i8, ov::Shape{size_t(M_tile), size_t(tile_dim)});
+                        auto* dst = ta.data<int8_t>();
+                        if (m_cur < M_tile || k_valid < tile_dim) {
+                            std::memset(dst, 0, size_t(M_tile) * tile_dim);
+                        }
+                        std::vector<float> asc(static_cast<size_t>(M_tile), 0.0f);
+                        NpuThreadPool::global().parallel_for(m_cur, [&](int r0, int r1) {
+                            for (int m = r0; m < r1; ++m) {
+                                const float* src_row = A + size_t(m0 + m) * K + k0;
+                                float amax = 0.0f;
+                                for (int k = 0; k < k_valid; ++k) {
+                                    float af = std::abs(src_row[k]);
+                                    if (af > amax) amax = af;
+                                }
+                                asc[m] = amax / 127.0f;
+                                float inv_sc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                                int8_t* dst_row = dst + size_t(m) * tile_dim;
+                                for (int k = 0; k < k_valid; ++k) {
+                                    int qv = int(std::lrintf(src_row[k] * inv_sc));
+                                    dst_row[k] = int8_t(std::clamp(qv, -127, 127));
+                                }
+                            }
+                        });
+                        a_kbufs.push_back(std::move(ta));
+                        a_scales.push_back(std::move(asc));
+                    } else {
+                        ov::Tensor ta(ov::element::f16, ov::Shape{size_t(M_tile), size_t(tile_dim)});
+                        auto* dst = ta.data<ov::float16>();
+                        if (m_cur < M_tile || k_valid < tile_dim) {
+                            std::memset(dst, 0, size_t(M_tile) * tile_dim * sizeof(uint16_t));
+                        }
+                        NpuThreadPool::global().parallel_for(m_cur, [&](int r0, int r1) {
+                            for (int m = r0; m < r1; ++m) {
+                                const float* src_row = A + size_t(m0 + m) * K + k0;
+                                ov::float16* dst_row = dst + size_t(m) * tile_dim;
+                                for (int k = 0; k < k_valid; ++k) dst_row[k] = ov::float16(src_row[k]);
+                            }
+                        });
+                        a_kbufs.push_back(std::move(ta));
+                    }
+                }
+
+                std::vector<TileTask> tasks;
+                for (int ki = 0; ki < kb; ++ki) {
+                    for (const auto& kv : outs) {
+                        if (!kv.first || !kv.second) continue;
+                        for (int ni = 0; ni < kv.first->nb; ++ni) {
+                            tasks.push_back({kv.first, kv.second, ki, ni, -1});
+                        }
+                    }
+                }
+                const size_t n_tasks = tasks.size();
+                size_t launched = 0;
+                auto launch_one = [&](size_t idx) {
+                    int s = int(idx % INTEL_PIPE_SLOTS);
+                    auto& tr = tasks[idx];
+                    tr.slot = s;
+                    bk->reqs[s].set_input_tensor(0, a_kbufs[size_t(tr.ki)]);
+                    bk->reqs[s].set_input_tensor(1, tr.pm->tiles[size_t(tr.ki) * tr.pm->nb + tr.ni]);
+                    bk->reqs[s].start_async();
+                };
+                while (launched < n_tasks && launched < size_t(INTEL_PIPE_SLOTS)) {
+                    launch_one(launched++);
+                }
+                for (size_t done = 0; done < n_tasks; ++done) {
+                    auto& tr = tasks[done];
+                    int s = tr.slot;
+                    bk->reqs[s].wait();
+                    auto tC = bk->reqs[s].get_output_tensor(0);
+                    int n0 = tr.ni * tile_dim;
+                    int n_valid = std::min(tile_dim, tr.pm->N - n0);
+                    bool accum = accum_out || (tr.ki > 0);
+                    size_t tidx = size_t(tr.ki) * tr.pm->nb + tr.ni;
+
+                    if (use_int8) {
+                        const float* pc = tC.data<const float>();
+                        const float* wsc = tr.pm->row_scales[tidx].data();
+                        const float* asc = a_scales[size_t(tr.ki)].data();
+                        auto copy_rows = [&](int r0, int r1) {
+                            for (int m = r0; m < r1; ++m) {
+                                const float* src_row = pc + size_t(m) * tile_dim;
+                                float* dst_row = tr.C + size_t(m0 + m) * tr.pm->N + n0;
+                                float sa = asc[m];
+                                if (accum) {
+                                    for (int n = 0; n < n_valid; ++n) dst_row[n] += src_row[n] * (sa * wsc[n]);
+                                } else {
+                                    for (int n = 0; n < n_valid; ++n) dst_row[n] = src_row[n] * (sa * wsc[n]);
+                                }
+                            }
+                        };
+                        if (m_cur >= 32) NpuThreadPool::global().parallel_for(m_cur, copy_rows);
+                        else copy_rows(0, m_cur);
+                    } else {
+                        const auto* pc = tC.data<const ov::float16>();
+                        auto copy_rows = [&](int r0, int r1) {
+                            for (int m = r0; m < r1; ++m) {
+                                const ov::float16* src_row = pc + size_t(m) * tile_dim;
+                                float* dst_row = tr.C + size_t(m0 + m) * tr.pm->N + n0;
+                                if (accum) {
+                                    for (int n = 0; n < n_valid; ++n) dst_row[n] += float(src_row[n]);
+                                } else {
+                                    for (int n = 0; n < n_valid; ++n) dst_row[n] = float(src_row[n]);
+                                }
+                            }
+                        };
+                        if (m_cur >= 32) NpuThreadPool::global().parallel_for(m_cur, copy_rows);
+                        else copy_rows(0, m_cur);
+                    }
+                    npu_dispatches++;
+                    if (launched < n_tasks) launch_one(launched++);
+                }
+            }
+            dev->breaker.record_success();
+            return true;
+        } catch (const std::exception& e) {
+            std::string err = std::string("Intel NPU 5 GEMM fault: ") + e.what();
+            if (dev->breaker.record_fault(err)) dev->close();
+            return gemm_intel_cpu_tiles(A, M, K, outs, accum_out);
+        }
+    }
+
+    bool gemm_pipelined(const float* A, PinnedMatrix* pm, float* C, int M, int K, bool accum_out = false) {
+        return gemm_pipelined_multi(A, M, K, {{pm, C}}, accum_out);
+    }
 #endif
 
     // Parallel CPU BF16 reference GEMM using persistent Zen 5 thread pool + AVX-512

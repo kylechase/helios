@@ -107,7 +107,7 @@ struct Qwen3TtsNpuModel {
         int N = 0, K = 0;
         std::vector<uint16_t> bf16;
         std::vector<float> bias;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         std::unique_ptr<Xdna1024Engine::PinnedMatrix> xdna_pm;
 #endif
     };
@@ -317,7 +317,7 @@ struct Qwen3TtsNpuModel {
     // ---- Low-level math helpers ----
     void linear_run(const LinearMat& W, const float* X, int M, float* Y) const {
         if (M <= 0 || W.N <= 0 || W.K <= 0) return;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (W.xdna_pm && xdna && xdna->prefer_npu && M >= 8) {
             if (xdna->gemm_pipelined(X, W.xdna_pm.get(), Y, M, W.K)) {
                 if (!W.bias.empty()) {
@@ -399,7 +399,7 @@ struct Qwen3TtsNpuModel {
             if (!st.read_f32(b_name, out.bias) || int(out.bias.size()) != expected_N) return false;
         }
         (void)pin;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (pin && xdna && xdna->dev && xdna->dev->info.open_ok && expected_N >= 512 && expected_K >= 512) {
             out.xdna_pm = xdna->pin_weight_padded(bf, expected_N, expected_K);
         }

@@ -1,0 +1,66 @@
+# Helios Intel Core Ultra X9 388H (Panther Lake) development & runtime image:
+#   - GPU: Intel Arc B390 (Xe3 iGPU) via oneAPI 2026.2 DPC++/SYCL + Level Zero + oneMKL
+#   - NPU: Intel NPU 5 (/dev/accel/accel0) via intel-level-zero-npu + OpenVINO 2026.5 NPU plugin
+#
+# All GPU/NPU userspace drivers live strictly inside the container; the host OS stays clean
+# and only passes through /dev/dri and /dev/accel.
+#
+# Build dev container (mount repo at /workspace to iterate without rebuilding image):
+#   docker build -f Dockerfile.intel --target dev -t helios-intel-dev:latest .
+#
+# Build full runtime container:
+#   docker build -f Dockerfile.intel --target runtime -t helios:intel .
+
+ARG BASE_IMAGE=ghcr.io/mostlygeek/llama-swap:intel
+FROM ${BASE_IMAGE} AS dev
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV ONEAPI_ROOT=/opt/intel/oneapi
+ENV PATH=/opt/intel/oneapi/compiler/latest/bin:/opt/intel/oneapi/mkl/latest/bin:${PATH}
+ENV LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/latest/lib:/opt/intel/oneapi/mkl/latest/lib:/opt/intel/oneapi/tbb/latest/lib:/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}
+
+# Base build tooling + OpenVINO 2026.5 APT repo (C++ dev headers + Intel NPU plugin)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake make git curl ca-certificates gnupg \
+        pkg-config zlib1g-dev ffmpeg python3 libtbb12 \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/intel-openvino-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/intel-openvino-archive-keyring.gpg] https://apt.repos.intel.com/openvino ubuntu24 main" \
+        > /etc/apt/sources.list.d/intel-openvino.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libopenvino-2026.5.0 \
+        libopenvino-dev-2026.5.0 \
+        libopenvino-intel-npu-plugin-2026.5.0 \
+        libopenvino-intel-cpu-plugin-2026.5.0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Intel NPU 5 (Panther Lake) userspace Level Zero driver + compiler + firmware
+ARG NPU_DRIVER_VERSION=v1.39.1
+ARG NPU_DRIVER_ARCHIVE=linux-npu-driver-v1.39.1.20261119-44517102376-ubuntu2404.tar.gz
+RUN mkdir -p /tmp/npu-driver && cd /tmp/npu-driver \
+    && curl -fsSLO "https://github.com/intel/linux-npu-driver/releases/download/${NPU_DRIVER_VERSION}/${NPU_DRIVER_ARCHIVE}" \
+    && tar -xzf "${NPU_DRIVER_ARCHIVE}" \
+    && ls -la \
+    && apt-get update \
+    && dpkg -i intel-driver-compiler-npu_*.deb intel-fw-npu_*.deb intel-level-zero-npu_*.deb || true \
+    && apt-get install -y -f --no-install-recommends \
+    && ldconfig \
+    && rm -rf /tmp/npu-driver /var/lib/apt/lists/*
+
+WORKDIR /workspace
+ENTRYPOINT []
+CMD ["/bin/bash"]
+
+FROM dev AS runtime
+
+WORKDIR /opt/helios
+COPY Makefile ./
+COPY src ./src
+
+# Build Helios Intel SYCL + NPU 5 binary
+RUN bash -c "source /opt/intel/oneapi/setvars.sh --force && make -j BACKEND=sycl USE_INTEL_NPU=1 TARGET_BIN=helios"
+
+EXPOSE 8096
+ENTRYPOINT ["/opt/helios/helios"]
+CMD ["--serve", "--host", "0.0.0.0", "--port", "8096", "--ctx", "262144", "--alias", "helios"]
