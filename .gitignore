@@ -1,7 +1,9 @@
 # Compiled binaries and objects
 /helios
+/helios-sycl
 /halo-qwen4
 /tests/test_npu_phase0
+.sycl_cache/
 *.o
 *.so
 

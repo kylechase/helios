@@ -157,8 +157,42 @@ private:
 };
 
 // ============================================================================
-// Fast Vectorized Math Primitives (AVX-512 on Zen 5, clean scalar fallback)
+// Fast Vectorized Math Primitives (AVX-512 on Zen 5, AVX2+FMA on Intel, clean scalar fallback)
 // ============================================================================
+#if defined(__AVX2__) && !defined(__AVX512F__)
+inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s);
+    __m128 sums = _mm_add_ps(s, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+inline __m256 fast_exp_avx2(__m256 x) {
+    const __m256 max_x = _mm256_set1_ps(88.3762626647949f);
+    const __m256 min_x = _mm256_set1_ps(-88.3762626647949f);
+    x = _mm256_min_ps(_mm256_max_ps(x, min_x), max_x);
+    const __m256 log2ef = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2ef), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r  = _mm256_fnmadd_ps(fx, ln2_lo, _mm256_fnmadd_ps(fx, ln2_hi, x));
+    __m256 y  = _mm256_set1_ps(1.9875691500e-4f);
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.3981999507e-3f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(8.3334519073e-3f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1665795894e-2f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666665459e-1f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(5.0000001201e-1f));
+    y = _mm256_fmadd_ps(y, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    __m256i emm0 = _mm256_cvtps_epi32(fx);
+    emm0 = _mm256_slli_epi32(_mm256_add_epi32(emm0, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(emm0));
+}
+#endif
+
 inline float dot_f32_simd(const float* a, const float* b, int n) {
 #if defined(__AVX512F__)
     __m512 s0 = _mm512_setzero_ps();
@@ -173,6 +207,21 @@ inline float dot_f32_simd(const float* a, const float* b, int n) {
         s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), s0);
     }
     float acc = _mm512_reduce_add_ps(s0);
+    for (; i < n; ++i) acc += a[i] * b[i];
+    return acc;
+#elif defined(__AVX2__)
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
+    }
+    s0 = _mm256_add_ps(s0, s1);
+    for (; i + 7 < n; i += 8) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    }
+    float acc = hsum256_ps(s0);
     for (; i < n; ++i) acc += a[i] * b[i];
     return acc;
 #else
@@ -192,6 +241,15 @@ inline void axpy_f32_simd(float* dst, const float* src, float alpha, int n) {
         _mm512_storeu_ps(dst + i, _mm512_fmadd_ps(va, vs, vd));
     }
     for (; i < n; ++i) dst[i] += alpha * src[i];
+#elif defined(__AVX2__)
+    __m256 va = _mm256_set1_ps(alpha);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 vs = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(va, vs, vd));
+    }
+    for (; i < n; ++i) dst[i] += alpha * src[i];
 #else
     for (int i = 0; i < n; ++i) dst[i] += alpha * src[i];
 #endif
@@ -202,6 +260,12 @@ inline void add_vec_simd(float* dst, const float* src, int n) {
     int i = 0;
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(dst + i, _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i)));
+    }
+    for (; i < n; ++i) dst[i] += src[i];
+#elif defined(__AVX2__)
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
     }
     for (; i < n; ++i) dst[i] += src[i];
 #else
@@ -247,6 +311,18 @@ inline float exp_sub_max_sum_simd(float* x, int n, float max_v) {
     float sum = _mm512_reduce_add_ps(vsum);
     for (; i < n; ++i) { float e = std::exp(x[i] - max_v); x[i] = e; sum += e; }
     return sum;
+#elif defined(__AVX2__)
+    __m256 vmax = _mm256_set1_ps(max_v);
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 e = fast_exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(x + i), vmax));
+        _mm256_storeu_ps(x + i, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    float sum = hsum256_ps(vsum);
+    for (; i < n; ++i) { float e = std::exp(x[i] - max_v); x[i] = e; sum += e; }
+    return sum;
 #else
     float sum = 0.0f;
     for (int i = 0; i < n; ++i) { float e = std::exp(x[i] - max_v); x[i] = e; sum += e; }
@@ -268,6 +344,18 @@ inline void silu_mul_vec_simd(float* gate, const float* up, int n) {
         _mm512_storeu_ps(gate + i, _mm512_mul_ps(s, u));
     }
     for (; i < n; ++i) { float g = gate[i]; gate[i] = (g / (1.0f + std::exp(-g))) * up[i]; }
+#elif defined(__AVX2__)
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 g = _mm256_loadu_ps(gate + i);
+        __m256 u = _mm256_loadu_ps(up + i);
+        __m256 e = fast_exp_avx2(_mm256_sub_ps(zero, g));
+        __m256 s = _mm256_div_ps(g, _mm256_add_ps(one, e));
+        _mm256_storeu_ps(gate + i, _mm256_mul_ps(s, u));
+    }
+    for (; i < n; ++i) { float g = gate[i]; gate[i] = (g / (1.0f + std::exp(-g))) * up[i]; }
 #else
     for (int i = 0; i < n; ++i) { float g = gate[i]; gate[i] = (g / (1.0f + std::exp(-g))) * up[i]; }
 #endif
@@ -283,6 +371,16 @@ inline void silu_vec_simd(float* x, int n) {
         __m512 g = _mm512_loadu_ps(x + i);
         __m512 e = fast_exp_avx512(_mm512_sub_ps(zero, g));
         _mm512_storeu_ps(x + i, _mm512_div_ps(g, _mm512_add_ps(one, e)));
+    }
+    for (; i < n; ++i) { float g = x[i]; x[i] = g / (1.0f + std::exp(-g)); }
+#elif defined(__AVX2__)
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 g = _mm256_loadu_ps(x + i);
+        __m256 e = fast_exp_avx2(_mm256_sub_ps(zero, g));
+        _mm256_storeu_ps(x + i, _mm256_div_ps(g, _mm256_add_ps(one, e)));
     }
     for (; i < n; ++i) { float g = x[i]; x[i] = g / (1.0f + std::exp(-g)); }
 #else
@@ -337,6 +435,20 @@ inline void bf16_to_fp32_vec(const uint16_t* src, float* dst, int n, bool accum 
         __m512 vf = _mm512_castsi512_ps(v32);
         if (accum) vf = _mm512_add_ps(vf, _mm512_loadu_ps(dst + i));
         _mm512_storeu_ps(dst + i, vf);
+    }
+    for (; i < n; ++i) {
+        uint32_t u = uint32_t(src[i]) << 16;
+        float f = 0.0f; std::memcpy(&f, &u, 4);
+        if (accum) dst[i] += f; else dst[i] = f;
+    }
+#elif defined(__AVX2__)
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m128i v16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        __m256i v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+        __m256 vf = _mm256_castsi256_ps(v32);
+        if (accum) vf = _mm256_add_ps(vf, _mm256_loadu_ps(dst + i));
+        _mm256_storeu_ps(dst + i, vf);
     }
     for (; i < n; ++i) {
         uint32_t u = uint32_t(src[i]) << 16;
@@ -405,6 +517,9 @@ struct Q4DecodeMatrix {
 #if defined(__AVX512F__)
             const __m128i mask_lo = _mm_set1_epi8(0x0F);
             const __m512i bias8   = _mm512_set1_epi32(8);
+#elif defined(__AVX2__)
+            const __m128i mask_lo = _mm_set1_epi8(0x0F);
+            const __m256i bias8   = _mm256_set1_epi32(8);
 #endif
             for (int r = r0; r < r1; ++r) {
                 const float* sc = scales.data() + size_t(r) * nb;
@@ -425,6 +540,25 @@ struct Q4DecodeMatrix {
                     acc1 = _mm512_fmadd_ps(_mm512_mul_ps(w1, vd), x1, acc1);
                 }
                 y[r] = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#elif defined(__AVX2__)
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                for (int b = 0; b < nb; ++b) {
+                    __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qptr + b * 16));
+                    __m128i lo8 = _mm_and_si128(packed, mask_lo);
+                    __m128i hi8 = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo);
+                    __m256 vd = _mm256_set1_ps(sc[b]);
+                    __m256 w0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(lo8), bias8));
+                    __m256 w1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(lo8, 8)), bias8));
+                    __m256 w2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(hi8), bias8));
+                    __m256 w3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(hi8, 8)), bias8));
+                    const float* xp = x + b * 32;
+                    acc0 = _mm256_fmadd_ps(_mm256_mul_ps(w0, vd), _mm256_loadu_ps(xp +  0), acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_mul_ps(w1, vd), _mm256_loadu_ps(xp +  8), acc1);
+                    acc0 = _mm256_fmadd_ps(_mm256_mul_ps(w2, vd), _mm256_loadu_ps(xp + 16), acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_mul_ps(w3, vd), _mm256_loadu_ps(xp + 24), acc1);
+                }
+                y[r] = hsum256_ps(_mm256_add_ps(acc0, acc1));
 #else
                 float sum = 0.0f;
                 for (int b = 0; b < nb; ++b) {

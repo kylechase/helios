@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -78,6 +79,7 @@ public:
     uint64_t total_prefetches = 0;
     uint64_t prefetch_hits    = 0;
     double   total_io_ms      = 0.0;
+    std::function<void(uint8_t*)> custom_slab_free_;
 
     MoeExpertCache() = default;
     ~MoeExpertCache() { shutdown(); }
@@ -88,9 +90,11 @@ public:
         wait_prefetch();
         reader.close_all();
         if (slab_ptr) {
-            std::free(slab_ptr);
+            if (custom_slab_free_) custom_slab_free_(slab_ptr);
+            else std::free(slab_ptr);
             slab_ptr = nullptr;
         }
+        custom_slab_free_ = nullptr;
         slab_bytes = 0;
         num_slots  = 0;
         enabled    = false;
@@ -183,7 +187,9 @@ public:
                         bool want_direct = true,
                         bool enable_prefetch = true,
                         int pin_layer_idx = -1,
-                        int max_slots_override = 0) {
+                        int max_slots_override = 0,
+                        std::function<uint8_t*(size_t)> custom_alloc = nullptr,
+                        std::function<void(uint8_t*)> custom_free = nullptr) {
         shutdown();
         int fd = ::open(cache_path.c_str(), O_RDONLY);
         if (fd < 0) return false;
@@ -212,7 +218,14 @@ public:
         }
         slab_bytes = size_t(num_slots) * slot_stride;
 
-        if (posix_memalign(reinterpret_cast<void**>(&slab_ptr), 4096, slab_bytes) != 0) {
+        if (custom_alloc) {
+            slab_ptr = custom_alloc(slab_bytes);
+            if (!slab_ptr) {
+                shutdown();
+                return false;
+            }
+            custom_slab_free_ = std::move(custom_free);
+        } else if (posix_memalign(reinterpret_cast<void**>(&slab_ptr), 4096, slab_bytes) != 0) {
             shutdown();
             return false;
         }

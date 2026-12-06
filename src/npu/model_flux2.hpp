@@ -69,7 +69,7 @@ struct Flux2KleinNpuModel {
     struct WeightMat {
         int N = 0, K = 0;
         std::vector<uint16_t> bf16;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         std::unique_ptr<Xdna1024Engine::PinnedMatrix> xdna_pm;
 #endif
     };
@@ -143,7 +143,7 @@ struct Flux2KleinNpuModel {
         wm.N = N;
         wm.K = K;
         bool pinned = false;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (xdna && xdna->dev && xdna->dev->info.open_ok) {
             wm.xdna_pm = xdna->pin_weight_padded(tmp, N, K, prefer_tile3072);
             pinned = (wm.xdna_pm != nullptr);
@@ -378,7 +378,7 @@ struct Flux2KleinNpuModel {
     void linear_multi(const float* A, int M, int K,
                       const std::vector<std::pair<WeightMat*, float*>>& outs,
                       bool accum_out = false) {
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (xdna && M >= 2) {
             std::vector<std::pair<Xdna1024Engine::PinnedMatrix*, float*>> xouts;
             bool all_ok = true;

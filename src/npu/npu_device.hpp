@@ -18,6 +18,12 @@
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_kernel.h>
 #include <xrt/xrt_uuid.h>
+#elif defined(HALO_USE_INTEL_NPU)
+#include <level_zero/ze_api.h>
+#include <openvino/openvino.hpp>
+#include <openvino/op/matmul.hpp>
+#include <openvino/op/parameter.hpp>
+#include <openvino/op/result.hpp>
 #endif
 
 namespace halo::npu {
@@ -32,6 +38,20 @@ struct NpuDeviceInfo {
         true;
 #else
         false;
+#endif
+    bool intel_npu_compiled =
+#ifdef HALO_USE_INTEL_NPU
+        true;
+#else
+        false;
+#endif
+    std::string backend_name =
+#ifdef HALO_USE_XRT
+        "amd-xdna2-xrt";
+#elif defined(HALO_USE_INTEL_NPU)
+        "intel-npu5-openvino";
+#else
+        "cpu-only";
 #endif
     bool open_ok = false;
     std::string error;
@@ -97,6 +117,8 @@ struct NpuDevice {
     int default_wait_timeout_ms = 10000;
 #ifdef HALO_USE_XRT
     std::unique_ptr<xrt::device> xrt_dev;
+#elif defined(HALO_USE_INTEL_NPU)
+    std::unique_ptr<ov::Core> ov_core;
 #endif
 
     static std::string read_trimmed(const std::string& p) {
@@ -149,9 +171,68 @@ struct NpuDevice {
             info.error = std::string("xrt::device(0) failed: ") + e.what();
             return false;
         }
+#elif defined(HALO_USE_INTEL_NPU)
+        try {
+            // Probe Level Zero VPU/NPU device metadata if available
+            std::string l0_desc;
+            if (zeInit(0) == ZE_RESULT_SUCCESS) {
+                uint32_t ndrv = 0;
+                zeDriverGet(&ndrv, nullptr);
+                std::vector<ze_driver_handle_t> drvs(ndrv);
+                if (ndrv > 0 && zeDriverGet(&ndrv, drvs.data()) == ZE_RESULT_SUCCESS) {
+                    for (uint32_t i = 0; i < ndrv && l0_desc.empty(); ++i) {
+                        uint32_t ndev = 0;
+                        zeDeviceGet(drvs[i], &ndev, nullptr);
+                        std::vector<ze_device_handle_t> devs(ndev);
+                        if (ndev > 0 && zeDeviceGet(drvs[i], &ndev, devs.data()) == ZE_RESULT_SUCCESS) {
+                            for (uint32_t j = 0; j < ndev; ++j) {
+                                ze_device_properties_t dp{};
+                                dp.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                                if (zeDeviceGetProperties(devs[j], &dp) == ZE_RESULT_SUCCESS &&
+                                    dp.type == ZE_DEVICE_TYPE_VPU) {
+                                    char buf[320];
+                                    std::snprintf(buf, sizeof(buf), "%.255s (0x%x)", dp.name, dp.deviceId);
+                                    l0_desc = buf;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ov_core = std::make_unique<ov::Core>();
+            auto devs = ov_core->get_available_devices();
+            bool has_npu = false;
+            for (const auto& d : devs) {
+                if (d == "NPU") { has_npu = true; break; }
+            }
+            if (!has_npu) {
+                ov_core.reset();
+                info.open_ok = false;
+                info.error = "OpenVINO did not enumerate an Intel NPU device (check /dev/accel/accel0 and intel-level-zero-npu)";
+                return false;
+            }
+            const char* cache_env = std::getenv("HELIOS_NPU_CACHE_DIR");
+            std::string cache_dir = (cache_env && cache_env[0]) ? cache_env : "/tmp/helios_ov_npu_cache";
+            std::error_code ec;
+            std::filesystem::create_directories(cache_dir, ec);
+            try { ov_core->set_property("NPU", ov::cache_dir(cache_dir)); } catch (...) {}
+            std::string ov_name;
+            try { ov_name = ov_core->get_property("NPU", ov::device::full_name); } catch (...) {}
+            if (!l0_desc.empty()) info.fw_version = l0_desc;
+            else if (!ov_name.empty()) info.fw_version = ov_name;
+            info.open_ok = true;
+            info.error.clear();
+            return true;
+        } catch (const std::exception& e) {
+            ov_core.reset();
+            info.open_ok = false;
+            info.error = std::string("Intel NPU 5 init failed: ") + e.what();
+            return false;
+        }
 #else
         info.open_ok = false;
-        info.error = "Binary compiled without XRT (build with make USE_XRT=1 or Dockerfile.npu)";
+        info.error = "Binary compiled without XRT or Intel NPU (build with USE_XRT=1 or USE_INTEL_NPU=1)";
         return false;
 #endif
     }
@@ -159,6 +240,8 @@ struct NpuDevice {
     void close() {
 #ifdef HALO_USE_XRT
         xrt_dev.reset();
+#elif defined(HALO_USE_INTEL_NPU)
+        ov_core.reset();
 #endif
         info.open_ok = false;
     }
@@ -192,10 +275,57 @@ struct NpuDevice {
             res.message = "NPU circuit breaker OPEN (last fault: " + breaker.last_error() + ")";
             return res;
         }
-#ifndef HALO_USE_XRT
+#if !defined(HALO_USE_XRT) && !defined(HALO_USE_INTEL_NPU)
         (void)xclbin_path; (void)insts_path; (void)kernel_name; (void)M; (void)K; (void)N; (void)wait_timeout_ms;
         res.ok = false;
-        res.message = "XRT not enabled in this build (rebuild with USE_XRT=1)";
+        res.message = "NPU hardware backend not enabled in this build (rebuild with USE_XRT=1 or USE_INTEL_NPU=1)";
+        return res;
+#elif defined(HALO_USE_INTEL_NPU)
+        (void)xclbin_path; (void)insts_path; (void)kernel_name; (void)wait_timeout_ms;
+        if (!info.open_ok || !ov_core) {
+            res.ok = false;
+            res.message = "Intel NPU 5 device not open: " + info.error;
+            return res;
+        }
+        try {
+            auto pA = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(M), size_t(K)});
+            auto pB = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{size_t(N), size_t(K)});
+            auto mm = std::make_shared<ov::op::v0::MatMul>(pA, pB, false, true);
+            auto rs = std::make_shared<ov::op::v0::Result>(mm);
+            auto model = std::make_shared<ov::Model>(ov::ResultVector{rs}, ov::ParameterVector{pA, pB}, "helios_npu5_soak");
+            auto compiled = ov_core->compile_model(model, "NPU");
+            auto req = compiled.create_infer_request();
+            auto tA = req.get_input_tensor(0);
+            auto tB = req.get_input_tensor(1);
+            auto* pa = tA.data<ov::float16>();
+            auto* pb = tB.data<ov::float16>();
+            for (size_t i = 0; i < size_t(M) * K; ++i) pa[i] = ov::float16(0.0625f);
+            for (size_t i = 0; i < size_t(N) * K; ++i) pb[i] = ov::float16(0.125f);
+            req.infer(); // warmup
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) req.infer();
+            auto t1 = std::chrono::steady_clock::now();
+            const auto* pc = req.get_output_tensor(0).data<ov::float16>();
+            const float expected = float(K) * 0.0625f * 0.125f;
+            float max_err = 0.0f;
+            for (size_t i = 0; i < size_t(M) * N; ++i) {
+                float err = std::abs(float(pc[i]) - expected);
+                if (err > max_err) max_err = err;
+            }
+            breaker.record_success();
+            res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            res.avg_ms = res.elapsed_ms / std::max(1, iters);
+            double ops = 2.0 * double(M) * double(K) * double(N);
+            res.gops = (ops / (res.avg_ms * 1e-3)) / 1e9;
+            res.max_abs_err = max_err;
+            res.ok = true;
+            res.message = "Intel NPU 5 FP16 GEMM soak passed";
+        } catch (const std::exception& e) {
+            std::string err = std::string("Intel NPU 5 GEMM execution failed: ") + e.what();
+            if (breaker.record_fault(err)) close();
+            res.ok = false;
+            res.message = err;
+        }
         return res;
 #else
         if (!info.open_ok || !xrt_dev) {

@@ -73,7 +73,7 @@ struct Qwen35LayerWeights {
     Q4DecodeMatrix q4_wq, q4_wk, q4_wv, q4_wo;
     Q4DecodeMatrix q4_ffn_gate, q4_ffn_up, q4_ffn_down;
 
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
     std::unique_ptr<Xdna1024Engine::PinnedMatrix> p_qkv, p_gate, p_ssm_out;
     std::unique_ptr<Xdna1024Engine::PinnedMatrix> p_wq, p_wk, p_wv, p_wo;
     std::unique_ptr<Xdna1024Engine::PinnedMatrix> p_ffn_gate, p_ffn_up, p_ffn_down;
@@ -222,7 +222,7 @@ struct Qwen35NpuModel {
                     lw.ssm_a       = Qwen3NpuModel::read_tensor_f32(gf.get(p + "ssm_a"));
                     lw.ssm_dt_bias = Qwen3NpuModel::read_tensor_f32(gf.get(p + "ssm_dt.bias"));
                     lw.ssm_norm    = Qwen3NpuModel::read_tensor_f32(gf.get(p + "ssm_norm.weight"));
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                     lw.p_qkv     = xdna->pin_weight_padded(lw.w_qkv, qkv_dim, cfg.d_model);
                     lw.p_gate    = xdna->pin_weight_padded(lw.w_gate, inner, cfg.d_model);
                     lw.p_ssm_out = xdna->pin_weight_padded(lw.w_ssm_out, cfg.d_model, inner);
@@ -242,7 +242,7 @@ struct Qwen35NpuModel {
                     lw.wo = Qwen3NpuModel::read_tensor_bf16(gf.get(p + "attn_output.weight"));
                     lw.q_norm = Qwen3NpuModel::read_tensor_f32(gf.get(p + "attn_q_norm.weight"));
                     lw.k_norm = Qwen3NpuModel::read_tensor_f32(gf.get(p + "attn_k_norm.weight"));
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                     lw.p_wq = xdna->pin_weight_padded(lw.wq, Q_full, cfg.d_model);
                     lw.p_wk = xdna->pin_weight_padded(lw.wk, KV_dim, cfg.d_model);
                     lw.p_wv = xdna->pin_weight_padded(lw.wv, KV_dim, cfg.d_model);
@@ -263,7 +263,7 @@ struct Qwen35NpuModel {
                 lw.w_ffn_gate = Qwen3NpuModel::read_tensor_bf16(gf.get(p + "ffn_gate.weight"));
                 lw.w_ffn_up   = Qwen3NpuModel::read_tensor_bf16(gf.get(p + "ffn_up.weight"));
                 lw.w_ffn_down = Qwen3NpuModel::read_tensor_bf16(gf.get(p + "ffn_down.weight"));
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                 lw.p_ffn_gate = xdna->pin_weight_padded(lw.w_ffn_gate, cfg.ffn_dim, cfg.d_model);
                 lw.p_ffn_up   = xdna->pin_weight_padded(lw.w_ffn_up,   cfg.ffn_dim, cfg.d_model);
                 lw.p_ffn_down = xdna->pin_weight_padded(lw.w_ffn_down, cfg.d_model, cfg.ffn_dim);
@@ -335,11 +335,11 @@ struct Qwen35NpuModel {
     void linear_proj(const float* A, int T, int K, int N,
                      const std::vector<uint16_t>& w_bf16,
                      const Q4DecodeMatrix& w_q4,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                      Xdna1024Engine::PinnedMatrix* pm,
 #endif
                      float* C) {
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
         if (T >= npu_min_m && pm && xdna->gemm_pipelined(A, pm, C, T, K)) return;
 #endif
         if (T == 1 && use_q4_decode && w_q4.rows == N) {
@@ -421,7 +421,7 @@ struct Qwen35NpuModel {
             if (!lw.is_full_attn) {
                 // --- Gated DeltaNet ---
                 bool npu_ok = false;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                 if (T >= npu_min_m && lw.p_qkv && lw.p_gate) {
                     npu_ok = xdna->gemm_pipelined_multi(xn.data(), T, D,
                         {{lw.p_qkv.get(), qkv.data()}, {lw.p_gate.get(), z_gate.data()}});
@@ -429,12 +429,12 @@ struct Qwen35NpuModel {
 #endif
                 if (!npu_ok) {
                     linear_proj(xn.data(), T, D, qkv_dim, lw.w_qkv, lw.q4_qkv,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                                 nullptr,
 #endif
                                 qkv.data());
                     linear_proj(xn.data(), T, D, inner, lw.w_gate, lw.q4_gate,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                                 nullptr,
 #endif
                                 z_gate.data());
@@ -602,7 +602,7 @@ struct Qwen35NpuModel {
 
                 if (prof) { t_gdn += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
                 linear_proj(gdn_y.data(), T, inner, D, lw.w_ssm_out, lw.q4_ssm_out,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                             lw.p_ssm_out.get(),
 #endif
                             proj.data());
@@ -618,7 +618,7 @@ struct Qwen35NpuModel {
             } else {
                 // --- Full Gated Attention ---
                 bool npu_ok = false;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                 if (T >= npu_min_m && lw.p_wq && lw.p_wk && lw.p_wv) {
                     npu_ok = xdna->gemm_pipelined_multi(xn.data(), T, D,
                         {{lw.p_wq.get(), q_full.data()}, {lw.p_wk.get(), k_new.data()}, {lw.p_wv.get(), v_new.data()}});
@@ -626,17 +626,17 @@ struct Qwen35NpuModel {
 #endif
                 if (!npu_ok) {
                     linear_proj(xn.data(), T, D, Q_full, lw.wq, lw.q4_wq,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                                 nullptr,
 #endif
                                 q_full.data());
                     linear_proj(xn.data(), T, D, KV_dim, lw.wk, lw.q4_wk,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                                 nullptr,
 #endif
                                 k_new.data());
                     linear_proj(xn.data(), T, D, KV_dim, lw.wv, lw.q4_wv,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                                 nullptr,
 #endif
                                 v_new.data());
@@ -693,7 +693,7 @@ struct Qwen35NpuModel {
 
                 if (prof) { t_attn += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
                 linear_proj(attn_out.data(), T, Q_dim, D, lw.wo, lw.q4_wo,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                             lw.p_wo.get(),
 #endif
                             proj.data());
@@ -723,7 +723,7 @@ struct Qwen35NpuModel {
             }
             if (prof) { t_misc += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
             bool ffn_npu_ok = false;
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
             if (T >= npu_min_m && lw.p_ffn_gate && lw.p_ffn_up) {
                 ffn_npu_ok = xdna->gemm_pipelined_multi(xn.data(), T, D,
                     {{lw.p_ffn_gate.get(), gate.data()}, {lw.p_ffn_up.get(), up.data()}});
@@ -731,12 +731,12 @@ struct Qwen35NpuModel {
 #endif
             if (!ffn_npu_ok) {
                 linear_proj(xn.data(), T, D, F, lw.w_ffn_gate, lw.q4_ffn_gate,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                             nullptr,
 #endif
                             gate.data());
                 linear_proj(xn.data(), T, D, F, lw.w_ffn_up, lw.q4_ffn_up,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                             nullptr,
 #endif
                             up.data());
@@ -751,7 +751,7 @@ struct Qwen35NpuModel {
             }
             if (prof) { t_misc += ms_since(t0); t0 = std::chrono::steady_clock::now(); }
             linear_proj(gate.data(), T, F, D, lw.w_ffn_down, lw.q4_ffn_down,
-#ifdef HALO_USE_XRT
+#if defined(HALO_USE_XRT) || defined(HALO_USE_INTEL_NPU)
                         lw.p_ffn_down.get(),
 #endif
                         proj.data());

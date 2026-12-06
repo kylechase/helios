@@ -605,21 +605,28 @@ struct NpuManager {
             active_ids.insert(spec->id);
         }
 
-        // 1. Strix Halo GPU fabric clock safety check (prevents hard hangs under concurrent GPU+NPU load)
+        // 1. Strix Halo GPU fabric clock safety check (prevents hard hangs under concurrent AMD GPU+XDNA2 load).
+        //    On non-AMD hosts (e.g., Intel Panther Lake NPU 5), pp_dpm_fclk does not exist and is not required.
         fabric = FabricGuard::ensure_locked(cfg.pin_fclk, drm_roots);
+#ifdef HALO_USE_INTEL_NPU
+        if (!fabric.found) {
+            fabric.locked = true;
+            fabric.message = "Intel host detected (AMD Strix Halo pp_dpm_fclk guard disabled)";
+        }
+#endif
         fprintf(stderr, "[helios-npu] FabricGuard: %s\n", fabric.message.c_str());
         if (cfg.require_fclk_lock && !fabric.locked && !cfg.allow_without_hw) {
             fprintf(stderr, "[helios-npu] REFUSING to enable NPU while GPU fabric clock is unlocked!\n");
             return false;
         }
 
-        // 2. Open XDNA2 NPU device
+        // 2. Open NPU device (AMD XDNA2 via XRT or Intel NPU 5 via Level Zero + OpenVINO)
         bool dev_ok = device.open(cfg.device_path, sys_roots);
         if (dev_ok) {
-            fprintf(stderr, "[helios-npu] Opened %s (fw=%s, xrt=%s)\n",
+            fprintf(stderr, "[helios-npu] Opened %s (backend=%s, fw=%s)\n",
                     device.info.device_path.c_str(),
-                    device.info.fw_version.empty() ? "unknown" : device.info.fw_version.c_str(),
-                    device.info.xrt_compiled ? "yes" : "no");
+                    device.info.backend_name.c_str(),
+                    device.info.fw_version.empty() ? "unknown" : device.info.fw_version.c_str());
         } else {
             fprintf(stderr, "[helios-npu] Device open status: %s\n", device.info.error.c_str());
             if (!cfg.allow_without_hw) return false;
@@ -720,7 +727,9 @@ struct NpuManager {
         oss << "{\"enabled\":" << (enabled() ? "true" : "false")
             << ",\"device\":\"" << esc(device.info.device_path) << "\""
             << ",\"device_open\":" << (device.info.open_ok ? "true" : "false")
+            << ",\"backend\":\"" << esc(device.info.backend_name) << "\""
             << ",\"xrt_compiled\":" << (device.info.xrt_compiled ? "true" : "false")
+            << ",\"intel_npu_compiled\":" << (device.info.intel_npu_compiled ? "true" : "false")
             << ",\"fw_version\":\"" << esc(device.info.fw_version) << "\""
             << ",\"fclk_locked\":" << (fabric.locked ? "true" : "false")
             << ",\"fclk_mhz\":" << fabric.active_mhz
