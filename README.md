@@ -102,6 +102,8 @@ Embedded NPU models load from `/models/npu/<model-id>/` when listed in `HELIOS_N
 | `POST /v1/audio/speech` | Text-to-speech (`wav` or `pcm` at 24 kHz, `voice`, `language`, `speed`) |
 | `GET /v1/audio/voices` | Available TTS voice IDs |
 | `POST /v1/images/generations` | Image generation (`b64_json` PNG) |
+| `POST /v1/vision/infer` | Cactus Mirage 54.1M (all 583 tensors on GPU): object detection, 128×128 instance masks, batched CTC Latin OCR, zero-shot `name_head` watch-list classification, and 8-layer Scene-Graph decoding with 1-layer MTP speculative decoding (raw JPEG/PNG or JSON) |
+| `POST /v1/vision/infer_batch` | Multi-camera batched Cactus Mirage 54.1M vision inference (binary framed or JSON) |
 | `GET /v1/loras` | Loaded LoRA adapters |
 | `GET /v1/models` | Active GPU and NPU models |
 | `GET /v1/memory` | Process RSS, cache stats, and NPU state |
@@ -127,6 +129,9 @@ Text generation endpoints accept `temperature`, `top_k`, `top_p`, `min_p`, `pres
 | `--npu-ttl` | `HELIOS_NPU_TTL` | pinned | `off`, `balanced`, `aggressive`, or per-model `id=300s:lazy` |
 | `--npu-pin-fclk` | `HELIOS_NPU_PIN_FCLK` | `0` | Pin Strix Halo fabric clock to 2000 MHz |
 | `--npu-isolated` | `HELIOS_NPU_ISOLATED` | `0` | Run NPU models in a supervised child worker process |
+| `--mirage-weights` | `HELIOS_MIRAGE_WEIGHTS` | off | Path to Cactus Mirage 51.3M safetensors directory (enables `/v1/vision/infer*`, works standalone with `--model none` or alongside LLM) |
+| `--mirage-describe` | - | off | Run single-image Cactus Mirage 51.3M inference and emit JSON (`--mirage-masks 0\|1`, `--mirage-ocr 0\|1`) |
+| `--mirage-bench` | - | off | Benchmark native GPU Cactus Mirage 51.3M throughput across `B=1, 4, 8, 12` |
 
 Persistent prefix caching automatically checkpoints both the system+tools boundary and completed prompts, so separate sessions sharing the same system prompt and tool definitions hit the NVMe cache on turn one.
 
@@ -139,6 +144,8 @@ Measured on AMD Strix Halo (`gfx1151`, `q4` profile, Mode 1 `nvme` PLE cache, 26
 - Decode with adaptive MTP speculative decoding: 90 to 125 tok/s depending on temperature and prompt repetition
 - NVMe prefix checkpoint restore: 26 to 70 ms for 600 to 11,000 token prefixes
 - Local `qwen3-tts` (0.6B CustomVoice): 4.16 s of 24 kHz audio in 5.81 s on CPU/NPU with zero GPU contention
+- Native Cactus Mirage 54.1M vision (all 583 tensors on GPU, HIP + RDNA 3.5 WMMA + HIP Graphs on Strix Halo 8060S): 452 img/s GPU / 436 img/s E2E (`B=12` detect-only), 0.13–0.18 ms GPU `name_head` watch-list (~95 FPS E2E with masks), 1.50 ms batched GPU CTC OCR, and 1,175–1,228 tok/s Scene-Graph decoding with 1-layer MTP (+55% over 769 tok/s without MTP)
+- Native Cactus Mirage 54.1M vision (all 583 tensors on GPU, SYCL + oneMKL Xe3 XMX + SYCL Graphs on Intel Arc B390): 104 img/s GPU / 102 img/s E2E (`B=12` detect-only), 0.27–0.60 ms GPU `name_head` watch-list (~45 FPS E2E with masks), 2.47 ms batched GPU CTC OCR, and 398–440 tok/s Scene-Graph decoding with 1-layer MTP (+63% over 244 tok/s without MTP)
 
 ## License and attribution
 

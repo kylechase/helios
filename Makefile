@@ -20,7 +20,7 @@ LDFLAGS  += -lze_loader -lopenvino
 endif
 TARGET_BIN ?= helios-sycl
 all: $(TARGET_BIN)
-$(TARGET_BIN): src/engine_sycl.cpp src/sycl_runtime.hpp src/kernels_sycl.hpp src/decode_simd16_sycl.hpp src/wmma_sycl.hpp src/vision_sycl.hpp src/repack_cache.hpp src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
+$(TARGET_BIN): src/engine_sycl.cpp src/sycl_runtime.hpp src/kernels_sycl.hpp src/decode_simd16_sycl.hpp src/wmma_sycl.hpp src/vision_sycl.hpp src/mirage_vocab.hpp src/mirage_common.hpp src/mirage_sycl.hpp src/repack_cache.hpp src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
 	$(ICPX) $(CXXFLAGS) src/engine_sycl.cpp -o $(TARGET_BIN) $(LDFLAGS)
 else
 CXXFLAGS = -O3 -std=c++20 --offload-arch=gfx1151 -I/opt/rocm/include
@@ -30,7 +30,7 @@ CXXFLAGS += -DHALO_USE_XRT -DHALO_USE_ZLIB -mavx512f -mavx512bw -mavx512vl -mavx
 LDFLAGS  += -L$(XRT_DIR)/lib -L$(XRT_DIR)/lib/x86_64-linux-gnu -L/opt/xilinx/xrt/lib -lxrt_coreutil -lz
 endif
 all: helios
-helios: src/engine.hip src/kernels.cuh src/wmma_kernels.cuh src/vision.cuh src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
+helios: src/engine.hip src/kernels.cuh src/wmma_kernels.cuh src/vision.cuh src/mirage_vocab.hpp src/mirage_common.hpp src/mirage_hip.cuh src/gguf.hpp src/tokenizer.hpp src/server.hpp $(OFFLOAD_HDRS) $(NPU_HDRS)
 	$(HIPCC) $(CXXFLAGS) src/engine.hip -o helios $(LDFLAGS)
 endif
 

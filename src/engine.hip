@@ -2,6 +2,7 @@
 #include "vision.cuh"
 #include "tokenizer.hpp"
 #include "server.hpp"
+#include "mirage_hip.cuh"
 #include "ple_cache.hpp"
 #include "moe_cache.hpp"
 #include "prefix_disk_cache.hpp"
@@ -4604,6 +4605,13 @@ int main(int argc, char** argv) {
     bool npu_embed_verify = false;
     bool npu_rerank_verify = false;
     bool npu_phase2_verify = false;
+    std::string mirage_weights_path;
+    if (const char* env_mw = getenv_helios("HELIOS_MIRAGE_WEIGHTS", "HALO_MIRAGE_WEIGHTS")) mirage_weights_path = env_mw;
+    std::string mirage_describe_img;
+    std::string mirage_bench_img;
+    bool mirage_masks_opt = true;
+    bool mirage_ocr_opt = true;
+    int mirage_bench_frames = 10;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) main_gguf = argv[++i];
@@ -4703,6 +4711,58 @@ int main(int argc, char** argv) {
         else if (a == "--moe-q8" && i + 1 < argc) {
             ++i;
         }
+        else if (a == "--mirage-weights" && i + 1 < argc) mirage_weights_path = argv[++i];
+        else if (a == "--mirage-describe" && i + 1 < argc) { mirage_describe_img = argv[++i]; do_verify = false; }
+        else if (a == "--mirage-bench" && i + 1 < argc) { mirage_bench_img = argv[++i]; do_verify = false; }
+        else if (a == "--mirage-masks" && i + 1 < argc) mirage_masks_opt = (std::atoi(argv[++i]) != 0);
+        else if (a == "--mirage-ocr" && i + 1 < argc) mirage_ocr_opt = (std::atoi(argv[++i]) != 0);
+        else if (a == "--mirage-frames" && i + 1 < argc) mirage_bench_frames = std::max(1, std::atoi(argv[++i]));
+    }
+
+    // Standalone Mirage GPU CLI modes (--mirage-describe / --mirage-bench) skip loading 35B Qwen4!
+    if (!mirage_describe_img.empty() || !mirage_bench_img.empty()) {
+        if (mirage_weights_path.empty()) {
+            fprintf(stderr, "[helios-mirage-hip] ERROR: --mirage-weights <dir> is required\n");
+            return 1;
+        }
+        halo::mirage::MirageHipEngine meng;
+        if (!meng.load(mirage_weights_path)) return 2;
+        if (!mirage_describe_img.empty()) {
+            halo::mirage::MirageRgbImage img;
+            if (!halo::mirage::load_image_file(mirage_describe_img, img)) {
+                fprintf(stderr, "[helios-mirage-hip] ERROR: failed to load image %s\n", mirage_describe_img.c_str());
+                return 3;
+            }
+            halo::mirage::MirageDescribeOptions opts;
+            opts.include_masks = mirage_masks_opt;
+            opts.include_ocr = mirage_ocr_opt;
+            auto rec = meng.process_image(img, opts);
+            printf("%s\n", halo::mirage::serialize_vision_record_json(rec).c_str());
+            return 0;
+        }
+        if (!mirage_bench_img.empty()) {
+            halo::mirage::MirageRgbImage img;
+            if (!halo::mirage::load_image_file(mirage_bench_img, img)) {
+                fprintf(stderr, "[helios-mirage-hip] ERROR: failed to load image %s\n", mirage_bench_img.c_str());
+                return 3;
+            }
+            meng.run_benchmark(img, mirage_bench_frames);
+            return 0;
+        }
+    }
+
+    // Mirage-only HTTP server mode (--serve --mirage-weights <dir> --model none)
+    if (do_serve && !mirage_weights_path.empty() && main_gguf == "none") {
+        halo::mirage::MirageHipEngine meng;
+        if (!meng.load(mirage_weights_path)) return 2;
+        halo::OpenAIServer srv;
+        srv.model_name = "none";
+        srv.mirage_enabled = true;
+        srv.mirage_vision_handler = [&](const std::string& p, const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return halo::mirage::handle_mirage_http_request(meng, p, hdrs, b);
+        };
+        srv.serve(host, port);
+        return 0;
     }
 
     halo::npu::NpuManager npu_mgr;
@@ -4918,6 +4978,10 @@ int main(int argc, char** argv) {
     if (do_serve && !mmproj_gguf.empty() && mmproj_gguf != "none") {
         eng.vision.load(mmproj_gguf, eng.stream);
     }
+    halo::mirage::MirageHipEngine mirage_eng;
+    if (do_serve && !mirage_weights_path.empty() && mirage_weights_path != "none") {
+        mirage_eng.load(mirage_weights_path);
+    }
 
     if (do_serve) {
         // Quick warmup to capture HIP Graphs (T=1,2,3) and pre-load rocBLAS Tensile kernels (eliminates 58ms chunk0 cold load!)
@@ -4987,6 +5051,12 @@ int main(int argc, char** argv) {
         };
         if (npu_isolated && !npu_cfg.requested_models.empty()) srv.npu_sup = &npu_sup;
         else srv.npu = &npu_mgr;
+        if (mirage_eng.loaded) {
+            srv.mirage_enabled = true;
+            srv.mirage_vision_handler = [&](const std::string& p, const std::map<std::string, std::string>& hdrs, const std::string& b) {
+                return halo::mirage::handle_mirage_http_request(mirage_eng, p, hdrs, b);
+            };
+        }
         srv.handler = [&](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)> cb) {
             return sched.submit(req, std::move(cb));
         };

@@ -974,6 +974,12 @@ struct OpenAIServer {
     std::function<std::string()> memory_json_provider;
     std::function<std::string()> metrics_provider;
     std::function<std::string()> loras_json_provider;
+    using VisionHandlerFn = std::function<halo::npu::NpuHttpResponse(
+        const std::string& path,
+        const std::map<std::string, std::string>& headers_lower,
+        const std::string& body)>;
+    VisionHandlerFn mirage_vision_handler;
+    bool mirage_enabled = false;
     std::string model_name = "helios";
     std::string default_reasoning_effort = "low"; // Qwen4 native: "off", "low", "high", "xhigh"
     halo::npu::NpuManager* npu = nullptr;
@@ -1431,10 +1437,34 @@ struct OpenAIServer {
         size_t qpos = path.find('?');
         if (qpos != std::string::npos) path.resize(qpos);
         std::string body   = is_chunked ? std::move(chunked_body) : req.substr(header_end + 4, content_len);
+        std::map<std::string, std::string> headers_lower;
+        {
+            size_t lp = req.find("\r\n");
+            while (lp != std::string::npos && lp + 2 < header_end) {
+                size_t start = lp + 2;
+                size_t nl = req.find("\r\n", start);
+                if (nl == std::string::npos || nl > header_end) nl = header_end;
+                size_t colon = req.find(':', start);
+                if (colon != std::string::npos && colon < nl) {
+                    std::string hk = req.substr(start, colon - start);
+                    for (char& ch : hk) ch = char(std::tolower((unsigned char)ch));
+                    size_t vs = colon + 1;
+                    while (vs < nl && (req[vs] == ' ' || req[vs] == '\t')) vs++;
+                    size_t ve = nl;
+                    while (ve > vs && (req[ve - 1] == ' ' || req[ve - 1] == '\t')) ve--;
+                    headers_lower[hk] = req.substr(vs, ve - vs);
+                }
+                if (nl >= header_end) break;
+                lp = nl;
+            }
+        }
 
-        if (path == "/health") {
+        if (path == "/health" || path == "/v1/health") {
             std::ostringstream hj;
             hj << "{\"status\":\"ok\"";
+            if (mirage_enabled) {
+                hj << ",\"mirage\":{\"enabled\":true,\"model\":\"cactus-mirage-51m\"}";
+            }
             if (memory_json_provider) {
                 hj << ",\"process\":" << read_proc_mem_json()
                    << ",\"engine\":" << memory_json_provider();
@@ -1479,21 +1509,47 @@ struct OpenAIServer {
         }
         if (path == "/v1/models") {
             std::ostringstream j;
-            j << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_name)
-              << "\",\"object\":\"model\",\"backend\":\"gpu\"}";
+            j << "{\"object\":\"list\",\"data\":[";
+            bool first_m = true;
+            if (!model_name.empty() && model_name != "none") {
+                j << "{\"id\":\"" << json_escape(model_name)
+                  << "\",\"object\":\"model\",\"backend\":\"gpu\"}";
+                first_m = false;
+            }
+            if (mirage_enabled) {
+                if (!first_m) j << ",";
+                j << "{\"id\":\"cactus-mirage-51m\",\"object\":\"model\",\"backend\":\"gpu\"}";
+                first_m = false;
+            }
             if (npu_sup) {
                 for (const auto& nid : npu_sup->configured_models) {
-                    j << ",{\"id\":\"" << json_escape(nid)
+                    if (!first_m) j << ",";
+                    j << "{\"id\":\"" << json_escape(nid)
                       << "\",\"object\":\"model\",\"backend\":\"npu\"}";
+                    first_m = false;
                 }
             } else if (npu) {
                 for (const auto& nid : npu->model_ids()) {
-                    j << ",{\"id\":\"" << json_escape(nid)
+                    if (!first_m) j << ",";
+                    j << "{\"id\":\"" << json_escape(nid)
                       << "\",\"object\":\"model\",\"backend\":\"npu\"}";
+                    first_m = false;
                 }
             }
             j << "]}";
             send_json(fd, 200, j.str());
+            ::close(fd);
+            return;
+        }
+        // --- Native GPU Cactus Mirage 51.3M Vision Detection / Masks / OCR Endpoints ---
+        if (method == "POST" && (path == "/v1/vision/infer" || path == "/vision/infer" ||
+                                 path == "/v1/vision/infer_batch" || path == "/vision/infer_batch")) {
+            if (mirage_vision_handler) {
+                auto r = mirage_vision_handler(path, headers_lower, body);
+                send_response(fd, r.status, r.content_type, r.body);
+            } else {
+                send_json(fd, 503, "{\"error\":{\"type\":\"mirage_disabled\",\"message\":\"Mirage vision detector not enabled. Start helios with --mirage-weights or HELIOS_MIRAGE_WEIGHTS.\"}}");
+            }
             ::close(fd);
             return;
         }
