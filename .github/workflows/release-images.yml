@@ -1,0 +1,113 @@
+name: Release Container Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag suffix (defaults to short SHA)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: Build & push ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: amd-rocm
+            dockerfile: Dockerfile
+            target: runtime
+            prefix: rocm
+            is_default: true
+          - variant: intel-sycl
+            dockerfile: Dockerfile.intel
+            target: runtime
+            prefix: intel
+            is_default: false
+
+    steps:
+      - name: Free runner disk space for large GPU toolchains
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          PREFIX: ${{ matrix.prefix }}
+          IS_DEFAULT: ${{ matrix.is_default }}
+        run: |
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            IS_RELEASE="true"
+          else
+            VERSION="${INPUT_TAG:-sha-${GITHUB_SHA::7}}"
+            IS_RELEASE="false"
+          fi
+
+          TAGS=("${IMAGE}:${PREFIX}-${VERSION}")
+          if [[ "${IS_DEFAULT}" == "true" ]]; then
+            TAGS+=("${IMAGE}:${VERSION}")
+          fi
+          if [[ "${IS_RELEASE}" == "true" && "${VERSION}" != *-* ]]; then
+            TAGS+=("${IMAGE}:${PREFIX}")
+            if [[ "${IS_DEFAULT}" == "true" ]]; then
+              TAGS+=("${IMAGE}:latest")
+            fi
+          fi
+
+          TAG_ARGS=""
+          for t in "${TAGS[@]}"; do
+            TAG_ARGS="${TAG_ARGS} -t ${t}"
+          done
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag_args=${TAG_ARGS}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build container image (${{ matrix.variant }})
+        run: |
+          docker build \
+            -f "${{ matrix.dockerfile }}" \
+            --target "${{ matrix.target }}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.version=${{ steps.meta.outputs.version }}" \
+            --label "org.opencontainers.image.description=Helios inference server (${{ matrix.variant }})" \
+            ${{ steps.meta.outputs.tag_args }} \
+            .
+
+      - name: Push container image tags to GHCR
+        run: |
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            echo "Pushing ${tag}"
+            docker push "${tag}"
+          done <<< "${{ steps.meta.outputs.tags }}"

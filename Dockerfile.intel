@@ -59,7 +59,7 @@ COPY Makefile ./
 COPY src ./src
 
 # Build Helios Intel SYCL + NPU 5 binary
-RUN bash -c "source /opt/intel/oneapi/setvars.sh --force && make -j BACKEND=sycl USE_INTEL_NPU=1 TARGET_BIN=helios"
+RUN bash -c "set +e; source /opt/intel/oneapi/setvars.sh --force; set -e; make -j BACKEND=sycl USE_INTEL_NPU=1 TARGET_BIN=helios"
 
 EXPOSE 8096
 ENTRYPOINT ["/opt/helios/helios"]

@@ -12,7 +12,17 @@ When running GPU and NPU workloads together on Strix Halo, set `HELIOS_NPU_PIN_F
 
 ## Quick start
 
-Build the container:
+Pull a prebuilt release image from GHCR (published automatically on `v*` git tags):
+
+```bash
+# AMD Strix Halo (ROCm + XDNA2 NPU)
+docker pull ghcr.io/kylechase/helios:latest
+
+# Intel Panther Lake (Arc B390 SYCL + NPU 5)
+docker pull ghcr.io/kylechase/helios:intel
+```
+
+Or build locally:
 
 ```bash
 docker build -t helios:main .
