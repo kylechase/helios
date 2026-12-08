@@ -74,7 +74,14 @@ To run GPU-only, remove `/dev/accel/accel0`, `/sys:/host/sys`, and the `HELIOS_N
 
 ## Models
 
-The GPU engine loads Qwen4-35B-A3B GGUF weights, the separate Engram PLE GGUF file, and an optional BF16 `mmproj` file for image inputs.  Weights are repacked on startup into Strix Halo Q4/Q8 layouts.  In `nvme` PLE mode, the 21.8 GB Engram table stays on disk behind a 512 MiB `io_uring` `O_DIRECT` row cache instead of sitting in RAM.
+The GPU engine loads unmodified upstream Hugging Face weights directly (no custom conversion required):
+
+- **Qwen4-35B-A3B LLM** (optional — pass `--model none` to run Mirage standalone): GGUF weights from `unsloth/Qwen4-35B-A3B-GGUF`, the separate Engram PLE GGUF file, and an optional BF16 `mmproj` file for image inputs.  Weights are repacked on startup into Strix Halo Q4/Q8 layouts.  In `nvme` PLE mode, the 21.8 GB Engram table stays on disk behind a 512 MiB `io_uring` `O_DIRECT` row cache instead of sitting in RAM.
+- **Cactus Mirage 54.1M Vision** (`--mirage-weights`): All 583 tensors run natively on GPU (HIP or SYCL) with the SentencePiece vocabulary embedded.  Download directly from `Cactus-Compute/mirage`:
+
+```bash
+hf download Cactus-Compute/mirage mirage.safetensors config.json --local-dir ./models/cactus-mirage
+```
 
 Embedded NPU models load from `/models/npu/<model-id>/` when listed in `HELIOS_NPU_MODELS`:
 
