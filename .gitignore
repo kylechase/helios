@@ -22,3 +22,4 @@ core.*
 eval_*.png
 halo_*.png
 scorecard_*.png
+__pycache__/

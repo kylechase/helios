@@ -51,6 +51,9 @@ RUN mkdir -p /tmp/npu-driver && cd /tmp/npu-driver \
 WORKDIR /workspace
 ENTRYPOINT []
 CMD ["/bin/bash"]
+# The llama-swap base image probes llama-swap on :8080, which nothing serves here.
+# Containers that run a server from this image pass their own --health-cmd.
+HEALTHCHECK NONE
 
 FROM dev AS runtime
 
@@ -62,5 +65,7 @@ COPY src ./src
 RUN bash -c "set +e; source /opt/intel/oneapi/setvars.sh --force; set -e; make -j BACKEND=sycl USE_INTEL_NPU=1 TARGET_BIN=helios"
 
 EXPOSE 8096
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10m --retries=3 \
+    CMD curl -fsS http://localhost:8096/health || exit 1
 ENTRYPOINT ["/opt/helios/helios"]
 CMD ["--serve", "--host", "0.0.0.0", "--port", "8096", "--ctx", "262144", "--alias", "helios"]

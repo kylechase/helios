@@ -1,0 +1,8 @@
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect + masks", "batch": 1, "img_s": 155.8, "runs": [155.65, 155.8, 155.8], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect + masks", "batch": 4, "img_s": 253.46, "runs": [253.39, 253.46, 254.8], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect only", "batch": 1, "img_s": 200.2, "runs": [195.55, 200.2, 200.98], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect only", "batch": 4, "img_s": 342.62, "runs": [342.26, 342.62, 343.46], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect only", "batch": 8, "img_s": 408.77, "runs": [408.02, 408.77, 410.24], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Detect only", "batch": 12, "img_s": 430.01, "runs": [429.61, 430.01, 432.1], "unit": "images/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Scene graph", "batch": 1, "img_s": 745.0, "runs": [738.5, 745.0, 765.6], "unit": "tokens/s"}
+{"machine": "Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S, 128 GB)", "engine": "Helios HIP", "mode": "Scene graph, MTP", "batch": 1, "img_s": 1161.5, "runs": [1156.7, 1161.5, 1175.9], "unit": "tokens/s"}

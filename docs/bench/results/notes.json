@@ -1,0 +1,17 @@
+[
+ {
+  "machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)",
+  "label": "Helios q4, Engram in RAM",
+  "note": "not run: needs ~61 GB"
+ },
+ {
+  "machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)",
+  "label": "Helios hybrid, Engram on NVMe",
+  "note": "failed: GPU page fault (bug)"
+ },
+ {
+  "machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)",
+  "label": "Helios q8, Engram on NVMe",
+  "note": "not run: needs ~45 GB"
+ }
+]

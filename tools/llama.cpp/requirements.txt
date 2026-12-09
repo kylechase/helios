@@ -1,0 +1,7 @@
+# Flattened from llama.cpp b8763 requirements/requirements-convert_hf_to_gguf.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch~=2.6.0
+numpy~=1.26.4
+sentencepiece>=0.1.98,<0.3.0
+transformers==5.5.1
+protobuf>=4.21.0,<5.0.0

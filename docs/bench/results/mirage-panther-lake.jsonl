@@ -1,0 +1,8 @@
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect + masks", "batch": 1, "img_s": 60.57, "runs": [59.81, 60.57, 60.69], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect + masks", "batch": 4, "img_s": 79.03, "runs": [77.14, 79.03, 80.21], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect only", "batch": 1, "img_s": 67.08, "runs": [66.66, 67.08, 68.07], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect only", "batch": 4, "img_s": 103.3, "runs": [100.47, 103.3, 105.25], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect only", "batch": 8, "img_s": 109.85, "runs": [108.81, 109.85, 111.8], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Detect only", "batch": 12, "img_s": 111.95, "runs": [109.41, 111.95, 112.06], "unit": "images/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Scene graph", "batch": 1, "img_s": 284.0, "runs": [283.0, 284.0, 287.8], "unit": "tokens/s"}
+{"machine": "Panther Lake (Core Ultra X9 388H, Arc B390, 64 GB)", "engine": "Helios SYCL", "mode": "Scene graph, MTP", "batch": 1, "img_s": 429.6, "runs": [424.7, 429.6, 430.9], "unit": "tokens/s"}
