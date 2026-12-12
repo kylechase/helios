@@ -2124,7 +2124,7 @@ struct Qwen4Engine {
 
     // Fused Causal WMMA FlashAttention-2 QSA Prefill (FP16 or Q8_0 KV, direct FP16 or FP32 output!)
     template<typename OT = float>
-    void run_qsa_dense_prefill(int il, int pos0, int T, int sid = 0, OT* out_override = nullptr) {
+    void run_qsa_dense_prefill(int il, int pos0, int T, int sid = 0, OT* out_override = nullptr, const __half* qfull_fp16 = nullptr) {
         OT* dst = out_override ? out_override : reinterpret_cast<OT*>(d_attn_out);
         if (kv_q8) {
             const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
@@ -2132,12 +2132,12 @@ struct Qwen4Engine {
             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
             k_qsa_flash2_wmma<true, OT><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
-                d_q, d_attn_gate, kq, vq, dst, pos0, T, ks, vs);
+                d_q, d_attn_gate, kq, vq, dst, pos0, T, ks, vs, qfull_fp16);
         } else {
             __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
             k_qsa_flash2_wmma<false, OT><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
-                d_q, d_attn_gate, kc, vc, dst, pos0, T);
+                d_q, d_attn_gate, kc, vc, dst, pos0, T, nullptr, nullptr, qfull_fp16);
         }
     }
 
@@ -2462,7 +2462,7 @@ struct Qwen4Engine {
                     linear(L.wqkv_z, d_cur, nullptr, T);
                     prof_gdn_proj += sync_ms(tp);
                     k_gdn_conv_silu_prefill_fp16<<<dim3(64, (T + 31) / 32), 128, 0, stream>>>(
-                        d_y_fp16, L.ssm_conv1d, st_slots + (1 + gi), d_qkv_conv, T);
+                        d_y_fp16, L.ssm_conv1d, st_slots + (1 + gi), reinterpret_cast<__half*>(d_qkv_conv), T);
                     k_gdn_conv_state_save_fp16<<<64, 128, 0, stream>>>(d_y_fp16, st_slots + (1 + gi), T);
                     k_gdn_prefill_fused_fp16<true><<<32, 256, 0, stream>>>(
                         d_qkv_conv, d_y_fp16, d_ba, L.ssm_a, L.ssm_dt, L.ssm_norm,
@@ -2531,14 +2531,15 @@ struct Qwen4Engine {
                 prof_qsa_idx += sync_ms(tp);
 
                 bool q_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wq.type) && (L.wq.K % 64 == 0));
+                bool gate_in_qfull = (q_direct_fp16 && !use_dev_pos);
                 if (q_direct_fp16) {
-                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 670 MB Q DRAM!)
+                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 1.34 GB Q+Gate DRAM!)
                     linear(L.wk, d_cur, d_k, T);
                     linear(L.wv, d_cur, d_v, T);
                     linear(L.wq, d_cur, nullptr, T);
                     prof_qsa_proj += sync_ms(tp);
                     qsa_store_kv<__half>(il, sid, d_y_fp16, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                                         d_q, d_attn_gate, dp, pos0_imm, T);
+                                         d_q, gate_in_qfull ? nullptr : d_attn_gate, dp, pos0_imm, T);
                 } else {
                     linear(L.wq, d_cur, d_q_full, T);
                     linear(L.wk, d_cur, d_k, T);
@@ -2547,14 +2548,15 @@ struct Qwen4Engine {
                     qsa_store_kv<float>(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
                                         d_q, d_attn_gate, dp, pos0_imm, T);
                 }
+                const __half* gate_qfull = gate_in_qfull ? d_y_fp16 : nullptr;
                 bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.wo.type));
                 bool qsa_fp16_out = false;
                 if (!use_sparse && T >= 64 && !use_dev_pos) {
                     if (active_lora_idx < 0) {
-                        run_qsa_dense_prefill<__half>(il, pos0_imm, T, sid, d_x_fp16);
+                        run_qsa_dense_prefill<__half>(il, pos0_imm, T, sid, d_x_fp16, gate_qfull);
                         qsa_fp16_out = true;
                     } else {
-                        run_qsa_dense_prefill<float>(il, pos0_imm, T, sid, d_attn_out);
+                        run_qsa_dense_prefill<float>(il, pos0_imm, T, sid, d_attn_out, gate_qfull);
                     }
                 } else if (use_sparse && T >= 64 && !use_dev_pos) {
                     auto launch_sp = [&](auto* dst_ptr) {
@@ -2565,12 +2567,12 @@ struct Qwen4Engine {
                             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
                             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
                             k_qsa_sparse_flash2_wmma_4q<true, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs);
+                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs, gate_qfull);
                         } else {
                             const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
                             const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
                             k_qsa_sparse_flash2_wmma_4q<false, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T);
+                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T, nullptr, nullptr, gate_qfull);
                         }
                     };
                     if (active_lora_idx < 0) { launch_sp(d_x_fp16); qsa_fp16_out = true; }

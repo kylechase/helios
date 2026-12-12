@@ -780,7 +780,8 @@ inline void k_qsa_flash2_xmx(
     const float* Q_in, const float* attn_gate,
     const void* K_cache_v, const void* V_cache_v,
     OT* O_out, int pos0, int T,
-    const __half* K_scales = nullptr, const __half* V_scales = nullptr)
+    const __half* K_scales = nullptr, const __half* V_scales = nullptr,
+    const __half* qfull_fp16 = nullptr)
 {
     const __half* K_cache = reinterpret_cast<const __half*>(K_cache_v);
     const __half* V_cache = reinterpret_cast<const __half*>(V_cache_v);
@@ -949,9 +950,10 @@ inline void k_qsa_flash2_xmx(
             xmx_apply_coord(sg, accO[di], [&](float& v, size_t r, size_t c) {
                 int qt = q0 + qr0 + int(r);
                 if (qt < T) {
-                    size_t off = (size_t(qt) * 16 + h) * 256 + d_base + di * 16 + int(c);
-                    float gv = attn_gate[off];
-                    float ov = v * inv_l[r] * (1.0f / (1.0f + expf(-gv)));
+                    const int d = d_base + di * 16 + int(c);
+                    const size_t off = (size_t(qt) * 16 + h) * 256 + d;
+                    const float gv = qfull_fp16 ? __half2float(qfull_fp16[(size_t(qt) * 16 + h) * 512 + 256 + d]) : attn_gate[off];
+                    const float ov = v * inv_l[r] * (1.0f / (1.0f + expf(-gv)));
                     if constexpr (std::is_same_v<OT, __half>) O_out[off] = __float2half_rn(ov);
                     else                                      O_out[off] = ov;
                 }
@@ -973,7 +975,8 @@ inline void k_qsa_sparse_flash2_xmx(
     const void* K_cache_v, const void* V_cache_v,
     const int32_t* top_pools,
     OT* O_out, int pos0, int T,
-    const __half* K_scales = nullptr, const __half* V_scales = nullptr)
+    const __half* K_scales = nullptr, const __half* V_scales = nullptr,
+    const __half* qfull_fp16 = nullptr)
 {
     const __half* K_cache = reinterpret_cast<const __half*>(K_cache_v);
     const __half* V_cache = reinterpret_cast<const __half*>(V_cache_v);
@@ -1151,9 +1154,10 @@ inline void k_qsa_sparse_flash2_xmx(
         #pragma unroll
         for (int di = 0; di < 4; ++di) {
             xmx_apply_coord(sg, accO[di], [&](float& v, size_t r, size_t c) {
-                size_t out_off = (size_t(qt) * 16 + h0 + r) * 256 + d_base + di * 16 + c;
-                float gv = attn_gate[out_off];
-                float ov = v * inv_l[r] * (1.0f / (1.0f + expf(-gv)));
+                const int d = d_base + di * 16 + int(c);
+                const size_t out_off = (size_t(qt) * 16 + h0 + r) * 256 + d;
+                const float gv = qfull_fp16 ? __half2float(qfull_fp16[(size_t(qt) * 16 + h0 + r) * 512 + 256 + d]) : attn_gate[out_off];
+                const float ov = v * inv_l[r] * (1.0f / (1.0f + expf(-gv)));
                 if constexpr (std::is_same_v<OT, __half>) O_out[out_off] = __float2half_rn(ov);
                 else                                      O_out[out_off] = ov;
             });

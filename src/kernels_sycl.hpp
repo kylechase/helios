@@ -2856,15 +2856,15 @@ inline void k_qsa_qk_norm_rope_store(sycl::queue& _q, dim3 _grid, dim3 _block,
     auto& rbuf = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
     if (b < 16) {
         const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv, gv;
-        if constexpr (std::is_same_v<QT, __half>) {
-            qv = __half2float(qsrc[i]);
-            gv = __half2float(qsrc[256 + i]);
-        } else {
-            qv = qsrc[i];
-            gv = qsrc[256 + i];
+        float qv;
+        if constexpr (std::is_same_v<QT, __half>) qv = __half2float(qsrc[i]);
+        else                                      qv = qsrc[i];
+        if (gate_out) {
+            float gv;
+            if constexpr (std::is_same_v<QT, __half>) gv = __half2float(qsrc[256 + i]);
+            else                                      gv = qsrc[256 + i];
+            gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         }
-        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();
@@ -2926,15 +2926,15 @@ inline void k_qsa_qk_norm_rope_store_q8(sycl::queue& _q, dim3 _grid, dim3 _block
     auto& rbuf = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
     if (b < 16) {
         const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv, gv;
-        if constexpr (std::is_same_v<QT, __half>) {
-            qv = __half2float(qsrc[i]);
-            gv = __half2float(qsrc[256 + i]);
-        } else {
-            qv = qsrc[i];
-            gv = qsrc[256 + i];
+        float qv;
+        if constexpr (std::is_same_v<QT, __half>) qv = __half2float(qsrc[i]);
+        else                                      qv = qsrc[i];
+        if (gate_out) {
+            float gv;
+            if constexpr (std::is_same_v<QT, __half>) gv = __half2float(qsrc[256 + i]);
+            else                                      gv = qsrc[256 + i];
+            gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         }
-        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();
@@ -6131,14 +6131,14 @@ inline void k_lora_up_add(sycl::queue& _q, dim3 _grid, dim3 _block,
 // ============================================================================
 template<bool Z_IS_FP16 = false>
 inline void k_gdn_prefill_fused_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
-    const float*  qkv_conv, // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
-    const void*   qkvz_raw, // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
-    const float*  ba,       // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
-    const float*  ssm_a,    // [32]
-    const float*  ssm_dt,   // [32]
-    const float*  ssm_norm, // [128]
+    const float*  qkv_conv,     // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
+    const void*   qkvz_raw,     // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
+    const float*  ba,           // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
+    const float*  ssm_a,        // [32]
+    const float*  ssm_dt,       // [32]
+    const float*  ssm_norm,     // [128]
     StateSlot*  slot,
-    __half*  out_fp16,      // [T, 4096] direct FP16 output for ssm_out!
+    __half*  out_fp16,          // [T, 4096] direct FP16 output for ssm_out!
     int T, float eps) {
     sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
@@ -6372,14 +6372,14 @@ inline void k_gdn_prefill_fused_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
 // ============================================================================
 template<bool Z_IS_FP16 = false>
 inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
-    const float*  qkv_conv, // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
-    const void*   qkvz_raw, // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
-    const float*  ba,       // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
-    const float*  ssm_a,    // [32]
-    const float*  ssm_dt,   // [32]
-    const float*  ssm_norm, // [128]
+    const float*  qkv_conv,     // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
+    const void*   qkvz_raw,     // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
+    const float*  ba,           // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
+    const float*  ssm_a,        // [32]
+    const float*  ssm_dt,       // [32]
+    const float*  ssm_norm,     // [128]
     StateSlot*    slot,
-    __half*       out_fp16, // [T, 4096] direct FP16 output for ssm_out!
+    __half*       out_fp16,     // [T, 4096] direct FP16 output for ssm_out!
     int T, float eps) {
     sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> it) {
         auto sg = it.get_sub_group();
@@ -6419,18 +6419,26 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         const bool qk_sg    = (sg_id < 4);
         const bool vz_sg    = (sg_id >= 4 && sg_id < 8);
         const int  load_tok = sg_id & 3;
-        const float* src0   = qkv_conv + (qk_sg ? (hk * D) : (4096 + hv * D)) + lane * 4;
-        const float* k_src  = qkv_conv + 2048 + hk * D + lane * 4;
-        const float* z_f32  = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
-        const __half* z_f16 = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+        const float*  src0    = qkv_conv + (qk_sg ? (hk * D) : (4096 + hv * D)) + lane * 4;
+        const float*  k_src   = qkv_conv + 2048 + hk * D + lane * 4;
+        const float*  z_f32   = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+        const __half* z_f16   = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
         const float* gate_src = ba + hv + ((lane & 1) == 0 ? 32 : 0);
         const float a_h  = ssm_a[hv];
         const float dt_h = ssm_dt[hv];
         const int qk_slot0 = ((lane & 7) * K_LANES) + (lane >> 3);
         const int qk_slot1 = qk_slot0 + 2;
 
+        // Keep FP32 qkv_conv (zero conversion ALU overhead on Xe3!) while deferring z_f16
+        // uint2 -> float4 unpack from load_win() to commit_win() for pure non-blocking loads!
         struct Win { float4 a0, a1, b0, b1; float gate; };
         Win r0, r1, r2;
+
+        auto unpack_f4 = [](uint2 zu) -> float4 {
+            __half2 h01, h23; memcpy(&h01, &zu.x, 4); memcpy(&h23, &zu.y, 4);
+            float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+            return make_float4(f01.x, f01.y, f23.x, f23.y);
+        };
 
         auto load_win = [&](int w, Win& r) {
             if (!qk_sg && !vz_sg) return;
@@ -6443,13 +6451,8 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
             } else if constexpr (Z_IS_FP16) {
                 uint2 zu0 = *reinterpret_cast<const uint2*>(z_f16 + t * 12288);
                 uint2 zu1 = *reinterpret_cast<const uint2*>(z_f16 + t * 12288 + 64);
-                __half2 h01, h23, h45, h67;
-                memcpy(&h01, &zu0.x, 4); memcpy(&h23, &zu0.y, 4);
-                memcpy(&h45, &zu1.x, 4); memcpy(&h67, &zu1.y, 4);
-                float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
-                float2 f45 = __half22float2(h45), f67 = __half22float2(h67);
-                r.b0 = make_float4(f01.x, f01.y, f23.x, f23.y);
-                r.b1 = make_float4(f45.x, f45.y, f67.x, f67.y);
+                memcpy(&r.b0.x, &zu0, 8);
+                memcpy(&r.b0.z, &zu1, 8);
                 r.gate = gate_src[t * 64];
             } else {
                 r.b0 = *reinterpret_cast<const float4*>(z_f32 + t * 12288);
@@ -6480,10 +6483,18 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                     s_misc[lds][load_tok][2] = kq;
                 }
             } else if (vz_sg) {
-                s_v[lds][load_tok][lane]        = r.a0;
-                s_v[lds][load_tok][lane + 16]   = r.a1;
-                s_z[zslot][load_tok][lane]      = r.b0;
-                s_z[zslot][load_tok][lane + 16] = r.b1;
+                s_v[lds][load_tok][lane]      = r.a0;
+                s_v[lds][load_tok][lane + 16] = r.a1;
+                if constexpr (Z_IS_FP16) {
+                    uint2 zu0, zu1;
+                    memcpy(&zu0, &r.b0.x, 8);
+                    memcpy(&zu1, &r.b0.z, 8);
+                    s_z[zslot][load_tok][lane]      = unpack_f4(zu0);
+                    s_z[zslot][load_tok][lane + 16] = unpack_f4(zu1);
+                } else {
+                    s_z[zslot][load_tok][lane]      = r.b0;
+                    s_z[zslot][load_tok][lane + 16] = r.b1;
+                }
                 if (lane == 0) {
                     const float ar = r.gate + dt_h;
                     const float sp = (ar > 20.0f) ? ar : log1pf(expf(ar));

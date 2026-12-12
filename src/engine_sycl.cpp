@@ -2609,14 +2609,18 @@ struct Qwen4Engine {
                 prof_qsa_idx += sync_ms(tp);
 
                 bool q_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wq.type) && (L.wq.K % 64 == 0));
+                static const bool no_xmx_qsa = (std::getenv("HELIOS_NO_XMX") != nullptr);
+                static const bool no_sparse_xmx_qsa = (std::getenv("HELIOS_NO_SPARSE_XMX") != nullptr);
+                bool use_xmx_qsa = (T >= 64 && !use_dev_pos && !no_xmx_qsa && (!use_sparse || !no_sparse_xmx_qsa));
+                bool gate_in_qfull = (q_direct_fp16 && use_xmx_qsa);
                 if (q_direct_fp16) {
-                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 670 MB Q DRAM!)
+                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 1.34 GB Q+Gate DRAM!)
                     linear(L.wk, d_cur, d_k, T);
                     linear(L.wv, d_cur, d_v, T);
                     linear(L.wq, d_cur, nullptr, T);
                     prof_qsa_proj += sync_ms(tp);
                     qsa_store_kv<__half>(il, sid, d_y_fp16, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                                         d_q, d_attn_gate, dp, pos0_imm, T);
+                                         d_q, gate_in_qfull ? nullptr : d_attn_gate, dp, pos0_imm, T);
                 } else {
                     linear(L.wq, d_cur, d_q_full, T);
                     linear(L.wk, d_cur, d_k, T);
@@ -2625,9 +2629,10 @@ struct Qwen4Engine {
                     qsa_store_kv<float>(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
                                         d_q, d_attn_gate, dp, pos0_imm, T);
                 }
+                const __half* gate_qfull = gate_in_qfull ? d_y_fp16 : nullptr;
                 bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.wo.type));
                 bool qsa_fp16_out = false;
-                if (!use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr)) {
+                if (!use_sparse && T >= 64 && !use_dev_pos && !no_xmx_qsa) {
                     auto launch_dense = [&](auto* dst_ptr) {
                         using OT = std::remove_pointer_t<decltype(dst_ptr)>;
                         if (kv_q8) {
@@ -2636,17 +2641,17 @@ struct Qwen4Engine {
                             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
                             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
                             k_qsa_flash2_xmx<true, OT>(q, dim3((T + 31) / 32, 16), dim3(256),
-                                d_q, d_attn_gate, kq, vq, dst_ptr, pos0_imm, T, ks, vs);
+                                d_q, d_attn_gate, kq, vq, dst_ptr, pos0_imm, T, ks, vs, gate_qfull);
                         } else {
                             const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
                             const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
                             k_qsa_flash2_xmx<false, OT>(q, dim3((T + 31) / 32, 16), dim3(256),
-                                d_q, d_attn_gate, kc, vc, dst_ptr, pos0_imm, T);
+                                d_q, d_attn_gate, kc, vc, dst_ptr, pos0_imm, T, nullptr, nullptr, gate_qfull);
                         }
                     };
                     if (active_lora_idx < 0) { launch_dense(d_x_fp16); qsa_fp16_out = true; }
                     else                     { launch_dense(d_attn_out); }
-                } else if (use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr) && (std::getenv("HELIOS_NO_SPARSE_XMX") == nullptr)) {
+                } else if (use_sparse && T >= 64 && !use_dev_pos && !no_xmx_qsa && !no_sparse_xmx_qsa) {
                     auto launch_sparse = [&](auto* dst_ptr) {
                         using OT = std::remove_pointer_t<decltype(dst_ptr)>;
                         if (kv_q8) {
@@ -2655,12 +2660,12 @@ struct Qwen4Engine {
                             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
                             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
                             k_qsa_sparse_flash2_xmx<true, OT>(q, dim3(2, T), dim3(64),
-                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs);
+                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs, gate_qfull);
                         } else {
                             const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
                             const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
                             k_qsa_sparse_flash2_xmx<false, OT>(q, dim3(2, T), dim3(64),
-                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T);
+                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T, nullptr, nullptr, gate_qfull);
                         }
                     };
                     if (active_lora_idx < 0) { launch_sparse(d_x_fp16); qsa_fp16_out = true; }

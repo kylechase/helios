@@ -2307,7 +2307,7 @@ __global__ void k_gdn_conv_l2_gates(
 // Grid: dim3(64, (T+31)/32), Block: 128.
 __global__ void k_gdn_conv_silu_prefill_fp16(
     const __half* __restrict__ qkvz_fp16, const float* __restrict__ conv_w,
-    const StateSlot* __restrict__ slot, float* __restrict__ qkv_conv, int T)
+    const StateSlot* __restrict__ slot, __half* __restrict__ qkv_conv_fp16, int T)
 {
     int c = blockIdx.x * 128 + threadIdx.x;
     int t0 = blockIdx.y * 32;
@@ -2323,7 +2323,7 @@ __global__ void k_gdn_conv_silu_prefill_fp16(
         float x = __half2float(qkvz_fp16[size_t(t) * 12288 + c]);
         float v = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         h0 = h1; h1 = h2; h2 = x;
-        qkv_conv[size_t(t) * 8192 + c] = v / (1.0f + __expf(-v));
+        qkv_conv_fp16[size_t(t) * 8192 + c] = __float2half_rn(v / (1.0f + __expf(-v)));
     }
 }
 
@@ -2696,15 +2696,15 @@ __global__ void k_qsa_qk_norm_rope_store(
     __shared__ float smem[256], rbuf[8];
     if (b < 16) {
         const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv, gv;
-        if constexpr (std::is_same_v<QT, __half>) {
-            qv = __half2float(qsrc[i]);
-            gv = __half2float(qsrc[256 + i]);
-        } else {
-            qv = qsrc[i];
-            gv = qsrc[256 + i];
+        float qv;
+        if constexpr (std::is_same_v<QT, __half>) qv = __half2float(qsrc[i]);
+        else                                      qv = qsrc[i];
+        if (gate_out) {
+            float gv;
+            if constexpr (std::is_same_v<QT, __half>) gv = __half2float(qsrc[256 + i]);
+            else                                      gv = qsrc[256 + i];
+            gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         }
-        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();
@@ -2761,15 +2761,15 @@ __global__ void k_qsa_qk_norm_rope_store_q8(
     __shared__ float smem[256], rbuf[8];
     if (b < 16) {
         const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv, gv;
-        if constexpr (std::is_same_v<QT, __half>) {
-            qv = __half2float(qsrc[i]);
-            gv = __half2float(qsrc[256 + i]);
-        } else {
-            qv = qsrc[i];
-            gv = qsrc[256 + i];
+        float qv;
+        if constexpr (std::is_same_v<QT, __half>) qv = __half2float(qsrc[i]);
+        else                                      qv = qsrc[i];
+        if (gate_out) {
+            float gv;
+            if constexpr (std::is_same_v<QT, __half>) gv = __half2float(qsrc[256 + i]);
+            else                                      gv = qsrc[256 + i];
+            gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         }
-        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();

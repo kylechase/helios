@@ -2224,14 +2224,14 @@ __global__ void __launch_bounds__(128, 2) k_gdn_phase2_wmma(
 // ============================================================================
 template<bool Z_IS_FP16 = false>
 __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
-    const float* __restrict__ qkv_conv, // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
-    const void*  __restrict__ qkvz_raw, // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
-    const float* __restrict__ ba,       // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
-    const float* __restrict__ ssm_a,    // [32]
-    const float* __restrict__ ssm_dt,   // [32]
-    const float* __restrict__ ssm_norm, // [128]
+    const void*  __restrict__ qkv_conv_raw, // [T, 8192] float (or __half when Z_IS_FP16=true): Q, K, V
+    const void*  __restrict__ qkvz_raw,     // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
+    const float* __restrict__ ba,           // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
+    const float* __restrict__ ssm_a,        // [32]
+    const float* __restrict__ ssm_dt,       // [32]
+    const float* __restrict__ ssm_norm,     // [128]
     StateSlot* __restrict__ slot,
-    __half* __restrict__ out_fp16,      // [T, 4096] direct FP16 output for ssm_out!
+    __half* __restrict__ out_fp16,          // [T, 4096] direct FP16 output for ssm_out!
     int T, float eps)
 {
     constexpr int D = 128;
@@ -2272,38 +2272,48 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
 
     const bool qk_wave = (wave < K_W);
     const int load_tok = wave & (K_W - 1);
-    const float* src0 = qkv_conv + (qk_wave ? (hk * D) : (4096 + hv * D)) + lane * 4;
-    const float* k_src = qkv_conv + 2048 + hk * D + lane * 4;
-    const float* z_f32 = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
-    const __half* z_f16 = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+    const size_t src0_off = size_t(qk_wave ? (hk * D) : (4096 + hv * D)) + lane * 4;
+    const size_t k_off    = size_t(2048 + hk * D) + lane * 4;
+    const float*  qkv_f32 = reinterpret_cast<const float*>(qkv_conv_raw);
+    const __half* qkv_f16 = reinterpret_cast<const __half*>(qkv_conv_raw);
+    const float*  z_f32   = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+    const __half* z_f16   = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
     // Even lanes load alpha_raw (col 32+hv), odd lanes load beta_raw (col hv)
     const float* gate_src = ba + hv + ((lane & 1) == 0 ? 32 : 0);
     const float a_h = ssm_a[hv];
     const float dt_h = ssm_dt[hv];
     const int qk_slot = ((lane & 7) * K_LANES) + (lane >> 3);
 
-    struct Win { float4 x0, x1; float gate; };
+    struct WinH { uint2  x0, x1; float gate; };
+    struct WinF { float4 x0, x1; float gate; };
+    using Win = std::conditional_t<Z_IS_FP16, WinH, WinF>;
     Win r0, r1, r2;
+
+    auto unpack_f4 = [](uint2 zu) -> float4 {
+        __half2 h01, h23; memcpy(&h01, &zu.x, 4); memcpy(&h23, &zu.y, 4);
+        float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+        return make_float4(f01.x, f01.y, f23.x, f23.y);
+    };
 
     auto load_win = [&](int w, Win& r) {
         size_t t = size_t(min(w * K_W + load_tok, last));
-        r.x0 = *reinterpret_cast<const float4*>(src0 + t * 8192);
-        if (qk_wave) {
-            r.x1 = *reinterpret_cast<const float4*>(k_src + t * 8192);
-        } else if constexpr (Z_IS_FP16) {
-            uint2 zu = *reinterpret_cast<const uint2*>(z_f16 + t * 12288);
-            __half2 h01, h23; memcpy(&h01, &zu.x, 4); memcpy(&h23, &zu.y, 4);
-            float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
-            r.x1 = make_float4(f01.x, f01.y, f23.x, f23.y);
+        if constexpr (Z_IS_FP16) {
+            r.x0 = *reinterpret_cast<const uint2*>(qkv_f16 + t * 8192 + src0_off);
+            if (qk_wave) r.x1 = *reinterpret_cast<const uint2*>(qkv_f16 + t * 8192 + k_off);
+            else         r.x1 = *reinterpret_cast<const uint2*>(z_f16   + t * 12288);
         } else {
-            r.x1 = *reinterpret_cast<const float4*>(z_f32 + t * 12288);
+            r.x0 = *reinterpret_cast<const float4*>(qkv_f32 + t * 8192 + src0_off);
+            if (qk_wave) r.x1 = *reinterpret_cast<const float4*>(qkv_f32 + t * 8192 + k_off);
+            else         r.x1 = *reinterpret_cast<const float4*>(z_f32   + t * 12288);
         }
         r.gate = gate_src[t * 64];
     };
 
     auto commit_win = [&](const Win& r, int lds, int zslot) {
         if (qk_wave) {
-            float4 q4 = r.x0, k4 = r.x1;
+            float4 q4, k4;
+            if constexpr (Z_IS_FP16) { q4 = unpack_f4(r.x0); k4 = unpack_f4(r.x1); }
+            else                     { q4 = r.x0;            k4 = r.x1; }
             s_qk[lds][0][load_tok][qk_slot] = q4;
             s_qk[lds][1][load_tok][qk_slot] = k4;
             float qs = q4.x*q4.x + q4.y*q4.y + q4.z*q4.z + q4.w*q4.w;
@@ -2321,8 +2331,13 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
                 s_misc[lds][load_tok][2] = kq;
             }
         } else {
-            s_v[lds][load_tok][lane]   = r.x0;
-            s_z[zslot][load_tok][lane] = r.x1;
+            if constexpr (Z_IS_FP16) {
+                s_v[lds][load_tok][lane]   = unpack_f4(r.x0);
+                s_z[zslot][load_tok][lane] = unpack_f4(r.x1);
+            } else {
+                s_v[lds][load_tok][lane]   = r.x0;
+                s_z[zslot][load_tok][lane] = r.x1;
+            }
             if (lane == 0) {
                 float ar = r.gate + dt_h;
                 float sp = (ar > 20.0f) ? ar : log1pf(__expf(ar));
@@ -2482,7 +2497,8 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     OT* __restrict__ attn_out,
     int pos0, int T,
     const __half* __restrict__ k_scales = nullptr,
-    const __half* __restrict__ v_scales = nullptr)
+    const __half* __restrict__ v_scales = nullptr,
+    const __half* __restrict__ qfull_fp16 = nullptr)
 {
     const __half* k_cache = reinterpret_cast<const __half*>(k_cache_v);
     const __half* v_cache = reinterpret_cast<const __half*>(v_cache_v);
@@ -2664,12 +2680,13 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
         int q = q0 + r;
         if (q < T) {
             float inv_l = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
-            const float* gr = gate_all + size_t(q) * 4096 + hq * 256 + w_d;
+            const float* gr   = gate_all   ? (gate_all   + size_t(q) * 4096 + hq * 256 + w_d)       : nullptr;
+            const __half* grh = qfull_fp16 ? (qfull_fp16 + size_t(q) * 8192 + hq * 512 + 256 + w_d) : nullptr;
             OT* out_r       = attn_out + size_t(q) * 4096 + hq * 256 + w_d;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int d = j * 16 + ln15;
-                float g = gr[d];
+                float g = grh ? __half2float(grh[d]) : gr[d];
                 float v = (O_acc[j][i] * inv_l) / (1.0f + expf(-g));
                 if constexpr (std::is_same_v<OT, __half>) out_r[d] = __float2half_rn(v);
                 else                                      out_r[d] = v;
@@ -2695,7 +2712,8 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
     OT* __restrict__ attn_out,
     int pos0, int T,
     const __half* __restrict__ k_scales = nullptr,
-    const __half* __restrict__ v_scales = nullptr)
+    const __half* __restrict__ v_scales = nullptr,
+    const __half* __restrict__ qfull_fp16 = nullptr)
 {
     const __half* k_cache = reinterpret_cast<const __half*>(k_cache_v);
     const __half* v_cache = reinterpret_cast<const __half*>(v_cache_v);
@@ -3063,12 +3081,15 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
                 int hq = hk * 8 + (rg & 7);
                 float denom = sh.attn.row_sum[rg];
                 float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
-                const float* gr = gate_all + size_t(t) * 4096 + hq * 256;
+                const float* gr   = gate_all   ? (gate_all   + size_t(t) * 4096 + hq * 256)       : nullptr;
+                const __half* grh = qfull_fp16 ? (qfull_fp16 + size_t(t) * 8192 + hq * 512 + 256) : nullptr;
                 OT* out_r       = attn_out + size_t(t) * 4096 + hq * 256;
                 int d0 = wave * 16 + sub;
                 int d1 = (wave + 8) * 16 + sub;
-                float v0 = (o_acc[rb][0][i] * inv_l) / (1.0f + __expf(-gr[d0]));
-                float v1 = (o_acc[rb][1][i] * inv_l) / (1.0f + __expf(-gr[d1]));
+                float g0 = grh ? __half2float(grh[d0]) : gr[d0];
+                float g1 = grh ? __half2float(grh[d1]) : gr[d1];
+                float v0 = (o_acc[rb][0][i] * inv_l) / (1.0f + __expf(-g0));
+                float v1 = (o_acc[rb][1][i] * inv_l) / (1.0f + __expf(-g1));
                 if constexpr (std::is_same_v<OT, __half>) {
                     out_r[d0] = __float2half_rn(v0);
                     out_r[d1] = __float2half_rn(v1);
