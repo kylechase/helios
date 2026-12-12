@@ -1068,6 +1068,78 @@ __global__ void k_gemv_ksplit_mt(
     }
 }
 
+// 2-row 128-bit K-split HALO_Q8_0 GEMV (Grid: (N+1)/2, Block: 256 = 8 wave32 waves)
+// Uses 128-bit int4 loads (2x wider than int2) and shares X_q8 L2 reads across 2 output rows!
+template<int MT>
+__global__ void k_gemv_halo_q8_2row_ksplit_mt(
+    const uint8_t* __restrict__ W, size_t row_bytes,
+    const block_q8_1_act* __restrict__ Xq,
+    float* __restrict__ Y, int K, int N, int T, float scale)
+{
+    int row0 = blockIdx.x << 1;
+    if (row0 >= N) return;
+    bool has1 = (row0 + 1 < N);
+    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int sub_blk = lane >> 1;      // 0..15 (16 blocks/wave!)
+    int sub_i   = (lane & 1) << 4; // 0 or 16 (16 bytes = 1x int4 per lane!)
+    int nb = K >> 5;
+    size_t sc_off = size_t(nb) * 32;
+
+    const uint8_t* r0 = W + size_t(row0) * row_bytes;
+    const uint8_t* r1 = has1 ? (W + size_t(row0 + 1) * row_bytes) : r0;
+    const __half* ds0 = reinterpret_cast<const __half*>(r0 + sc_off);
+    const __half* ds1 = reinterpret_cast<const __half*>(r1 + sc_off);
+
+    float a0[MT], a1[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
+
+    for (int b = (wave << 4) + sub_blk; b < nb; b += 128) {
+        int qoff = (b << 5) + sub_i;
+        int4 w0 = *reinterpret_cast<const int4*>(r0 + qoff);
+        float dw0 = __half2float(ds0[b]);
+        int4 w1 = *reinterpret_cast<const int4*>(r1 + qoff);
+        float dw1 = __half2float(ds1[b]);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) if (m < T) {
+            const block_q8_1_act& xb = Xq[size_t(m) * nb + b];
+            int4 x16;
+            memcpy(&x16, xb.qs + sub_i, 16);
+            float dx = xb.d;
+            int32_t d0 = __builtin_amdgcn_sudot4(true, w0.x, true, x16.x, 0, false);
+            d0 = __builtin_amdgcn_sudot4(true, w0.y, true, x16.y, d0, false);
+            d0 = __builtin_amdgcn_sudot4(true, w0.z, true, x16.z, d0, false);
+            d0 = __builtin_amdgcn_sudot4(true, w0.w, true, x16.w, d0, false);
+            a0[m] += dw0 * dx * float(d0);
+            int32_t d1 = __builtin_amdgcn_sudot4(true, w1.x, true, x16.x, 0, false);
+            d1 = __builtin_amdgcn_sudot4(true, w1.y, true, x16.y, d1, false);
+            d1 = __builtin_amdgcn_sudot4(true, w1.z, true, x16.z, d1, false);
+            d1 = __builtin_amdgcn_sudot4(true, w1.w, true, x16.w, d1, false);
+            a1[m] += dw1 * dx * float(d1);
+        }
+    }
+
+    __shared__ float smem[2][8][MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float v0 = warp_sum32(a0[m]);
+        float v1 = warp_sum32(a1[m]);
+        if (lane == 0) { smem[0][wave][m] = v0; smem[1][wave][m] = v1; }
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+        int m = threadIdx.x;
+        float t0 = smem[0][0][m] + smem[0][1][m] + smem[0][2][m] + smem[0][3][m]
+                 + smem[0][4][m] + smem[0][5][m] + smem[0][6][m] + smem[0][7][m];
+        Y[size_t(m) * N + row0] = t0 * scale;
+        if (has1) {
+            float t1 = smem[1][0][m] + smem[1][1][m] + smem[1][2][m] + smem[1][3][m]
+                     + smem[1][4][m] + smem[1][5][m] + smem[1][6][m] + smem[1][7][m];
+            Y[size_t(m) * N + row0 + 1] = t1 * scale;
+        }
+    }
+}
+
 // ============================================================================
 // Dequant-to-FP16 (single matrix + sparse active-expert list for hipBLASLt!)
 // ============================================================================
@@ -2391,8 +2463,8 @@ __global__ void k_gdn_recurrent(
             out_all[size_t(t) * 4096 + hv * 128 + j0 + i] =
                 (smem_o[i][0] + smem_o[i][1] + smem_o[i][2] + smem_o[i][3]) * q_scale;
         }
-        if (save_snaps) {
-            float* snap_base = slot->snap[t] + size_t(hv * 128 + j0) * 128;
+        if (save_snaps && (t == 0 || t == T - 1)) {
+            float* snap_base = slot->snap[(t == 0) ? 0 : 1] + size_t(hv * 128 + j0) * 128;
             #pragma unroll
             for (int r = 0; r < 16; ++r) snap_base[size_t(r) * 128 + i] = s_reg[r];
         }
@@ -2402,6 +2474,58 @@ __global__ void k_gdn_recurrent(
         #pragma unroll
         for (int r = 0; r < 16; ++r) S_base[size_t(r) * 128 + i] = s_reg[r];
     }
+}
+
+// Batched 30-layer exact FP32 GDN middle-step replay from snap[0] -> cur (1 <= acc_idx <= T-2).
+// Grid: dim3(32, 8, 30), Block: 128. Only invoked on partial middle acceptance (~15-22% of d>=2 steps).
+__global__ void k_gdn_replay_mid(
+    const float* __restrict__ qkv_all, const float* __restrict__ beta_all,
+    const float* __restrict__ gate_all, const StateSlot* __restrict__ ssm_slots,
+    int acc_idx, int max_snap)
+{
+    int hv = blockIdx.x, blk_r = blockIdx.y, gi = blockIdx.z, hk = hv & 15;
+    int i = threadIdx.x, wave = i >> 5, lane = i & 31;
+    int j0 = blk_r * 16;
+    const StateSlot& slot = ssm_slots[gi];
+    const float* S0_base = slot.snap[0] + size_t(hv * 128 + j0) * 128;
+    float*       S_dst   = slot.cur     + size_t(hv * 128 + j0) * 128;
+
+    float s_reg[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) s_reg[r] = S0_base[size_t(r) * 128 + i];
+
+    __shared__ float smem_k[16][4];
+    __shared__ float s_v[16];
+
+    const float* qkv_g  = qkv_all  + size_t(gi) * max_snap * 8192;
+    const float* beta_g = beta_all + size_t(gi) * max_snap * 32;
+    const float* gate_g = gate_all + size_t(gi) * max_snap * 32;
+
+    for (int t = 1; t <= acc_idx; ++t) {
+        const float* base = qkv_g + size_t(t) * 8192;
+        float k_i = base[2048 + hk * 128 + i];
+        if (i < 16) s_v[i] = base[4096 + hv * 128 + j0 + i];
+        float decay = expf(gate_g[size_t(t) * 32 + hv]);
+        float beta  = beta_g[size_t(t) * 32 + hv];
+
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s_reg[r] *= decay;
+            float p = warp_sum32(s_reg[r] * k_i);
+            if (lane == 0) smem_k[r][wave] = p;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float dot_k = smem_k[r][0] + smem_k[r][1] + smem_k[r][2] + smem_k[r][3];
+            float delta = (s_v[r] - dot_k) * beta;
+            s_reg[r] += k_i * delta;
+        }
+        if (t < acc_idx) __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) S_dst[size_t(r) * 128 + i] = s_reg[r];
 }
 
 // ============================================================================

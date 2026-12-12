@@ -2563,8 +2563,8 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
             out_all[size_t(t) * 4096 + hv * 128 + j0 + i] =
                 (smem_o[i][0] + smem_o[i][1] + smem_o[i][2] + smem_o[i][3]) * q_scale;
         }
-        if (save_snaps) {
-            float* snap_base = slot->snap[t] + size_t(hv * 128 + j0) * 128;
+        if (save_snaps && (t == 0 || t == T - 1)) {
+            float* snap_base = slot->snap[(t == 0) ? 0 : 1] + size_t(hv * 128 + j0) * 128;
             #pragma unroll
             for (int r = 0; r < 16; ++r) snap_base[size_t(r) * 128 + i] = s_reg[r];
         }
@@ -2574,6 +2574,62 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
         #pragma unroll
         for (int r = 0; r < 16; ++r) S_base[size_t(r) * 128 + i] = s_reg[r];
     }
+
+    });
+}
+
+// Batched 30-layer exact FP32 GDN middle-step replay from snap[0] -> cur (1 <= acc_idx <= T-2).
+// Grid: dim3(32, 8, 30), Block: 128. Only invoked on partial middle acceptance (~15-22% of d>=2 steps).
+inline void k_gdn_replay_mid(sycl::queue& _q, dim3 _grid, dim3 _block,
+    const float* qkv_all, const float* beta_all,
+    const float* gate_all, const StateSlot* ssm_slots,
+    int acc_idx, int max_snap) {
+    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+        HALO_SYCL_ITEM_PROLOGUE(_it);
+
+    int hv = blockIdx.x, blk_r = blockIdx.y, gi = blockIdx.z, hk = hv & 15;
+    int i = threadIdx.x, wave = i >> 5, lane = i & 31;
+    int j0 = blk_r * 16;
+    const StateSlot& slot = ssm_slots[gi];
+    const float* S0_base = slot.snap[0] + size_t(hv * 128 + j0) * 128;
+    float*       S_dst   = slot.cur     + size_t(hv * 128 + j0) * 128;
+
+    float s_reg[16];
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) s_reg[r] = S0_base[size_t(r) * 128 + i];
+
+    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][4]>(_it.get_group());
+    auto& s_v    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+
+    const float* qkv_g  = qkv_all  + size_t(gi) * max_snap * 8192;
+    const float* beta_g = beta_all + size_t(gi) * max_snap * 32;
+    const float* gate_g = gate_all + size_t(gi) * max_snap * 32;
+
+    for (int t = 1; t <= acc_idx; ++t) {
+        const float* base = qkv_g + size_t(t) * 8192;
+        float k_i = base[2048 + hk * 128 + i];
+        if (i < 16) s_v[i] = base[4096 + hv * 128 + j0 + i];
+        float decay = expf(gate_g[size_t(t) * 32 + hv]);
+        float beta  = beta_g[size_t(t) * 32 + hv];
+
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s_reg[r] *= decay;
+            float p = warp_sum32(s_reg[r] * k_i);
+            if (lane == 0) smem_k[r][wave] = p;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float dot_k = smem_k[r][0] + smem_k[r][1] + smem_k[r][2] + smem_k[r][3];
+            float delta = (s_v[r] - dot_k) * beta;
+            s_reg[r] += k_i * delta;
+        }
+        if (t < acc_idx) __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) S_dst[size_t(r) * 128 + i] = s_reg[r];
 
     });
 }
