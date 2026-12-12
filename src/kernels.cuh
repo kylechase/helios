@@ -2683,8 +2683,9 @@ __global__ void k_gdn_norm_gate_q8(
 // ============================================================================
 // QSA Kernels (support device-side d_pos0 for HIP Graph capture!)
 // ============================================================================
+template<typename QT = float>
 __global__ void k_qsa_qk_norm_rope_store(
-    const float* __restrict__ q_full, const float* __restrict__ k_in,
+    const QT* __restrict__ q_full, const float* __restrict__ k_in,
     const float* __restrict__ v_in, const float* __restrict__ w_qnorm,
     const float* __restrict__ w_knorm, float* __restrict__ q_out,
     float* __restrict__ gate_out, __half* __restrict__ k_cache,
@@ -2694,9 +2695,16 @@ __global__ void k_qsa_qk_norm_rope_store(
     int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, pos = pos0 + t;
     __shared__ float smem[256], rbuf[8];
     if (b < 16) {
-        const float* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv = qsrc[i];
-        gate_out[size_t(t) * 4096 + b * 256 + i] = qsrc[256 + i];
+        const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
+        float qv, gv;
+        if constexpr (std::is_same_v<QT, __half>) {
+            qv = __half2float(qsrc[i]);
+            gv = __half2float(qsrc[256 + i]);
+        } else {
+            qv = qsrc[i];
+            gv = qsrc[256 + i];
+        }
+        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();
@@ -2738,8 +2746,9 @@ __global__ void k_qsa_qk_norm_rope_store(
 }
 
 // Per-32-element Q8_0 KV cache store (47% less KV RAM & bandwidth vs FP16, cosine > 0.99995!)
+template<typename QT = float>
 __global__ void k_qsa_qk_norm_rope_store_q8(
-    const float* __restrict__ q_full, const float* __restrict__ k_in,
+    const QT* __restrict__ q_full, const float* __restrict__ k_in,
     const float* __restrict__ v_in, const float* __restrict__ w_qnorm,
     const float* __restrict__ w_knorm, float* __restrict__ q_out,
     float* __restrict__ gate_out,
@@ -2751,9 +2760,16 @@ __global__ void k_qsa_qk_norm_rope_store_q8(
     int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, pos = pos0 + t;
     __shared__ float smem[256], rbuf[8];
     if (b < 16) {
-        const float* qsrc = q_full + size_t(t) * 8192 + b * 512;
-        float qv = qsrc[i];
-        gate_out[size_t(t) * 4096 + b * 256 + i] = qsrc[256 + i];
+        const QT* qsrc = q_full + size_t(t) * 8192 + b * 512;
+        float qv, gv;
+        if constexpr (std::is_same_v<QT, __half>) {
+            qv = __half2float(qsrc[i]);
+            gv = __half2float(qsrc[256 + i]);
+        } else {
+            qv = qsrc[i];
+            gv = qsrc[256 + i];
+        }
+        gate_out[size_t(t) * 4096 + b * 256 + i] = gv;
         float ss = warp_sum32(qv * qv);
         if ((i & 31) == 0) rbuf[i >> 5] = ss;
         __syncthreads();

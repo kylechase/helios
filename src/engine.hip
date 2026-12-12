@@ -2122,25 +2122,28 @@ struct Qwen4Engine {
             d_gdn_Attn, d_gdn_g_end, d_gdn_out, n_chunks);
     }
 
-    // Fused Causal WMMA FlashAttention-2 QSA Prefill (FP16 or Q8_0 KV!)
-    void run_qsa_dense_prefill(int il, int pos0, int T, int sid = 0) {
+    // Fused Causal WMMA FlashAttention-2 QSA Prefill (FP16 or Q8_0 KV, direct FP16 or FP32 output!)
+    template<typename OT = float>
+    void run_qsa_dense_prefill(int il, int pos0, int T, int sid = 0, OT* out_override = nullptr) {
+        OT* dst = out_override ? out_override : reinterpret_cast<OT*>(d_attn_out);
         if (kv_q8) {
             const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
             const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_flash2_wmma<true><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
-                d_q, d_attn_gate, kq, vq, d_attn_out, pos0, T, ks, vs);
+            k_qsa_flash2_wmma<true, OT><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
+                d_q, d_attn_gate, kq, vq, dst, pos0, T, ks, vs);
         } else {
             __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_flash2_wmma<false><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
-                d_q, d_attn_gate, kc, vc, d_attn_out, pos0, T);
+            k_qsa_flash2_wmma<false, OT><<<dim3((T + 31) / 32, 16), 128, 0, stream>>>(
+                d_q, d_attn_gate, kc, vc, dst, pos0, T);
         }
     }
 
     // Unified FP16 / Q8_0 QSA KV store & attention helpers
-    void qsa_store_kv(int il, int sid, const float* q_full, const float* k_in, const float* v_in,
+    template<typename QT = float>
+    void qsa_store_kv(int il, int sid, const QT* q_full, const float* k_in, const float* v_in,
                       const float* w_qn, const float* w_kn, float* q_out, float* gate_out,
                       const int32_t* dp, int pos0_imm, int T) {
         if (kv_q8) {
@@ -2148,12 +2151,12 @@ struct Qwen4Engine {
             int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_qk_norm_rope_store_q8<<<dim3(18, T), 256, 0, stream>>>(
+            k_qsa_qk_norm_rope_store_q8<QT><<<dim3(18, T), 256, 0, stream>>>(
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kq, ks, vq, vs, dp, pos0_imm, freq_base, eps);
         } else {
             __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_qk_norm_rope_store<<<dim3(18, T), 256, 0, stream>>>(
+            k_qsa_qk_norm_rope_store<QT><<<dim3(18, T), 256, 0, stream>>>(
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kc, vc, dp, pos0_imm, freq_base, eps);
         }
     }
@@ -2527,29 +2530,51 @@ struct Qwen4Engine {
                 }
                 prof_qsa_idx += sync_ms(tp);
 
-                linear(L.wq, d_cur, d_q_full, T);
-                linear(L.wk, d_cur, d_k, T);
-                linear(L.wv, d_cur, d_v, T);
-                prof_qsa_proj += sync_ms(tp);
-                qsa_store_kv(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                             d_q, d_attn_gate, dp, pos0_imm, T);
+                bool q_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wq.type) && (L.wq.K % 64 == 0));
+                if (q_direct_fp16) {
+                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 670 MB Q DRAM!)
+                    linear(L.wk, d_cur, d_k, T);
+                    linear(L.wv, d_cur, d_v, T);
+                    linear(L.wq, d_cur, nullptr, T);
+                    prof_qsa_proj += sync_ms(tp);
+                    qsa_store_kv<__half>(il, sid, d_y_fp16, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                                         d_q, d_attn_gate, dp, pos0_imm, T);
+                } else {
+                    linear(L.wq, d_cur, d_q_full, T);
+                    linear(L.wk, d_cur, d_k, T);
+                    linear(L.wv, d_cur, d_v, T);
+                    prof_qsa_proj += sync_ms(tp);
+                    qsa_store_kv<float>(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                                        d_q, d_attn_gate, dp, pos0_imm, T);
+                }
                 bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.wo.type));
+                bool qsa_fp16_out = false;
                 if (!use_sparse && T >= 64 && !use_dev_pos) {
-                    run_qsa_dense_prefill(il, pos0_imm, T, sid);
-                } else if (use_sparse && T >= 64 && !use_dev_pos) {
-                    if (kv_q8) {
-                        const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
-                        const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
-                        const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
-                        const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-                        k_qsa_sparse_flash2_wmma_4q<true><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                            d_q, d_attn_gate, kq, vq, d_top_pools, d_attn_out, pos0_imm, T, ks, vs);
+                    if (active_lora_idx < 0) {
+                        run_qsa_dense_prefill<__half>(il, pos0_imm, T, sid, d_x_fp16);
+                        qsa_fp16_out = true;
                     } else {
-                        const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
-                        const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-                        k_qsa_sparse_flash2_wmma_4q<false><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                            d_q, d_attn_gate, kc, vc, d_top_pools, d_attn_out, pos0_imm, T);
+                        run_qsa_dense_prefill<float>(il, pos0_imm, T, sid, d_attn_out);
                     }
+                } else if (use_sparse && T >= 64 && !use_dev_pos) {
+                    auto launch_sp = [&](auto* dst_ptr) {
+                        using OT = std::remove_pointer_t<decltype(dst_ptr)>;
+                        if (kv_q8) {
+                            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                            k_qsa_sparse_flash2_wmma_4q<true, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
+                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs);
+                        } else {
+                            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                            k_qsa_sparse_flash2_wmma_4q<false, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
+                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T);
+                        }
+                    };
+                    if (active_lora_idx < 0) { launch_sp(d_x_fp16); qsa_fp16_out = true; }
+                    else                     { launch_sp(d_attn_out); }
                 } else if (T <= MAX_VERIFY && use_split_qsa) {
                     // Split-KV Flash-Decoding GQA-8 (kv >= 512): NS=16 for T=1, NS=8 for T>=2 -> saturates all 40 CUs!
                     if (T == 1) {
@@ -2567,7 +2592,10 @@ struct Qwen4Engine {
                                     d_attn_out, out_q8 ? d_x_q8 : nullptr, dp, pos0_imm, use_sparse, T);
                 }
                 prof_qsa_attn += sync_ms(tp);
-                if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
+                if (qsa_fp16_out) {
+                    last_q8_src = nullptr; last_q8t_src = nullptr;
+                    last_fp16_src = d_attn_out; last_fp16_K = 4096; last_fp16_T = T;
+                } else if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
                 else invalidate_q8();
                 linear(L.wo, d_attn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
                 prof_qsa_proj += sync_ms(tp);

@@ -2473,13 +2473,13 @@ __device__ __forceinline__ uint4 wmma_dequant_kv_q8_8(const int8_t* src8, float 
     return out;
 }
 
-template <bool KV_Q8 = false>
+template <bool KV_Q8 = false, typename OT = float>
 __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     const float* __restrict__ q_all,
     const float* __restrict__ gate_all,
     const void* __restrict__ k_cache_v,
     const void* __restrict__ v_cache_v,
-    float* __restrict__ attn_out,
+    OT* __restrict__ attn_out,
     int pos0, int T,
     const __half* __restrict__ k_scales = nullptr,
     const __half* __restrict__ v_scales = nullptr)
@@ -2665,12 +2665,14 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
         if (q < T) {
             float inv_l = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
             const float* gr = gate_all + size_t(q) * 4096 + hq * 256 + w_d;
-            float* out_r    = attn_out + size_t(q) * 4096 + hq * 256 + w_d;
+            OT* out_r       = attn_out + size_t(q) * 4096 + hq * 256 + w_d;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int d = j * 16 + ln15;
                 float g = gr[d];
-                out_r[d] = (O_acc[j][i] * inv_l) / (1.0f + expf(-g));
+                float v = (O_acc[j][i] * inv_l) / (1.0f + expf(-g));
+                if constexpr (std::is_same_v<OT, __half>) out_r[d] = __float2half_rn(v);
+                else                                      out_r[d] = v;
             }
         }
     }
@@ -2683,14 +2685,14 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
 //    keeps Q 100% in VGPRs, overlaps next K load with PV and V load with QK, < 32 KB LDS (2 blocks/CU)!
 //    Grid: dim3(2 * ((T + 3) / 4)), Block: 256 (8 waves)
 // ============================================================================
-template <bool KV_Q8 = false>
+template <bool KV_Q8 = false, typename OT = float>
 __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
     const float* __restrict__ q_all,
     const float* __restrict__ gate_all,
     const void* __restrict__ k_cache_v,
     const void* __restrict__ v_cache_v,
     const int32_t* __restrict__ top_pools,
-    float* __restrict__ attn_out,
+    OT* __restrict__ attn_out,
     int pos0, int T,
     const __half* __restrict__ k_scales = nullptr,
     const __half* __restrict__ v_scales = nullptr)
@@ -3062,11 +3064,18 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
                 float denom = sh.attn.row_sum[rg];
                 float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
                 const float* gr = gate_all + size_t(t) * 4096 + hq * 256;
-                float* out_r    = attn_out + size_t(t) * 4096 + hq * 256;
+                OT* out_r       = attn_out + size_t(t) * 4096 + hq * 256;
                 int d0 = wave * 16 + sub;
                 int d1 = (wave + 8) * 16 + sub;
-                out_r[d0] = (o_acc[rb][0][i] * inv_l) / (1.0f + __expf(-gr[d0]));
-                out_r[d1] = (o_acc[rb][1][i] * inv_l) / (1.0f + __expf(-gr[d1]));
+                float v0 = (o_acc[rb][0][i] * inv_l) / (1.0f + __expf(-gr[d0]));
+                float v1 = (o_acc[rb][1][i] * inv_l) / (1.0f + __expf(-gr[d1]));
+                if constexpr (std::is_same_v<OT, __half>) {
+                    out_r[d0] = __float2half_rn(v0);
+                    out_r[d1] = __float2half_rn(v1);
+                } else {
+                    out_r[d0] = v0;
+                    out_r[d1] = v1;
+                }
             }
         }
     }

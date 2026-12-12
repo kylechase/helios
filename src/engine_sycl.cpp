@@ -2419,7 +2419,8 @@ struct Qwen4Engine {
     }
 
     // Unified FP16 / Q8_0 QSA KV store & attention helpers (zero duplication across trunk, dual-slot & MTP!)
-    void qsa_store_kv(int il, int sid, const float* q_full, const float* k_in, const float* v_in,
+    template<typename QT = float>
+    void qsa_store_kv(int il, int sid, const QT* q_full, const float* k_in, const float* v_in,
                       const float* w_qn, const float* w_kn, float* q_out, float* gate_out,
                       const int32_t* dp, int pos0_imm, int T) {
         if (kv_q8) {
@@ -2427,12 +2428,12 @@ struct Qwen4Engine {
             int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_qk_norm_rope_store_q8(q, dim3(18, T), dim3(256),
+            k_qsa_qk_norm_rope_store_q8<QT>(q, dim3(18, T), dim3(256),
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kq, ks, vq, vs, dp, pos0_imm, freq_base, eps);
         } else {
             __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_qk_norm_rope_store(q, dim3(18, T), dim3(256),
+            k_qsa_qk_norm_rope_store<QT>(q, dim3(18, T), dim3(256),
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kc, vc, dp, pos0_imm, freq_base, eps);
         }
     }
@@ -2607,41 +2608,63 @@ struct Qwen4Engine {
                 }
                 prof_qsa_idx += sync_ms(tp);
 
-                linear(L.wq, d_cur, d_q_full, T);
-                linear(L.wk, d_cur, d_k, T);
-                linear(L.wv, d_cur, d_v, T);
-                prof_qsa_proj += sync_ms(tp);
-                qsa_store_kv(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                             d_q, d_attn_gate, dp, pos0_imm, T);
+                bool q_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wq.type) && (L.wq.K % 64 == 0));
+                if (q_direct_fp16) {
+                    // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16 (saves 670 MB Q DRAM!)
+                    linear(L.wk, d_cur, d_k, T);
+                    linear(L.wv, d_cur, d_v, T);
+                    linear(L.wq, d_cur, nullptr, T);
+                    prof_qsa_proj += sync_ms(tp);
+                    qsa_store_kv<__half>(il, sid, d_y_fp16, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                                         d_q, d_attn_gate, dp, pos0_imm, T);
+                } else {
+                    linear(L.wq, d_cur, d_q_full, T);
+                    linear(L.wk, d_cur, d_k, T);
+                    linear(L.wv, d_cur, d_v, T);
+                    prof_qsa_proj += sync_ms(tp);
+                    qsa_store_kv<float>(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                                        d_q, d_attn_gate, dp, pos0_imm, T);
+                }
                 bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.wo.type));
+                bool qsa_fp16_out = false;
                 if (!use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr)) {
-                    if (kv_q8) {
-                        const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
-                        const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
-                        const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
-                        const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-                        k_qsa_flash2_xmx<true>(q, dim3((T + 31) / 32, 16), dim3(128),
-                            d_q, d_attn_gate, kq, vq, d_attn_out, pos0_imm, T, ks, vs);
-                    } else {
-                        const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
-                        const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-                        k_qsa_flash2_xmx<false>(q, dim3((T + 31) / 32, 16), dim3(128),
-                            d_q, d_attn_gate, kc, vc, d_attn_out, pos0_imm, T);
-                    }
+                    auto launch_dense = [&](auto* dst_ptr) {
+                        using OT = std::remove_pointer_t<decltype(dst_ptr)>;
+                        if (kv_q8) {
+                            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                            k_qsa_flash2_xmx<true, OT>(q, dim3((T + 31) / 32, 16), dim3(256),
+                                d_q, d_attn_gate, kq, vq, dst_ptr, pos0_imm, T, ks, vs);
+                        } else {
+                            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                            k_qsa_flash2_xmx<false, OT>(q, dim3((T + 31) / 32, 16), dim3(256),
+                                d_q, d_attn_gate, kc, vc, dst_ptr, pos0_imm, T);
+                        }
+                    };
+                    if (active_lora_idx < 0) { launch_dense(d_x_fp16); qsa_fp16_out = true; }
+                    else                     { launch_dense(d_attn_out); }
                 } else if (use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr) && (std::getenv("HELIOS_NO_SPARSE_XMX") == nullptr)) {
-                    if (kv_q8) {
-                        const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
-                        const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
-                        const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
-                        const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-                        k_qsa_sparse_flash2_xmx<true>(q, dim3(2, T), dim3(64),
-                            d_q, d_attn_gate, kq, vq, d_top_pools, d_attn_out, pos0_imm, T, ks, vs);
-                    } else {
-                        const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
-                        const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-                        k_qsa_sparse_flash2_xmx<false>(q, dim3(2, T), dim3(64),
-                            d_q, d_attn_gate, kc, vc, d_top_pools, d_attn_out, pos0_imm, T);
-                    }
+                    auto launch_sparse = [&](auto* dst_ptr) {
+                        using OT = std::remove_pointer_t<decltype(dst_ptr)>;
+                        if (kv_q8) {
+                            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                            k_qsa_sparse_flash2_xmx<true, OT>(q, dim3(2, T), dim3(64),
+                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs);
+                        } else {
+                            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                            k_qsa_sparse_flash2_xmx<false, OT>(q, dim3(2, T), dim3(64),
+                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T);
+                        }
+                    };
+                    if (active_lora_idx < 0) { launch_sparse(d_x_fp16); qsa_fp16_out = true; }
+                    else                     { launch_sparse(d_attn_out); }
                 } else if (T <= MAX_VERIFY && use_split_qsa) {
                     // Split-KV Flash-Decoding GQA-8 (kv >= 512): NS=16 for T=1, NS=8 for T>=2 -> saturates all CUs!
                     if (T == 1) {
@@ -2659,7 +2682,10 @@ struct Qwen4Engine {
                                     d_attn_out, out_q8 ? d_x_q8 : nullptr, dp, pos0_imm, use_sparse, T);
                 }
                 prof_qsa_attn += sync_ms(tp);
-                if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
+                if (qsa_fp16_out) {
+                    last_q8_src = nullptr; last_q8t_src = nullptr;
+                    last_fp16_src = d_attn_out; last_fp16_K = 4096; last_fp16_T = T;
+                } else if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
                 else invalidate_q8();
                 linear(L.wo, d_attn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
                 prof_qsa_proj += sync_ms(tp);
