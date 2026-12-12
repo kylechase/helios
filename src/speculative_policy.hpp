@@ -209,14 +209,175 @@ private:
 };
 
 // ============================================================================
-// Adaptive MTP Draft-Depth Controller (gfx1151 measured cost curve)
+// Online-Calibrated Step Latency Model for Speculative Draft Depth Selection
+// Learns actual per-depth wall-clock step latencies (MTP draft + trunk verify
+// + commit) across any backend/hardware/offload mode (Strix Halo, Panther Lake,
+// Mode 3 NVMe MoE offload, etc.) while filtering out one-time graph-capture
+// compilation spikes and smoothly interpolating/extrapolating unseen depths.
+// ============================================================================
+class DraftCostModel {
+public:
+    static constexpr int kMaxSingleDepth = 4; // d in 0..4 (T = 1..5)
+    static constexpr int kMaxDualDepth   = 2; // d in 0..2 (T = 1+1..3+3)
+
+    // Prior ratios from measured gfx1151 step latencies (used before first
+    // observation and for proportional scaling when only 1 depth is seen).
+    static constexpr float kPriorSingle[kMaxSingleDepth + 1] = {14.38f, 18.10f, 21.10f, 24.35f, 27.96f};
+    static constexpr float kPriorDual[kMaxDualDepth + 1]     = {18.00f, 24.85f, 31.10f};
+
+    DraftCostModel() { reset(); }
+
+    void reset() {
+        for (int i = 0; i <= kMaxSingleDepth; ++i) { single_ms_[i] = kPriorSingle[i]; single_n_[i] = 0; }
+        for (int i = 0; i <= kMaxDualDepth;   ++i) { dual_ms_[i]   = kPriorDual[i];   dual_n_[i]   = 0; }
+    }
+
+    void observe_step(bool dual_slot, int d, float step_ms) {
+        const int max_d = dual_slot ? kMaxDualDepth : kMaxSingleDepth;
+        if (d < 0 || d > max_d) return;
+        if (!(step_ms > 0.5f && step_ms < 5000.0f)) return;
+
+        float* ms    = dual_slot ? dual_ms_ : single_ms_;
+        int*   n     = dual_slot ? dual_n_  : single_n_;
+        const float* prior = dual_slot ? kPriorDual : kPriorSingle;
+
+        // Check if any depth in this mode has already been observed
+        int total_seen = 0;
+        for (int i = 0; i <= max_d; ++i) total_seen += n[i];
+
+        if (n[d] == 0) {
+            // If we already have warm measurements at other depths, reject an obvious
+            // cold graph-capture spike (> 2.5x estimated latency) on first hit of depth d.
+            if (total_seen >= 2) {
+                float est[kMaxSingleDepth + 1];
+                get_costs(dual_slot, est);
+                if (step_ms > 2.5f * est[d]) return;
+            }
+            ms[d] = step_ms;
+            n[d]  = 1;
+            // On the very first observation in this mode, proportionally scale unseen priors
+            if (total_seen == 0 && prior[d] > 0.0f) {
+                float scale = step_ms / prior[d];
+                for (int i = 0; i <= max_d; ++i) {
+                    if (i != d) ms[i] = prior[i] * scale;
+                }
+            }
+            return;
+        }
+
+        // Self-heal if sample #1 was itself a cold graph-capture spike (e.g. 600ms -> 52ms)
+        if (n[d] == 1 && step_ms < 0.60f * ms[d]) {
+            ms[d] = step_ms;
+            if (total_seen == 1 && prior[d] > 0.0f) {
+                float scale = step_ms / prior[d];
+                for (int i = 0; i <= max_d; ++i) {
+                    if (i != d) ms[i] = prior[i] * scale;
+                }
+            }
+            return;
+        }
+
+        // Reject transient OS / graph-capture stalls once warm
+        if (n[d] >= 2 && step_ms > 1.8f * ms[d]) return;
+
+        n[d]++;
+        float alpha = (n[d] <= 5) ? (1.0f / float(n[d])) : 0.15f;
+        ms[d] = (1.0f - alpha) * ms[d] + alpha * step_ms;
+    }
+
+    // Fill out[0..max_d] with calibrated, monotonic step latency estimates (ms).
+    void get_costs(bool dual_slot, float* out) const {
+        const int max_d = dual_slot ? kMaxDualDepth : kMaxSingleDepth;
+        const float* ms    = dual_slot ? dual_ms_ : single_ms_;
+        const int*   n     = dual_slot ? dual_n_  : single_n_;
+        const float* prior = dual_slot ? kPriorDual : kPriorSingle;
+
+        // Collect observed depths
+        int obs_idx[kMaxSingleDepth + 1];
+        int n_obs = 0;
+        for (int i = 0; i <= max_d; ++i) {
+            if (n[i] > 0) obs_idx[n_obs++] = i;
+        }
+
+        if (n_obs == 0) {
+            for (int i = 0; i <= max_d; ++i) out[i] = prior[i];
+            return;
+        }
+
+        if (n_obs == 1) {
+            int k = obs_idx[0];
+            float scale = ms[k] / prior[k];
+            for (int i = 0; i <= max_d; ++i) out[i] = prior[i] * scale;
+        } else {
+            // Compute clamped marginal slope across the observed span for safe extrapolation
+            int lo = obs_idx[0];
+            int hi = obs_idx[n_obs - 1];
+            float raw_slope = (ms[hi] - ms[lo]) / float(hi - lo);
+            float min_slope = std::max(0.5f, ms[lo] * 0.04f);
+            float max_slope = std::max(min_slope, ms[lo] * 0.70f);
+            float global_slope = std::clamp(raw_slope, min_slope, max_slope);
+
+            for (int i = 0; i <= max_d; ++i) {
+                if (n[i] > 0) {
+                    out[i] = ms[i];
+                } else if (i < lo) {
+                    // Extrapolate downward, floored at positive fraction of lo
+                    out[i] = std::max(ms[lo] * 0.40f, ms[lo] - global_slope * float(lo - i));
+                } else if (i > hi) {
+                    // Extrapolate upward using observed marginal cost per draft token
+                    out[i] = ms[hi] + global_slope * float(i - hi);
+                } else {
+                    // Linearly interpolate between nearest observed neighbors
+                    int l = lo, r = hi;
+                    for (int j = 0; j < n_obs; ++j) {
+                        if (obs_idx[j] < i) l = obs_idx[j];
+                        if (obs_idx[j] > i) { r = obs_idx[j]; break; }
+                    }
+                    float t = float(i - l) / float(r - l);
+                    out[i] = ms[l] + t * (ms[r] - ms[l]);
+                }
+            }
+        }
+
+        // Enforce strict monotonicity so measurement jitter never makes d+1 look cheaper than d
+        for (int i = 1; i <= max_d; ++i) {
+            float min_next = out[i - 1] * 1.01f;
+            if (out[i] < min_next) out[i] = min_next;
+        }
+    }
+
+    int observations(bool dual_slot, int d) const {
+        const int max_d = dual_slot ? kMaxDualDepth : kMaxSingleDepth;
+        if (d < 0 || d > max_d) return 0;
+        return dual_slot ? dual_n_[d] : single_n_[d];
+    }
+
+    int total_observations(bool dual_slot) const {
+        const int max_d = dual_slot ? kMaxDualDepth : kMaxSingleDepth;
+        const int* n = dual_slot ? dual_n_ : single_n_;
+        int s = 0;
+        for (int i = 0; i <= max_d; ++i) s += n[i];
+        return s;
+    }
+
+private:
+    float single_ms_[kMaxSingleDepth + 1];
+    int   single_n_[kMaxSingleDepth + 1];
+    float dual_ms_[kMaxDualDepth + 1];
+    int   dual_n_[kMaxDualDepth + 1];
+};
+
+// ============================================================================
+// Adaptive MTP Draft-Depth Controller (online-calibrated cost curve)
 // Maximizes expected emitted tokens per ms: (1 + sum_{k=1..d} p^k) / cost(d),
 // with censored full-acceptance upward probing.
 // ============================================================================
 class AdaptiveDraftController {
 public:
-    static constexpr int kMaxSingleDepth = 4; // T=5 decode graph
-    static constexpr int kMaxDualDepth   = 2; // T=3+3 dual graph
+    static constexpr int kMaxSingleDepth = DraftCostModel::kMaxSingleDepth; // T=5 decode graph
+    static constexpr int kMaxDualDepth   = DraftCostModel::kMaxDualDepth;   // T=3+3 dual graph
+
+    void set_cost_model(const DraftCostModel* m) { cost_model_ = m; }
 
     void reset() {
         ema_acc_          = 1.45f; // ~59% initial per-token acceptance -> starts at d=2
@@ -224,16 +385,19 @@ public:
         last_censored_    = false;
     }
 
-    int choose_depth(int max_limit, bool dual_slot = false) const {
+    int choose_depth(int max_limit, bool dual_slot = false, const DraftCostModel* override_model = nullptr) const {
         int cap = std::min(max_limit, dual_slot ? kMaxDualDepth : kMaxSingleDepth);
         if (cap <= 1) return std::max(0, cap);
 
-        // Measured gfx1151 total step latency (MTP draft + HIP-graph trunk verify):
-        // Single: T=1 14.38ms, T=2 18.10ms, T=3 21.10ms, T=4 24.35ms, T=5 27.96ms
-        // Dual (per-slot amortized): T=2+2 24.85ms, T=3+3 31.10ms
-        static constexpr float kSingleMs[5] = {14.38f, 18.10f, 21.10f, 24.35f, 27.96f};
-        static constexpr float kDualMs[3]   = {18.00f, 24.85f, 31.10f};
-        const float* costs = dual_slot ? kDualMs : kSingleMs;
+        float costs[kMaxSingleDepth + 1];
+        const DraftCostModel* cm = override_model ? override_model : cost_model_;
+        if (cm) {
+            cm->get_costs(dual_slot, costs);
+        } else {
+            const float* prior = dual_slot ? DraftCostModel::kPriorDual : DraftCostModel::kPriorSingle;
+            const int max_d = dual_slot ? kMaxDualDepth : kMaxSingleDepth;
+            for (int i = 0; i <= max_d; ++i) costs[i] = prior[i];
+        }
 
         // Geometric survival parameter p from running mean accepted tokens:
         // E[acc] = p / (1 - p)  =>  p = E[acc] / (E[acc] + 1)
@@ -247,7 +411,7 @@ public:
         float survival = 1.0f;
         float expected = 1.0f;
         float best_tps = expected / costs[0];
-        int   best_d   = 1; // always draft at least 1 when cap >= 1 (0.52ms MTP is tiny)
+        int   best_d   = 1; // always draft at least 1 when cap >= 1 so acceptance stays observable
         for (int d = 1; d <= cap; ++d) {
             survival *= p;
             expected += survival;
@@ -280,6 +444,7 @@ public:
     float ema_accepted() const { return ema_acc_; }
 
 private:
+    const DraftCostModel* cost_model_ = nullptr;
     float ema_acc_       = 1.45f;
     int   full_streak_   = 0;
     bool  last_censored_ = false;

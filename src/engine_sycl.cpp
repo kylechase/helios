@@ -201,22 +201,33 @@ struct Qwen4Engine {
 
     int32_t* d_pos0 = nullptr, *d_pos1 = nullptr;
     int32_t* d_mtp_slot = nullptr, *d_mtp_slot1 = nullptr;
+    int32_t* d_mtp_slots = nullptr, *d_mtp_slots1 = nullptr; // [4] per-step KV slots for GPU-chained MTP
+    MtpChainParams* d_mtp_params = nullptr;                  // [2] greedy/sampled chain params (slot 0 & 1)
+    int32_t* d_mtp_picked = nullptr, *h_mtp_picked = nullptr; // [8] picked draft_idx per chained step
+    uint8_t* d_draft_tok_emb = nullptr;                      // GPU copy of draft_n_vocab rows of token_embd
+    size_t   draft_tok_rb = 0;
     SyclGraphExec decode_graphs[MAX_VERIFY + 1][2][4] = {};
     SyclGraphExec decode_graphs_s1[MAX_VERIFY + 1][2][4] = {};
     SyclGraphExec mtp_graph[2] = {};
     SyclGraphExec mtp_s1_graph[2] = {};
+    SyclGraphExec mtp_chain_graph[2][5][2] = {}; // [sid][K in 2..4][sp_m]
     float draft_temp_scale = 0.75f;
     SyclGraphExec dual_graphs[4][4][2][2] = {};
     SyclGraphExec mtp_2slot_graph;
+    SyclGraphExec mtp_2slot_chain2_graph;        // 2-step GPU-chained 2-slot MTP graph
     SyclGraphExec catchup_graphs[2][MAX_VERIFY] = {};
     SyclGraphExec catchup_h0_graphs[2] = {};
     bool last_topk_graphed = false;
+    bool last_step_captured_graph = false;
 
     float* d_q_full = nullptr, *d_q = nullptr, *d_attn_gate = nullptr;
     float* d_k = nullptr, *d_v = nullptr, *d_attn_out = nullptr;
     float* d_idx_q = nullptr, *d_idx_k_raw = nullptr, *d_idx_scores = nullptr;
     int32_t* d_top_pools = nullptr;
+    bool kv_q8 = false;
     std::vector<__half*> d_k_caches, d_v_caches;
+    std::vector<int8_t*> d_k_q8_caches, d_v_q8_caches;
+    std::vector<__half*> d_k_q8_scales, d_v_q8_scales;
     std::vector<float*>  d_idx_raw_caches, d_idx_pool_caches;
 
     // MTP scratch
@@ -271,9 +282,11 @@ struct Qwen4Engine {
     float* d_cache_ple_conv[2] = {nullptr, nullptr};
     std::vector<float*> d_cache_gdn_conv[2], d_cache_gdn_ssm[2];
 
-    // Persistent NVMe Multi-Checkpoint Prefix Cache (DiskStore)
-    std::string cache_disk_dir;
-    double      cache_disk_gb = 32.0;
+    // Tier-1.5 In-RAM Multi-Session Prefix Cache & Tier-2 Persistent NVMe DiskStore
+    size_t          cache_ram_mb = 1024;
+    PrefixRamCache  ram_cache;
+    std::string     cache_disk_dir;
+    double          cache_disk_gb = 32.0;
     PrefixDiskCache disk_cache;
 
     // Persistent NVMe Repacked Weight Cache (HALO_Q4/Q8)
@@ -403,6 +416,8 @@ struct Qwen4Engine {
     std::vector<StateSlot> s1_state_slots_init, s1_state_slots_cur;
     std::vector<float*>  s1_gdn_conv_states, s1_gdn_ssm_states;
     std::vector<__half*> s1_k_caches, s1_v_caches;
+    std::vector<int8_t*> s1_k_q8_caches, s1_v_q8_caches;
+    std::vector<__half*> s1_k_q8_scales, s1_v_q8_scales;
     std::vector<float*>  s1_idx_raw_caches, s1_idx_pool_caches;
     float* s1_mtp_h = nullptr;
 
@@ -450,6 +465,7 @@ struct Qwen4Engine {
             case 1: return "q4_1";
             case 2: return "q4_0";
             case 3: return "q4_1_64";
+            case 4: return "q4_0_64";
             default: return "unknown";
         }
     }
@@ -464,10 +480,11 @@ struct Qwen4Engine {
     }
 
     std::string memory_json() const {
-        char buf[1536];
+        char buf[2048];
         std::string pd = disk_cache.stats_json();
+        std::string pr = ram_cache.stats_json();
         std::snprintf(buf, sizeof(buf),
-            "{\"max_ctx\":%d,\"quant\":{\"profile\":\"%s\",\"dense\":\"%s\",\"moe\":\"%s\",\"lm\":\"%s\"},"
+            "{\"max_ctx\":%d,\"kv_quant\":\"%s\",\"quant\":{\"profile\":\"%s\",\"dense\":\"%s\",\"moe\":\"%s\",\"lm\":\"%s\"},"
             "\"ple\":{\"mode\":\"%s\",\"cache_mb\":%zu,\"resident_mb\":%.1f,"
             "\"lookups\":%llu,\"hit_rate\":%.4f,\"nvme_reads\":%llu,\"io_ms\":%.2f,"
             "\"using_uring\":%s,\"is_direct\":%s},"
@@ -475,8 +492,9 @@ struct Qwen4Engine {
             "\"num_slots\":%d,\"resident_experts\":%d,\"lookups\":%llu,\"misses\":%llu,"
             "\"hit_rate\":%.4f,\"evictions\":%llu,\"prefetches\":%llu,\"io_ms\":%.2f,"
             "\"using_uring\":%s,\"is_direct\":%s},"
-            "\"prefix_disk\":%s}",
-            max_ctx, active_quant_profile.c_str(), qmode_name(active_dense_q4_mode),
+            "\"prefix_ram\":%s,\"prefix_disk\":%s}",
+            max_ctx, kv_q8 ? "q8_0" : "fp16",
+            active_quant_profile.c_str(), qmode_name(active_dense_q4_mode),
             qmode_name(active_moe_q4_mode), qmode_name(active_lm_q4_mode),
             ple_mode_name(ple_mode), ple_cache_mb,
             ple_mode == PLE_NVME ? (ple_cache.resident_ram_bytes() / (1024.0 * 1024.0))
@@ -493,7 +511,7 @@ struct Qwen4Engine {
             (unsigned long long)moe_cache.total_prefetches, moe_cache.total_io_ms,
             moe_cache.reader.using_uring ? "true" : "false",
             moe_cache.reader.is_direct ? "true" : "false",
-            pd.c_str());
+            pr.c_str(), pd.c_str());
         return buf;
     }
 
@@ -683,6 +701,11 @@ struct Qwen4Engine {
         sycl_alloc_dev(d_pos1, sizeof(int32_t), q);
         sycl_alloc_dev(d_mtp_slot, sizeof(int32_t), q);
         sycl_alloc_dev(d_mtp_slot1, sizeof(int32_t), q);
+        sycl_alloc_dev(d_mtp_slots, 4 * sizeof(int32_t), q);
+        sycl_alloc_dev(d_mtp_slots1, 4 * sizeof(int32_t), q);
+        sycl_alloc_dev(d_mtp_params, 2 * sizeof(MtpChainParams), q);
+        sycl_alloc_dev(d_mtp_picked, 8 * sizeof(int32_t), q);
+        sycl_alloc_host(h_mtp_picked, 8 * sizeof(int32_t), q);
 
         d_qkvz = alloc_f(12288 * B); d_qkv_conv = alloc_f(8192 * B);
         d_ba = alloc_f(64 * B); d_beta = alloc_f(32 * B); d_gate = alloc_f(32 * B);
@@ -795,6 +818,8 @@ struct Qwen4Engine {
         d_gdn_conv_states.resize(n_layer_all, nullptr);
         d_gdn_ssm_states.resize(n_layer_all, nullptr);
         d_k_caches.resize(n_layer_all, nullptr);        d_v_caches.resize(n_layer_all, nullptr);
+        d_k_q8_caches.resize(n_layer_all, nullptr);     d_v_q8_caches.resize(n_layer_all, nullptr);
+        d_k_q8_scales.resize(n_layer_all, nullptr);     d_v_q8_scales.resize(n_layer_all, nullptr);
         d_idx_raw_caches.resize(n_layer_all, nullptr);  d_idx_pool_caches.resize(n_layer_all, nullptr);
         gdn_slot_idx.assign(n_layer_all, -1);
 
@@ -817,8 +842,15 @@ struct Qwen4Engine {
                 }
                 g_idx++;
             } else {
-                d_k_caches[il]        = alloc_h(size_t(max_ctx) * 2 * 256);
-                d_v_caches[il]        = alloc_h(size_t(max_ctx) * 2 * 256);
+                if (kv_q8) {
+                    sycl_alloc_dev(d_k_q8_caches[il], size_t(max_ctx) * 2 * 256, q);
+                    sycl_alloc_dev(d_v_q8_caches[il], size_t(max_ctx) * 2 * 256, q);
+                    d_k_q8_scales[il] = alloc_h(size_t(max_ctx) * 2 * 8);
+                    d_v_q8_scales[il] = alloc_h(size_t(max_ctx) * 2 * 8);
+                } else {
+                    d_k_caches[il] = alloc_h(size_t(max_ctx) * 2 * 256);
+                    d_v_caches[il] = alloc_h(size_t(max_ctx) * 2 * 256);
+                }
                 d_idx_raw_caches[il]  = alloc_f(size_t(max_ctx) * 128);
                 d_idx_pool_caches[il] = alloc_f(size_t(max_ctx / 4) * 128);
             }
@@ -832,6 +864,8 @@ struct Qwen4Engine {
             s1_gdn_conv_states.resize(n_layer_all, nullptr);
             s1_gdn_ssm_states.resize(n_layer_all, nullptr);
             s1_k_caches.resize(n_layer_all, nullptr);        s1_v_caches.resize(n_layer_all, nullptr);
+            s1_k_q8_caches.resize(n_layer_all, nullptr);     s1_v_q8_caches.resize(n_layer_all, nullptr);
+            s1_k_q8_scales.resize(n_layer_all, nullptr);     s1_v_q8_scales.resize(n_layer_all, nullptr);
             s1_idx_raw_caches.resize(n_layer_all, nullptr);  s1_idx_pool_caches.resize(n_layer_all, nullptr);
             s1_state_slots_init.resize(61);
             s1_state_slots_init[0].cur = s1_ple_conv_state;
@@ -849,8 +883,15 @@ struct Qwen4Engine {
                     }
                     g1++;
                 } else {
-                    s1_k_caches[il]        = alloc_h(size_t(max_ctx) * 2 * 256);
-                    s1_v_caches[il]        = alloc_h(size_t(max_ctx) * 2 * 256);
+                    if (kv_q8) {
+                        sycl_alloc_dev(s1_k_q8_caches[il], size_t(max_ctx) * 2 * 256, q);
+                        sycl_alloc_dev(s1_v_q8_caches[il], size_t(max_ctx) * 2 * 256, q);
+                        s1_k_q8_scales[il] = alloc_h(size_t(max_ctx) * 2 * 8);
+                        s1_v_q8_scales[il] = alloc_h(size_t(max_ctx) * 2 * 8);
+                    } else {
+                        s1_k_caches[il] = alloc_h(size_t(max_ctx) * 2 * 256);
+                        s1_v_caches[il] = alloc_h(size_t(max_ctx) * 2 * 256);
+                    }
                     s1_idx_raw_caches[il]  = alloc_f(size_t(max_ctx) * 128);
                     s1_idx_pool_caches[il] = alloc_f(size_t(max_ctx / 4) * 128);
                 }
@@ -958,7 +999,7 @@ struct Qwen4Engine {
                 repack_to_q4(lm_head, lm_q4_mode, ls, la);
                 q.wait();
                 fprintf(stderr, "[helios] repacked full LM head -> %s (%.1f MB, %.1f MB/tok saved)\n",
-                        lm_q4_mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1", la / 1e6, ls / 1e6);
+                        lm_q4_mode == 4 ? "HALO_Q4_0_64" : (lm_q4_mode == 3 ? "HALO_Q4_1_64" : (lm_q4_mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1")), la / 1e6, ls / 1e6);
             }
             build_draft_lm_head(draft_vocab_n);
             if (moe_offload_enabled) {
@@ -988,18 +1029,23 @@ struct Qwen4Engine {
         } else {
             release_repacked_mmap(/*skip_trunk_moe=*/false);
         }
+        build_draft_tok_emb();
 
+        if (cache_ram_mb > 0) {
+            ram_cache.init(uint64_t(cache_ram_mb) * 1024ULL * 1024ULL, kv_q8 ? 1u : 0u);
+        }
         if (!cache_disk_dir.empty() && cache_disk_gb > 0.0) {
             std::string bname = std::filesystem::path(main_path).filename().string();
             uint64_t fp = PrefixDiskCache::compute_model_fp(bname, gguf_main.file_size, n_layer, n_vocab, max_ctx);
             uint64_t budget = uint64_t(cache_disk_gb * 1024.0 * 1024.0 * 1024.0);
-            disk_cache.init(cache_disk_dir, budget, fp);
+            disk_cache.init(cache_disk_dir, budget, fp, kv_q8 ? 1u : 0u);
         }
 
         auto t1 = std::chrono::steady_clock::now();
-        fprintf(stderr, "[helios] loaded %d+%d layers (main %.2f GB, ple %s %.2f GB, moe_offload=%s) in %.1f ms\n",
+        fprintf(stderr, "[helios] loaded %d+%d layers (main %.2f GB, ple %s %.2f GB, kv=%s, moe_offload=%s) in %.1f ms\n",
                 n_layer, n_layer_all - n_layer, gguf_main.file_size / 1e9,
                 ple_mode_name(ple_mode), gguf_ple.file_size / 1e9,
+                kv_q8 ? "q8_0" : "fp16",
                 moe_offload_enabled ? "nvme" : "off",
                 std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
@@ -1117,11 +1163,12 @@ struct Qwen4Engine {
                 gguf_main.file_size / 1e9, moved / 1e6, ms);
     }
 
-    // Repack 3D MoE expert tensors [K, N, E=256] -> per-row SoA HALO_Q4_{0,1,1_64} (100% aligned!)
+    // Repack 3D MoE expert tensors [K, N, E=256] -> per-row SoA HALO_Q4_{0,1,1_64,0_64} (100% aligned!)
     void repack_moe_tensor(WeightRef& W, int mode, size_t& alloc_bytes, size_t& old_bytes) {
         if (!W.ptr || W.E <= 1 || (W.K % 32) != 0) return;
-        uint32_t target_type = (mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
-                             : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1);
+        uint32_t target_type = (mode == 4 && (W.K % 64) == 0) ? GGML_HALO_Q4_0_64
+                             : ((mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
+                             : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1));
         size_t new_rb = ggml_row_bytes(target_type, W.K);
         size_t new_es = new_rb * size_t(W.N);
         size_t new_tot = new_es * size_t(W.E);
@@ -1138,7 +1185,11 @@ struct Qwen4Engine {
             const uint8_t* src_e = stage_if_mmap(W.ptr + size_t(e0) * W.exp_stride, size_t(ne) * W.exp_stride);
             k_dequant_to_fp16(q, dim3((nr + 3) / 4), dim3(128), 
                 src_e, W.type, W.row_bytes, d_w_fp16, int(W.K), nr);
-            if (target_type == GGML_HALO_Q4_1_64) {
+            if (target_type == GGML_HALO_Q4_0_64) {
+                k_repack_to_halo_q4_0_64(q, dim3((nr + 3) / 4), dim3(128), 
+                    reinterpret_cast<const uint8_t*>(d_w_fp16), GGML_F16, size_t(W.K) * 2,
+                    dst + size_t(e0) * new_es, new_rb, int(W.K), nr);
+            } else if (target_type == GGML_HALO_Q4_1_64) {
                 k_repack_to_halo_q4_64(q, dim3((nr + 3) / 4), dim3(128), 
                     reinterpret_cast<const uint8_t*>(d_w_fp16), GGML_F16, size_t(W.K) * 2,
                     dst + size_t(e0) * new_es, new_rb, int(W.K), nr);
@@ -1172,7 +1223,7 @@ struct Qwen4Engine {
         q.wait();
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
         fprintf(stderr, "[helios] repacked %d layers MoE experts -> %s: %.2f GB (was %.2f GB) in %.1f ms\n",
-                n_layer_all, mode == 3 ? "HALO_Q4_1_64" : (mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1"), alloc / 1e9, old_b / 1e9, ms);
+                n_layer_all, mode == 4 ? "HALO_Q4_0_64" : (mode == 3 ? "HALO_Q4_1_64" : (mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1")), alloc / 1e9, old_b / 1e9, ms);
     }
 
     // Mode 3: Build (once, streaming 1 layer at a time with ~450 MB peak RAM) or validate .halo_moe cache file
@@ -1211,8 +1262,9 @@ struct Qwen4Engine {
                 host_out.clear();
                 return;
             }
-            uint32_t target_type = (mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
-                                 : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1);
+            uint32_t target_type = (mode == 4 && (W.K % 64) == 0) ? GGML_HALO_Q4_0_64
+                                 : ((mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
+                                 : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1));
             out_type = target_type;
             out_rb   = ggml_row_bytes(target_type, W.K);
             out_es   = out_rb * size_t(W.N);
@@ -1226,7 +1278,11 @@ struct Qwen4Engine {
                 const uint8_t* src_e = stage_if_mmap(W.ptr + size_t(e0) * W.exp_stride, size_t(ne) * W.exp_stride);
                 k_dequant_to_fp16(q, dim3((nr + 3) / 4), dim3(128), 
                     src_e, W.type, W.row_bytes, d_w_fp16, int(W.K), nr);
-                if (target_type == GGML_HALO_Q4_1_64) {
+                if (target_type == GGML_HALO_Q4_0_64) {
+                    k_repack_to_halo_q4_0_64(q, dim3((nr + 3) / 4), dim3(128), 
+                        reinterpret_cast<const uint8_t*>(d_w_fp16), GGML_F16, size_t(W.K) * 2,
+                        dst + size_t(e0) * out_es, out_rb, int(W.K), nr);
+                } else if (target_type == GGML_HALO_Q4_1_64) {
                     k_repack_to_halo_q4_64(q, dim3((nr + 3) / 4), dim3(128), 
                         reinterpret_cast<const uint8_t*>(d_w_fp16), GGML_F16, size_t(W.K) * 2,
                         dst + size_t(e0) * out_es, out_rb, int(W.K), nr);
@@ -1385,6 +1441,29 @@ struct Qwen4Engine {
                 draft_n_vocab, new_b / 1e6, (lm_head.row_bytes * size_t(lm_head.N)) / 1e6, ms);
     }
 
+    // Build compact GPU copy of ONLY the draft_n_vocab rows of token_embd (~18-34 MB)
+    // so multi-step GPU-chained MTP graphs never need CPU round-trips between draft steps!
+    void build_draft_tok_emb() {
+        if (!tok_embd_tv.data || draft_n_vocab <= 0 || h_draft_to_full.size() < size_t(draft_n_vocab)) return;
+        if (tok_embd_tv.type != GGML_IQ4_NL && tok_embd_tv.type != GGML_Q8_0) return;
+        auto t0 = std::chrono::steady_clock::now();
+        draft_tok_rb = ggml_row_bytes(tok_embd_tv.type, n_embd);
+        size_t total_b = draft_tok_rb * size_t(draft_n_vocab);
+        std::vector<uint8_t> staging(total_b);
+        const uint8_t* src_base = reinterpret_cast<const uint8_t*>(tok_embd_tv.data);
+        for (int i = 0; i < draft_n_vocab; ++i) {
+            std::memcpy(staging.data() + size_t(i) * draft_tok_rb,
+                        src_base + size_t(h_draft_to_full[i]) * draft_tok_rb,
+                        draft_tok_rb);
+        }
+        sycl_alloc_dev(d_draft_tok_emb, total_b, q);
+        repacked_allocs.push_back(d_draft_tok_emb);
+        q.memcpy(d_draft_tok_emb, staging.data(), total_b).wait();
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[helios] built GPU draft token_embd table (%d rows, %.1f MB) in %.1f ms\n",
+                draft_n_vocab, total_b / 1e6, ms);
+    }
+
     void repack_to_f16(WeightRef& W, size_t& saved_bytes, size_t& alloc_bytes) {
         if (!W.ptr || W.type == GGML_F16) return;
         size_t old_b = W.row_bytes * size_t(W.N);
@@ -1405,8 +1484,9 @@ struct Qwen4Engine {
 
     void repack_to_q4(WeightRef& W, int mode, size_t& saved_bytes, size_t& alloc_bytes) {
         if (!W.ptr || (W.K % 32) != 0) return;
-        uint32_t target_type = (mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
-                             : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1);
+        uint32_t target_type = (mode == 4 && (W.K % 64) == 0) ? GGML_HALO_Q4_0_64
+                             : ((mode == 3 && (W.K % 64) == 0) ? GGML_HALO_Q4_1_64
+                             : ((mode == 2) ? GGML_HALO_Q4_0 : GGML_HALO_Q4_1));
         if (W.type == target_type) return;
         size_t old_b = W.row_bytes * size_t(W.N);
         size_t new_rb = ggml_row_bytes(target_type, W.K);
@@ -1415,7 +1495,8 @@ struct Qwen4Engine {
         sycl_alloc_dev(dst, new_b, q);
         repacked_allocs.push_back(dst);
         auto launch_repack = [&](const uint8_t* src, uint32_t stype, size_t srb, uint8_t* dptr, int nr) {
-            if (target_type == GGML_HALO_Q4_1_64) k_repack_to_halo_q4_64(q, dim3((nr + 3) / 4), dim3(128), src, stype, srb, dptr, new_rb, int(W.K), nr);
+            if (target_type == GGML_HALO_Q4_0_64) k_repack_to_halo_q4_0_64(q, dim3((nr + 3) / 4), dim3(128), src, stype, srb, dptr, new_rb, int(W.K), nr);
+            else if (target_type == GGML_HALO_Q4_1_64) k_repack_to_halo_q4_64(q, dim3((nr + 3) / 4), dim3(128), src, stype, srb, dptr, new_rb, int(W.K), nr);
             else if (target_type == GGML_HALO_Q4_0) k_repack_to_halo_q4<false>(q, dim3((nr + 3) / 4), dim3(128), src, stype, srb, dptr, new_rb, int(W.K), nr);
             else k_repack_to_halo_q4<true>(q, dim3((nr + 3) / 4), dim3(128), src, stype, srb, dptr, new_rb, int(W.K), nr);
         };
@@ -1465,7 +1546,7 @@ struct Qwen4Engine {
             auto& L = layers[il];
             if (mask & 1u) { // GDN proj (wqkv_z + ssm_out; bit 7 (0x80) uses HALO_Q4_1_64 for extra -64MB/step!)
                 if (L.is_recr) {
-                    int gdn_m = (mask & 128u) ? 3 : mode;
+                    int gdn_m = (mask & 128u) ? ((mode == 4) ? 4 : 3) : mode;
                     repack_to_q4(L.wqkv_z, gdn_m, saved, alloc);
                     repack_to_q4(L.ssm_out, gdn_m, saved, alloc);
                 }
@@ -1542,7 +1623,7 @@ struct Qwen4Engine {
         q.wait();
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
         fprintf(stderr, "[helios] repacked dense weights -> %s (mask=0x%x): %.1f MB allocated, %.1f MB/tok saved in %.1f ms\n",
-                (mode == 3 ? "HALO_Q4_1_64" : (mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1")), mask, alloc / 1e6, saved / 1e6, ms);
+                (mode == 4 ? "HALO_Q4_0_64" : (mode == 3 ? "HALO_Q4_1_64" : (mode == 2 ? "HALO_Q4_0" : "HALO_Q4_1"))), mask, alloc / 1e6, saved / 1e6, ms);
     }
 
     void reset_slot(int sid) {
@@ -1620,6 +1701,10 @@ struct Qwen4Engine {
                         reinterpret_cast<const block_q6_K*>(W.ptr), xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (use_ksplit) {
                     k_gemv_ksplit_mt<MT>(q, dim3(int(W.N)), dim3(256), W.ptr, W.type, W.row_bytes, X, xq, Y, int(W.K), int(W.N), T, scale);
+                } else if (W.type == GGML_HALO_Q4_0_64 && W.N >= 1024 && T == 1) {
+                    static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
+                    if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_t1_s16<3>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
+                    else k_gemv_halo_q4_4row_t1<3>(q, dim3((int(W.N) + 15) / 16), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
                 } else if (W.type == GGML_HALO_Q4_1_64 && W.N >= 1024 && T == 1) {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_t1_s16<2>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
@@ -1632,6 +1717,10 @@ struct Qwen4Engine {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_t1_s16<0>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
                     else k_gemv_halo_q4_4row_t1<0>(q, dim3((int(W.N) + 15) / 16), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
+                } else if (W.type == GGML_HALO_Q4_0_64 && W.N >= 2048 && (MT == 2 || MT == 3) && T == MT) {
+                    static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
+                    if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_mt_s16<MT, 3>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
+                    else k_gemv_halo_q4_4row_mt<MT, 3>(q, dim3((int(W.N) + 15) / 16), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
                 } else if (W.type == GGML_HALO_Q4_1_64 && W.N >= 2048 && (MT == 2 || MT == 3) && T == MT) {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_mt_s16<MT, 2>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
@@ -1644,6 +1733,10 @@ struct Qwen4Engine {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_mt_s16<MT, 0>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
                     else k_gemv_halo_q4_4row_mt<MT, 0>(q, dim3((int(W.N) + 15) / 16), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
+                } else if (W.type == GGML_HALO_Q4_0_64 && W.N >= 1024) {
+                    static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
+                    if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_2row_mt_s16<MT, 3>(q, dim3((int(W.N) + 7) / 8), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else k_gemv_halo_q4_2row_mt<MT, 3>(q, dim3((int(W.N) + 7) / 8), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (W.type == GGML_HALO_Q4_1_64 && W.N >= 1024) {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_2row_mt_s16<MT, 2>(q, dim3((int(W.N) + 7) / 8), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
@@ -1722,11 +1815,26 @@ struct Qwen4Engine {
             }
             invalidate_q8();
         } else {
-            (void)write_f32;
+            static const bool no_xmx = (std::getenv("HELIOS_NO_XMX") != nullptr);
             int N_dn = int(w_down_inj.N);
+            float* out_f32_ptr = write_f32 ? mixed_out : nullptr;
+            bool up_xmx_ok = !no_xmx && (w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) &&
+                             hc == 4 && hc_lr == 256 && (n_embd & 31) == 0;
             last_q8t_src = nullptr;
             k_dequant_to_fp16(q, dim3((N_dn + 3) / 4), dim3(128), w_down_inj.ptr, w_down_inj.type, w_down_inj.row_bytes, d_w_fp16, int(w_down_inj.K), N_dn);
             sycl_gemm_f16(q, true, false, N_dn, T, hc_dim, inv_hc, d_w_fp16, hc_dim, d_xn_fp16, hc_dim, 0.0f, d_y_fp16, N_dn);
+            if (up_xmx_ok) {
+                k_hc_split_silu_fp16_in(q, dim3(T), dim3(256), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0);
+                dim3 ug(n_embd / 32, (T + 63) / 64);
+                if (w_up.type == GGML_HALO_Q8_0)         k_hc_up_gated_mean_xmx<8>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                else if (w_up.type == GGML_HALO_Q4_0_64) k_hc_up_gated_mean_xmx<3>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                else if (w_up.type == GGML_HALO_Q4_1_64) k_hc_up_gated_mean_xmx<2>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                else if (w_up.type == GGML_HALO_Q4_1)    k_hc_up_gated_mean_xmx<1>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                else                                     k_hc_up_gated_mean_xmx<0>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                last_q8_src = nullptr; last_q8t_src = nullptr;
+                last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
+                return;
+            }
             k_hc_split_silu_fp16_in(q, dim3(T), dim3(256), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_x_fp16, hc_lr, has_inj ? hc : 0);
             k_dequant_to_fp16(q, dim3((hc_dim + 3) / 4), dim3(128), w_up.ptr, w_up.type, w_up.row_bytes, d_w_fp16, hc_lr, hc_dim);
             sycl_gemm_f16(q, true, false, hc_dim, T, hc_lr, 1.0f, d_w_fp16, hc_lr, d_x_fp16, hc_lr, 0.0f, d_y_fp16, hc_dim);
@@ -1900,9 +2008,10 @@ struct Qwen4Engine {
                     L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
                     d_x_fp16, d_pad_to_pair, d_moe_tasks, d_n_tasks, d_inter_pad_fp16);
             };
-            if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64)   launch_gu(std::integral_constant<int, 2>{});
-            else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1) launch_gu(std::integral_constant<int, 1>{});
-            else                                             launch_gu(std::integral_constant<int, 0>{});
+            if (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64)      launch_gu(std::integral_constant<int, 3>{});
+            else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64) launch_gu(std::integral_constant<int, 2>{});
+            else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1)    launch_gu(std::integral_constant<int, 1>{});
+            else                                                launch_gu(std::integral_constant<int, 0>{});
             last_q8t_src = nullptr;
             linear(L.ffn_gate_shexp, d_cur, d_sh_g, T);
             linear(L.ffn_up_shexp,   d_cur, d_sh_u, T);
@@ -1925,9 +2034,10 @@ struct Qwen4Engine {
                     L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
                     d_inter_pad_fp16, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
             };
-            if (L.ffn_down_exps.type == GGML_HALO_Q4_1_64)   launch_dn(std::integral_constant<int, 2>{});
-            else if (L.ffn_down_exps.type == GGML_HALO_Q4_1) launch_dn(std::integral_constant<int, 1>{});
-            else                                             launch_dn(std::integral_constant<int, 0>{});
+            if (L.ffn_down_exps.type == GGML_HALO_Q4_0_64)      launch_dn(std::integral_constant<int, 3>{});
+            else if (L.ffn_down_exps.type == GGML_HALO_Q4_1_64) launch_dn(std::integral_constant<int, 2>{});
+            else if (L.ffn_down_exps.type == GGML_HALO_Q4_1)    launch_dn(std::integral_constant<int, 1>{});
+            else                                                launch_dn(std::integral_constant<int, 0>{});
             invalidate_q8();
             linear(L.ffn_down_shexp, d_sh_g, d_sh_out, T);
             if (!skip_unpermute) {
@@ -2080,9 +2190,10 @@ struct Qwen4Engine {
             k_moe_dedup_small_t(q, dim3(1), dim3(32), d_top_idx, d_uniq_exp, d_uniq_cnt, d_uniq_toks, d_uniq_slots, d_n_uniq, T);
             if (offload_layer) resolve_moe_dedup_slots(il, T);
             auto dispatch_qmode = [&](auto fn) {
-                if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64)   fn(std::integral_constant<int, 2>{});
-                else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1) fn(std::integral_constant<int, 1>{});
-                else                                             fn(std::integral_constant<int, 0>{});
+                if (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64)      fn(std::integral_constant<int, 3>{});
+                else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64) fn(std::integral_constant<int, 2>{});
+                else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1)    fn(std::integral_constant<int, 1>{});
+                else                                                fn(std::integral_constant<int, 0>{});
             };
             static const bool use_moe_s16 = (std::getenv("HELIOS_MOE_SIMD16") != nullptr);
             if (T == 1 && sh_same && !offload_layer) {
@@ -2284,14 +2395,67 @@ struct Qwen4Engine {
         prof_moe_dn += sync_ms(tp);
     }
 
+    // Unified FP16 / Q8_0 QSA KV store & attention helpers (zero duplication across trunk, dual-slot & MTP!)
+    void qsa_store_kv(int il, int sid, const float* q_full, const float* k_in, const float* v_in,
+                      const float* w_qn, const float* w_kn, float* q_out, float* gate_out,
+                      const int32_t* dp, int pos0_imm, int T) {
+        if (kv_q8) {
+            int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+            int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+            __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+            __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+            k_qsa_qk_norm_rope_store_q8(q, dim3(18, T), dim3(256),
+                q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kq, ks, vq, vs, dp, pos0_imm, freq_base, eps);
+        } else {
+            __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+            __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+            k_qsa_qk_norm_rope_store(q, dim3(18, T), dim3(256),
+                q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kc, vc, dp, pos0_imm, freq_base, eps);
+        }
+    }
+
+    template<int NS>
+    void qsa_attend_gqa8_split(int il, int sid, const float* q_in, const int32_t* top_pools,
+                               const int32_t* dp, int pos0_imm, bool use_sparse, int T) {
+        if (kv_q8) {
+            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+            k_qsa_sparse_gqa8_split_q8<NS>(q, dim3(2, NS, T), dim3(256),
+                q_in, kq, ks, vq, vs, top_pools, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
+        } else {
+            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+            k_qsa_sparse_gqa8_split<NS>(q, dim3(2, NS, T), dim3(256),
+                q_in, kc, vc, top_pools, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
+        }
+    }
+
+    void qsa_attend_gqa8(int il, int sid, const float* q_in, const float* gate_in,
+                         const int32_t* top_pools, float* out_buf, block_q8_1_act* out_q8,
+                         const int32_t* dp, int pos0_imm, bool use_sparse, int T) {
+        if (kv_q8) {
+            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+            k_qsa_sparse_gqa8_q8(q, dim3(2, T), dim3(256),
+                q_in, gate_in, kq, ks, vq, vs, top_pools, out_buf, out_q8, dp, pos0_imm, use_sparse);
+        } else {
+            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+            k_qsa_sparse_gqa8(q, dim3(2, T), dim3(256),
+                q_in, gate_in, kc, vc, top_pools, out_buf, out_q8, dp, pos0_imm, use_sparse);
+        }
+    }
+
     // Pure-GPU trunk + head enqueue (100% HIP-Graph-capturable when use_dev_pos=true & sid==0!)
     void enqueue_trunk_and_head(int T, int pos0_imm, bool use_dev_pos, bool use_sparse,
                                 bool compute_logits, bool save_snaps, std::chrono::steady_clock::time_point& tp, int sid = 0,
                                 bool skip_mtp_catchup = false, bool use_split_qsa = true, int dev_score_blocks_cap = 0)
     {
         StateSlot* st_slots = (sid == 0) ? d_state_slots : s1_state_slots;
-        const auto& kc_arr  = (sid == 0) ? d_k_caches : s1_k_caches;
-        const auto& vc_arr  = (sid == 0) ? d_v_caches : s1_v_caches;
         const auto& ir_arr  = (sid == 0) ? d_idx_raw_caches : s1_idx_raw_caches;
         const auto& ip_arr  = (sid == 0) ? d_idx_pool_caches : s1_idx_pool_caches;
         float* mtp_h_dst    = (sid == 0) ? d_mtp_h : s1_mtp_h;
@@ -2408,36 +2572,52 @@ struct Qwen4Engine {
                 linear(L.wk, d_cur, d_k, T);
                 linear(L.wv, d_cur, d_v, T);
                 prof_qsa_proj += sync_ms(tp);
-                k_qsa_qk_norm_rope_store(q, dim3(18, T), dim3(256), 
-                    d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                    d_q, d_attn_gate, kc_arr[il], vc_arr[il], dp, pos0_imm, freq_base, eps);
+                qsa_store_kv(il, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                             d_q, d_attn_gate, dp, pos0_imm, T);
                 bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.wo.type));
                 if (!use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr)) {
-                    k_qsa_flash2_xmx(q, dim3((T + 31) / 32, 16), dim3(128),
-                        d_q, d_attn_gate, kc_arr[il], vc_arr[il], d_attn_out, pos0_imm, T);
+                    if (kv_q8) {
+                        const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                        const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                        const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                        const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                        k_qsa_flash2_xmx<true>(q, dim3((T + 31) / 32, 16), dim3(128),
+                            d_q, d_attn_gate, kq, vq, d_attn_out, pos0_imm, T, ks, vs);
+                    } else {
+                        const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                        const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                        k_qsa_flash2_xmx<false>(q, dim3((T + 31) / 32, 16), dim3(128),
+                            d_q, d_attn_gate, kc, vc, d_attn_out, pos0_imm, T);
+                    }
                 } else if (use_sparse && T >= 64 && !use_dev_pos && (std::getenv("HELIOS_NO_XMX") == nullptr) && (std::getenv("HELIOS_NO_SPARSE_XMX") == nullptr)) {
-                    k_qsa_sparse_flash2_xmx(q, dim3(2, T), dim3(64),
-                        d_q, d_attn_gate, kc_arr[il], vc_arr[il], d_top_pools, d_attn_out, pos0_imm, T);
+                    if (kv_q8) {
+                        const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                        const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                        const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                        const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                        k_qsa_sparse_flash2_xmx<true>(q, dim3(2, T), dim3(64),
+                            d_q, d_attn_gate, kq, vq, d_top_pools, d_attn_out, pos0_imm, T, ks, vs);
+                    } else {
+                        const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                        const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                        k_qsa_sparse_flash2_xmx<false>(q, dim3(2, T), dim3(64),
+                            d_q, d_attn_gate, kc, vc, d_top_pools, d_attn_out, pos0_imm, T);
+                    }
                 } else if (T <= MAX_VERIFY && use_split_qsa) {
-                    // Split-KV Flash-Decoding GQA-8 (kv >= 512): NS=16 for T=1, NS=8 for T>=2 -> saturates all 40 CUs!
+                    // Split-KV Flash-Decoding GQA-8 (kv >= 512): NS=16 for T=1, NS=8 for T>=2 -> saturates all CUs!
                     if (T == 1) {
-                        k_qsa_sparse_gqa8_split<16>(q, dim3(2, 16, 1), dim3(256), 
-                            d_q, kc_arr[il], vc_arr[il],
-                            use_sparse ? d_top_pools : nullptr, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
-                        k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
+                        qsa_attend_gqa8_split<16>(il, sid, d_q, use_sparse ? d_top_pools : nullptr, dp, pos0_imm, use_sparse, 1);
+                        k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, out_q8 ? d_x_q8 : nullptr);
                     } else {
-                        k_qsa_sparse_gqa8_split<8>(q, dim3(2, 8, T), dim3(256), 
-                            d_q, kc_arr[il], vc_arr[il],
-                            use_sparse ? d_top_pools : nullptr, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
-                        k_qsa_gqa8_reduce<8>(q, dim3(16, T), dim3(256), 
+                        qsa_attend_gqa8_split<8>(il, sid, d_q, use_sparse ? d_top_pools : nullptr, dp, pos0_imm, use_sparse, T);
+                        k_qsa_gqa8_reduce<8>(q, dim3(16, T), dim3(256),
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, out_q8 ? d_x_q8 : nullptr);
                     }
                 } else {
                     // Single-kernel GQA-8 (short ctx < 512 or short prefill < 64): zero split-KV barrier overhead!
-                    k_qsa_sparse_gqa8(q, dim3(2, T), dim3(256), 
-                        d_q, d_attn_gate, kc_arr[il], vc_arr[il],
-                        use_sparse ? d_top_pools : nullptr, d_attn_out, out_q8 ? d_x_q8 : nullptr, dp, pos0_imm, use_sparse);
+                    qsa_attend_gqa8(il, sid, d_q, d_attn_gate, use_sparse ? d_top_pools : nullptr,
+                                    d_attn_out, out_q8 ? d_x_q8 : nullptr, dp, pos0_imm, use_sparse, T);
                 }
                 prof_qsa_attn += sync_ms(tp);
                 if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
@@ -2567,6 +2747,7 @@ struct Qwen4Engine {
             SyclGraphExec& gx = (sid == 0) ? decode_graphs[T][save_snaps ? 1 : 0][kv_mode]
                                            : decode_graphs_s1[T][save_snaps ? 1 : 0][kv_mode];
             if (!gx.valid()) {
+                last_step_captured_graph = true;
                 sycl_exp::command_graph cg(q.get_context(), q.get_device());
                 cg.begin_recording(q);
                 enqueue_trunk_and_head(T, 0, true, use_sparse, true, save_snaps, tp, sid, false, kv_mode >= 1, score_cap);
@@ -2680,8 +2861,8 @@ struct Qwen4Engine {
                     linear(L.wv, d_cur, d_v, T);
 
                     bool out_q8 = ggml_uses_q8_1(L.wo.type);
-                    auto run_qsa_slot = [&](int off, int Ts, const int32_t* d_p, bool sp,
-                                            __half* kc, __half* vc, float* ir, float* ip) {
+                    auto run_qsa_slot = [&](int slot_id, int off, int Ts, const int32_t* d_p, bool sp,
+                                            float* ir, float* ip) {
                         k_qsa_idx_store_and_pool(q, dim3(Ts), dim3(128), d_idx_k_raw + size_t(off) * 128, ir, d_p, 0, Ts);
                         k_qsa_idx_build_pools(q, dim3(2), dim3(128), ir, L.idx_k_norm, ip, d_p, 0, Ts, freq_base, eps);
                         if (sp) {
@@ -2689,21 +2870,21 @@ struct Qwen4Engine {
                             k_qsa_idx_score(q, dim3(sb_max, Ts), dim3(128), d_idx_q + size_t(off) * 512, ip, d_idx_scores, d_p, 0, Ts, max_pools);
                             k_qsa_select_top512_pools(q, dim3(Ts), dim3(256), d_idx_scores, d_top_pools + size_t(off) * 512, max_pools, d_p, 0);
                         }
-                        k_qsa_qk_norm_rope_store(q, dim3(18, Ts), dim3(256), 
+                        qsa_store_kv(il, slot_id,
                             d_q_full + size_t(off) * 8192, d_k + size_t(off) * 512, d_v + size_t(off) * 512,
                             L.attn_q_norm, L.attn_k_norm, d_q + size_t(off) * 4096, d_attn_gate + size_t(off) * 4096,
-                            kc, vc, d_p, 0, freq_base, eps);
-                        k_qsa_sparse_gqa8_split<16>(q, dim3(2, 16, Ts), dim3(256), 
-                            d_q + size_t(off) * 4096, kc, vc,
+                            d_p, 0, Ts);
+                        qsa_attend_gqa8_split<16>(il, slot_id,
+                            d_q + size_t(off) * 4096,
                             sp ? (d_top_pools + size_t(off) * 512) : nullptr,
-                            d_qsa_part_o, d_qsa_part_ml, d_p, 0, sp);
+                            d_p, 0, sp, Ts);
                         k_qsa_gqa8_reduce<16>(q, dim3(16, Ts), dim3(256), 
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate + size_t(off) * 4096,
                             d_attn_out + size_t(off) * 4096,
                             out_q8 ? (d_x_q8 + size_t(off) * 128) : nullptr);
                     };
-                    run_qsa_slot(0,  T0, d_pos0, sp0, d_k_caches[il],  d_v_caches[il],  d_idx_raw_caches[il],  d_idx_pool_caches[il]);
-                    run_qsa_slot(T0, T1, d_pos1, sp1, s1_k_caches[il], s1_v_caches[il], s1_idx_raw_caches[il], s1_idx_pool_caches[il]);
+                    run_qsa_slot(0, 0,  T0, d_pos0, sp0, d_idx_raw_caches[il],  d_idx_pool_caches[il]);
+                    run_qsa_slot(1, T0, T1, d_pos1, sp1, s1_idx_raw_caches[il], s1_idx_pool_caches[il]);
 
                     if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
                     else invalidate_q8();
@@ -2737,6 +2918,7 @@ struct Qwen4Engine {
         } else {
             SyclGraphExec& gx = dual_graphs[T0][T1][sp0 ? 1 : 0][sp1 ? 1 : 0];
             if (!gx.valid()) {
+                last_step_captured_graph = true;
                 sycl_exp::command_graph _cg(q.get_context(), q.get_device());
                 _cg.begin_recording(q);
                 enqueue_dual();
@@ -2770,8 +2952,6 @@ struct Qwen4Engine {
     // Fast attention-K/V-only catch-up for blk.40 from device pointers (zero host copy!)
     void mtp_kv_catchup_from_dev(const float* d_emb, const float* d_h_prev, int slot, int sid = 0, const int32_t* d_slot_ptr = nullptr) {
         const auto& L = layers[n_layer];
-        __half* kc = (sid == 0) ? d_k_caches[n_layer] : s1_k_caches[n_layer];
-        __half* vc = (sid == 0) ? d_v_caches[n_layer] : s1_v_caches[n_layer];
         k_rmsnorm_1d(q, dim3(1), dim3(256), d_emb, L.nextn_enorm, d_mtp_enorm, n_embd, eps);
         k_grouped_rmsnorm_q8(q, dim3(hc, 1), dim3(256), d_h_prev, L.nextn_hnorm, d_mtp_hnorm, nullptr, nullptr, n_embd, hc, eps);
         k_mtp_concat(q, dim3(n_embd / 256, hc, 1), dim3(256), d_mtp_enorm, d_mtp_hnorm, d_mtp_ehcat, n_embd, hc, 1);
@@ -2780,9 +2960,8 @@ struct Qwen4Engine {
         hc_mix(d_mtp_res, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, 1);
         linear(L.wk, d_cur, d_k, 1);
         linear(L.wv, d_cur, d_v, 1);
-        k_qsa_qk_norm_rope_store(q, dim3(18, 1), dim3(256), 
-            d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-            d_q, d_attn_gate, kc, vc, d_slot_ptr, d_slot_ptr ? 0 : slot, freq_base, eps);
+        qsa_store_kv(n_layer, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                     d_q, d_attn_gate, d_slot_ptr, d_slot_ptr ? 0 : slot, 1);
     }
 
     // HIP-Graphed zero-copy blk.40 KV catch-up directly from d_tok_emb[tok_idx] & d_res_hc[tok_idx - 1] (or d_mtp_h if use_h0)!
@@ -2791,6 +2970,7 @@ struct Qwen4Engine {
         q.memcpy(d_sl, &slot, sizeof(int32_t));
         SyclGraphExec& gx = use_h0 ? catchup_h0_graphs[sid] : catchup_graphs[sid][tok_idx];
         if (!gx.valid()) {
+            last_step_captured_graph = true;
             const float* hp = use_h0 ? ((sid == 0) ? d_mtp_h : s1_mtp_h) : (d_res_hc + size_t(tok_idx - 1) * hc_dim);
             sycl_exp::command_graph _cg(q.get_context(), q.get_device());
                 _cg.begin_recording(q);
@@ -2806,8 +2986,6 @@ struct Qwen4Engine {
     // Uses existing scratch buffers (d_cur, d_xn, d_qkvz, d_q_full, d_k, d_v); never modifies d_res_hc or d_tok_emb!
     void mtp_kv_catchup_batch(const float* d_emb_start, const float* d_h_start, int N_pairs, int slot0, int sid = 0) {
         const auto& L = layers[n_layer];
-        __half* kc = (sid == 0) ? d_k_caches[n_layer] : s1_k_caches[n_layer];
-        __half* vc = (sid == 0) ? d_v_caches[n_layer] : s1_v_caches[n_layer];
         for (int p0 = 0; p0 < N_pairs; p0 += 512) {
             int M = std::min(512, N_pairs - p0);
             k_rmsnorm_1d(q, dim3(M), dim3(256), d_emb_start + size_t(p0) * n_embd, L.nextn_enorm, d_cur, n_embd, eps);
@@ -2818,9 +2996,8 @@ struct Qwen4Engine {
             hc_mix(d_q_full, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, M);
             linear(L.wk, d_cur, d_k, M);
             linear(L.wv, d_cur, d_v, M);
-            k_qsa_qk_norm_rope_store(q, dim3(18, M), dim3(256), 
-                d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                d_q, d_attn_gate, kc, vc, nullptr, slot0 + p0, freq_base, eps);
+            qsa_store_kv(n_layer, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                         d_q, d_attn_gate, nullptr, slot0 + p0, M);
         }
         invalidate_q8();
     }
@@ -2850,6 +3027,7 @@ struct Qwen4Engine {
         q.memcpy(d_mtp_slot, &sl0, sizeof(int32_t));
         q.memcpy(d_mtp_slot1, &sl1, sizeof(int32_t));
         if (!mtp_2slot_graph.valid()) {
+            last_step_captured_graph = true;
             sycl_exp::command_graph _cg(q.get_context(), q.get_device());
                 _cg.begin_recording(q);
             invalidate_q8();
@@ -2864,18 +3042,14 @@ struct Qwen4Engine {
             linear(L.wq, d_cur, d_q_full, 2);
             linear(L.wk, d_cur, d_k, 2);
             linear(L.wv, d_cur, d_v, 2);
-            k_qsa_qk_norm_rope_store(q, dim3(18, 1), dim3(256), 
-                d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                d_q, d_attn_gate, d_k_caches[n_layer], d_v_caches[n_layer], d_mtp_slot, 0, freq_base, eps);
-            k_qsa_sparse_gqa8_split<16>(q, dim3(2, 16, 1), dim3(256), 
-                d_q, d_k_caches[n_layer], d_v_caches[n_layer], nullptr, d_qsa_part_o, d_qsa_part_ml, d_mtp_slot, 0, false);
+            qsa_store_kv(n_layer, 0, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                         d_q, d_attn_gate, d_mtp_slot, 0, 1);
+            qsa_attend_gqa8_split<16>(n_layer, 0, d_q, nullptr, d_mtp_slot, 0, false, 1);
             k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
                 d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
-            k_qsa_qk_norm_rope_store(q, dim3(18, 1), dim3(256), 
-                d_q_full + 8192, d_k + 512, d_v + 512, L.attn_q_norm, L.attn_k_norm,
-                d_q + 4096, d_attn_gate + 4096, s1_k_caches[n_layer], s1_v_caches[n_layer], d_mtp_slot1, 0, freq_base, eps);
-            k_qsa_sparse_gqa8_split<16>(q, dim3(2, 16, 1), dim3(256), 
-                d_q + 4096, s1_k_caches[n_layer], s1_v_caches[n_layer], nullptr, d_qsa_part_o, d_qsa_part_ml, d_mtp_slot1, 0, false);
+            qsa_store_kv(n_layer, 1, d_q_full + 8192, d_k + 512, d_v + 512, L.attn_q_norm, L.attn_k_norm,
+                         d_q + 4096, d_attn_gate + 4096, d_mtp_slot1, 0, 1);
+            qsa_attend_gqa8_split<16>(n_layer, 1, d_q + 4096, nullptr, d_mtp_slot1, 0, false, 1);
             k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
                 d_qsa_part_o, d_qsa_part_ml, d_attn_gate + 4096, d_attn_out + 4096, nullptr);
             invalidate_q8();
@@ -2899,6 +3073,131 @@ struct Qwen4Engine {
         }
         q.ext_oneapi_graph(*mtp_2slot_graph.exec);
         last_topk_graphed = true;
+    }
+
+    // GPU-Chained 2-step 2-slot MTP Draft: runs BOTH slots x 2 steps in ONE captured graph & ONE sync!
+    void mtp_draft_2slot_chain2(
+        int32_t tok0, int32_t tok1,
+        float temp0, int top_k0, float top_p0, float min_p0, std::mt19937_64& rng0,
+        float temp1, int top_k1, float top_p1, float min_p1, std::mt19937_64& rng1,
+        int32_t out_tok0[2], int32_t out_tok1[2],
+        float qp0[2][32], int32_t qi0[2][32], int qk0[2], float conf0[2],
+        float qp1[2][32], int32_t qi1[2][32], int qk1[2], float conf1[2])
+    {
+        const auto& L = layers[n_layer];
+        int32_t toks[2] = {tok0, tok1};
+        if (ev_tok_pending) { ev_tok_copied.wait(); ev_tok_pending = false; }
+        prepare_tok_host(toks, 2, 0);
+        q.memcpy(d_tok_emb, h_tok_emb, size_t(2) * n_embd * sizeof(float));
+        ev_tok_copied = q.ext_oneapi_submit_barrier();
+        ev_tok_pending = true;
+
+        int32_t sl0[2] = {mtp_kv_len, mtp_kv_len + 1};
+        int32_t sl1[2] = {s1_mtp_kv_len, s1_mtp_kv_len + 1};
+        mtp_kv_len += 2;
+        s1_mtp_kv_len += 2;
+        q.memcpy(d_mtp_slots,  sl0, 2 * sizeof(int32_t));
+        q.memcpy(d_mtp_slots1, sl1, 2 * sizeof(int32_t));
+
+        std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+        MtpChainParams params[2] = {};
+        params[0].temp = temp0; params[0].top_p = top_p0; params[0].min_p = min_p0; params[0].top_k = top_k0;
+        params[1].temp = temp1; params[1].top_p = top_p1; params[1].min_p = min_p1; params[1].top_k = top_k1;
+        for (int s = 0; s < 2; ++s) {
+            params[0].u[s] = (temp0 > 0.0f) ? udist(rng0) : 0.0f;
+            params[1].u[s] = (temp1 > 0.0f) ? udist(rng1) : 0.0f;
+        }
+        q.memcpy(d_mtp_params, params, 2 * sizeof(MtpChainParams));
+
+        if (!mtp_2slot_chain2_graph.valid()) {
+            last_step_captured_graph = true;
+            sycl_exp::command_graph _cg(q.get_context(), q.get_device());
+            _cg.begin_recording(q);
+            for (int step = 0; step < 2; ++step) {
+                const int32_t* p_sl0 = d_mtp_slots  + step;
+                const int32_t* p_sl1 = d_mtp_slots1 + step;
+                float*   tv_dst = d_topk_val + size_t(step * 2) * 32;
+                int32_t* ti_dst = d_topk_idx + size_t(step * 2) * 32;
+                invalidate_q8();
+                k_rmsnorm_1d(q, dim3(2), dim3(256), d_tok_emb, L.nextn_enorm, d_mtp_enorm, n_embd, eps);
+                k_grouped_rmsnorm_q8(q, dim3(hc, 1), dim3(256), d_mtp_h,  L.nextn_hnorm, d_mtp_hnorm,        nullptr, nullptr, n_embd, hc, eps);
+                k_grouped_rmsnorm_q8(q, dim3(hc, 1), dim3(256), s1_mtp_h, L.nextn_hnorm, d_mtp_hnorm + 8192, nullptr, nullptr, n_embd, hc, eps);
+                k_mtp_concat(q, dim3(n_embd / 256, hc, 2), dim3(256), d_mtp_enorm, d_mtp_hnorm, d_mtp_ehcat, n_embd, hc, 2);
+                linear(L.nextn_eh_proj, d_mtp_ehcat,            d_mtp_res,        4, 1.0f);
+                linear(L.nextn_eh_proj, d_mtp_ehcat + 4 * 4096, d_mtp_res + 8192, 4, 1.0f);
+
+                hc_mix(d_mtp_res, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, 2);
+                linear(L.wq, d_cur, d_q_full, 2);
+                linear(L.wk, d_cur, d_k, 2);
+                linear(L.wv, d_cur, d_v, 2);
+                qsa_store_kv(n_layer, 0, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                             d_q, d_attn_gate, p_sl0, 0, 1);
+                qsa_attend_gqa8_split<16>(n_layer, 0, d_q, nullptr, p_sl0, 0, false, 1);
+                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                    d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
+                qsa_store_kv(n_layer, 1, d_q_full + 8192, d_k + 512, d_v + 512, L.attn_q_norm, L.attn_k_norm,
+                             d_q + 4096, d_attn_gate + 4096, p_sl1, 0, 1);
+                qsa_attend_gqa8_split<16>(n_layer, 1, d_q + 4096, nullptr, p_sl1, 0, false, 1);
+                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                    d_qsa_part_o, d_qsa_part_ml, d_attn_gate + 4096, d_attn_out + 4096, nullptr);
+                invalidate_q8();
+                linear(L.wo, d_attn_out, d_block_out, 2);
+
+                hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 2);
+                linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 2);
+                k_moe_top8_softmax(q, dim3(2), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                auto dummy_tp = std::chrono::steady_clock::now();
+                run_moe_decode(L, 2, dummy_tp);
+                k_hc_combine_from_loinj(q, dim3(n_embd / 32, 2), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 2);
+
+                k_copy_f32(q, dim3(hc_dim / 256), dim3(256), d_mtp_res,        d_mtp_h,  hc_dim);
+                k_copy_f32(q, dim3(hc_dim / 256), dim3(256), d_mtp_res + 8192, s1_mtp_h, hc_dim);
+                hc_mix(d_mtp_res, L.nextn_hc_head_norm, L.nextn_hc_head_down, L.nextn_hc_head_up, d_cur, false, 2);
+                linear(lm_head_draft, d_cur, d_logits, 2, 1.0f);
+                k_topk32_stage1(q, dim3(32, 2), dim3(256), d_logits, draft_n_vocab, d_topk_tmp_val, d_topk_tmp_idx);
+                k_topk32_stage2(q, dim3(2), dim3(256), d_topk_tmp_val, d_topk_tmp_idx, tv_dst, ti_dst);
+                k_mtp_pick_and_embed(q, dim3(2), dim3(256),
+                    tv_dst, ti_dst, d_mtp_params, step,
+                    d_mtp_picked + step * 2,
+                    d_draft_tok_emb, tok_embd_tv.type, draft_tok_rb,
+                    (step == 0) ? d_tok_emb : nullptr, n_embd);
+            }
+            _cg.end_recording(q);
+            mtp_2slot_chain2_graph.exec = std::make_unique<sycl_exp::command_graph<sycl_exp::graph_state::executable>>(_cg.finalize());
+        }
+        q.ext_oneapi_graph(*mtp_2slot_chain2_graph.exec);
+        q.memcpy(h_topk_val,   d_topk_val,   4 * 32 * sizeof(float));
+        q.memcpy(h_topk_idx,   d_topk_idx,   4 * 32 * sizeof(int32_t));
+        q.memcpy(h_mtp_picked, d_mtp_picked, 4 * sizeof(int32_t));
+        q.wait();
+        last_topk_graphed = false;
+
+        for (int d = 0; d < 2; ++d) {
+            const float*   v0 = h_topk_val + (d * 2 + 0) * 32;
+            const int32_t* i0 = h_topk_idx + (d * 2 + 0) * 32;
+            const float*   v1 = h_topk_val + (d * 2 + 1) * 32;
+            const int32_t* i1 = h_topk_idx + (d * 2 + 1) * 32;
+            for (int k = 0; k < 32; ++k) qi0[d][k] = h_draft_to_full[i0[k]];
+            for (int k = 0; k < 32; ++k) qi1[d][k] = h_draft_to_full[i1[k]];
+            out_tok0[d] = h_draft_to_full[h_mtp_picked[d * 2 + 0]];
+            out_tok1[d] = h_draft_to_full[h_mtp_picked[d * 2 + 1]];
+            if (temp0 <= 0.0f) {
+                float cp[32]; build_probs_top32(v0, qi0[d], 0.7f, 32, 1.0f, cp);
+                conf0[d] = cp[0]; qi0[d][0] = out_tok0[d]; qp0[d][0] = 1.0f; qk0[d] = 1;
+            } else {
+                qk0[d] = build_probs_top32(v0, qi0[d], temp0, top_k0, top_p0, qp0[d], min_p0);
+                float c = 0.0f; for (int j = 0; j < qk0[d]; ++j) if (qi0[d][j] == out_tok0[d]) { c = qp0[d][j]; break; }
+                conf0[d] = c;
+            }
+            if (temp1 <= 0.0f) {
+                float cp[32]; build_probs_top32(v1, qi1[d], 0.7f, 32, 1.0f, cp);
+                conf1[d] = cp[0]; qi1[d][0] = out_tok1[d]; qp1[d][0] = 1.0f; qk1[d] = 1;
+            } else {
+                qk1[d] = build_probs_top32(v1, qi1[d], temp1, top_k1, top_p1, qp1[d], min_p1);
+                float c = 0.0f; for (int j = 0; j < qk1[d]; ++j) if (qi1[d][j] == out_tok1[d]) { c = qp1[d][j]; break; }
+                conf1[d] = c;
+            }
+        }
     }
 
     // Run 1 step of built-in MTP head (blk.40): given (tok_in, d_mtp_h), predicts next token and updates d_mtp_h!
@@ -3007,11 +3306,19 @@ struct Qwen4Engine {
             }
             if (n_draft == 0 && mtp_depth > 0) {
                 int d_lim = std::min(mtp_depth, n_tokens - int(out_toks.size()) - 1);
-                int32_t dt = cur_tok;
-                for (int d = 0; d < d_lim; ++d) {
-                    dt = mtp_draft_one(dt, cur_pos + d);
-                    batch[1 + d] = dt;
-                    n_draft++;
+                if (d_lim >= 2 && d_lim <= 4 && d_draft_tok_emb) {
+                    static std::mt19937_64 dummy_rng(0);
+                    float dummy_qp[4][32]; int32_t dummy_qi[4][32]; int dummy_qk[4]; float dummy_cf[4];
+                    mtp_draft_chain_slot(cur_tok, d_lim, 0.0f, 0, 1.0f, 0.0f, dummy_rng, 0,
+                                         batch + 1, dummy_qp, dummy_qi, dummy_qk, dummy_cf);
+                    n_draft = d_lim;
+                } else {
+                    int32_t dt = cur_tok;
+                    for (int d = 0; d < d_lim; ++d) {
+                        dt = mtp_draft_one(dt, cur_pos + d);
+                        batch[1 + d] = dt;
+                        n_draft++;
+                    }
                 }
             }
 
@@ -3111,13 +3418,10 @@ struct Qwen4Engine {
         }
     }
 
-    // Snapshot slot `sid` current state into a contiguous payload and enqueue async NVMe save.
-    bool enqueue_disk_checkpoint(int sid) {
-        if (!disk_cache.enabled || sid < 0 || sid > 1) return false;
+    // Snapshot slot `sid` current state into a contiguous shared payload buffer (FP16 or Q8_0 KV).
+    std::shared_ptr<std::vector<uint8_t>> snapshot_slot_payload(int sid, uint32_t& out_recr, uint32_t& out_attn) {
         const auto& hist = (sid == 0) ? token_history : s1_token_history;
-        if (hist.empty()) return false;
-        if (disk_cache.has_exact_prefix(hist)) return false;
-
+        if (hist.empty()) return nullptr;
         q.wait();
         const uint32_t n_tok = uint32_t(hist.size());
         const uint32_t mlen  = uint32_t((sid == 0) ? mtp_kv_len : s1_mtp_kv_len);
@@ -3125,6 +3429,10 @@ struct Qwen4Engine {
         const float* src_mtp_h = (sid == 0) ? d_mtp_h : s1_mtp_h;
         const auto& kc = (sid == 0) ? d_k_caches : s1_k_caches;
         const auto& vc = (sid == 0) ? d_v_caches : s1_v_caches;
+        const auto& kq = (sid == 0) ? d_k_q8_caches : s1_k_q8_caches;
+        const auto& vq = (sid == 0) ? d_v_q8_caches : s1_v_q8_caches;
+        const auto& ks = (sid == 0) ? d_k_q8_scales : s1_k_q8_scales;
+        const auto& vs = (sid == 0) ? d_v_q8_scales : s1_v_q8_scales;
         const auto& ir = (sid == 0) ? d_idx_raw_caches : s1_idx_raw_caches;
         const auto& ip = (sid == 0) ? d_idx_pool_caches : s1_idx_pool_caches;
 
@@ -3141,17 +3449,22 @@ struct Qwen4Engine {
                 n_attn++;
                 size_t len = (il >= n_layer) ? size_t(mlen) : size_t(n_tok);
                 size_t plen = (len + 3) / 4;
-                total_bytes += len * 512 * sizeof(__half) * 2
+                size_t kv_bytes = kv_q8
+                    ? (len * 512 * 2 + len * 16 * sizeof(__half) * 2)
+                    : (len * 512 * sizeof(__half) * 2);
+                total_bytes += kv_bytes
                              + len * 128 * sizeof(float)
                              + plen * 128 * sizeof(float);
             }
         }
+        out_recr = n_recr;
+        out_attn = n_attn;
 
-        std::vector<uint8_t> payload(total_bytes);
+        auto payload = std::make_shared<std::vector<uint8_t>>(total_bytes);
         size_t off = 0;
         auto copy_d2h = [&](const void* src, size_t nbytes) {
             if (nbytes == 0) return;
-            q.memcpy(payload.data() + off, src, nbytes).wait();
+            q.memcpy(payload->data() + off, src, nbytes);
             off += nbytes;
         };
         copy_d2h(src_mtp_h, 8192 * sizeof(float));
@@ -3167,35 +3480,66 @@ struct Qwen4Engine {
             if (!layers[il].is_recr) {
                 size_t len = (il >= n_layer) ? size_t(mlen) : size_t(n_tok);
                 size_t plen = (len + 3) / 4;
-                copy_d2h(kc[il], len * 512 * sizeof(__half));
-                copy_d2h(vc[il], len * 512 * sizeof(__half));
+                if (kv_q8) {
+                    copy_d2h(kq[il], len * 512);
+                    copy_d2h(ks[il], len * 16 * sizeof(__half));
+                    copy_d2h(vq[il], len * 512);
+                    copy_d2h(vs[il], len * 16 * sizeof(__half));
+                } else {
+                    copy_d2h(kc[il], len * 512 * sizeof(__half));
+                    copy_d2h(vc[il], len * 512 * sizeof(__half));
+                }
                 copy_d2h(ir[il], len * 128 * sizeof(float));
                 copy_d2h(ip[il], plen * 128 * sizeof(float));
             }
         }
-        return disk_cache.enqueue_save(hist, mlen, n_recr, n_attn, std::move(payload));
+        q.wait();
+        return payload;
     }
 
-    // Restore a matched NVMe DiskStore checkpoint directly into slot `sid`.
-    bool restore_disk_checkpoint(int sid, const PrefixDiskCache::Entry& entry) {
-        if (!disk_cache.enabled || sid < 0 || sid > 1) return false;
-        auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> payload;
-        if (!disk_cache.load_payload(entry, payload)) return false;
+    // Save slot `sid` checkpoint into Tier-1.5 RAM cache and (when allowed) Tier-2 NVMe DiskStore with ZERO copy!
+    bool save_prefix_checkpoint(int sid, bool allow_disk) {
+        if (sid < 0 || sid > 1) return false;
+        const auto& hist = (sid == 0) ? token_history : s1_token_history;
+        if (hist.empty()) return false;
+        bool want_ram  = ram_cache.enabled && !ram_cache.has_exact_prefix(hist);
+        bool want_disk = allow_disk && disk_cache.enabled && !disk_cache.has_exact_prefix(hist);
+        if (!want_ram && !want_disk) return false;
 
+        uint32_t n_recr = 0, n_attn = 0;
+        auto payload = snapshot_slot_payload(sid, n_recr, n_attn);
+        if (!payload) return false;
+        const uint32_t mlen = uint32_t((sid == 0) ? mtp_kv_len : s1_mtp_kv_len);
+        bool saved = false;
+        if (want_ram) {
+            saved |= ram_cache.put(hist, mlen, payload);
+        }
+        if (want_disk) {
+            saved |= disk_cache.enqueue_save_shared(hist, mlen, n_recr, n_attn, std::move(payload));
+        }
+        return saved;
+    }
+
+    bool enqueue_disk_checkpoint(int sid) {
+        return save_prefix_checkpoint(sid, true);
+    }
+
+    // Restore a serialized state payload into slot `sid` (shared by Tier-1.5 RAM and Tier-2 NVMe DiskStore).
+    bool restore_slot_payload(int sid, const std::vector<int32_t>& tokens, uint32_t mlen,
+                              const uint8_t* data, size_t size) {
+        if (sid < 0 || sid > 1 || !data || size == 0) return false;
         invalidate_q8();
-        const uint32_t n_tok = entry.n_tokens;
-        const uint32_t mlen  = entry.mtp_kv_len;
+        const uint32_t n_tok = uint32_t(tokens.size());
         if (sid == 0) {
             cur_pos = int(n_tok);
             mtp_kv_len = int(mlen);
-            token_history = entry.tokens;
+            token_history = tokens;
             h_state_slots_cur = h_state_slots_init;
             q.memcpy(d_state_slots, h_state_slots_init.data(), h_state_slots_init.size() * sizeof(StateSlot));
         } else {
             s1_cur_pos = int(n_tok);
             s1_mtp_kv_len = int(mlen);
-            s1_token_history = entry.tokens;
+            s1_token_history = tokens;
             s1_state_slots_cur = s1_state_slots_init;
             q.memcpy(s1_state_slots, s1_state_slots_init.data(), s1_state_slots_init.size() * sizeof(StateSlot));
         }
@@ -3206,14 +3550,18 @@ struct Qwen4Engine {
         auto& gdn_s = (sid == 0) ? d_gdn_ssm_states  : s1_gdn_ssm_states;
         auto& kc    = (sid == 0) ? d_k_caches : s1_k_caches;
         auto& vc    = (sid == 0) ? d_v_caches : s1_v_caches;
+        auto& kq    = (sid == 0) ? d_k_q8_caches : s1_k_q8_caches;
+        auto& vq    = (sid == 0) ? d_v_q8_caches : s1_v_q8_caches;
+        auto& ks    = (sid == 0) ? d_k_q8_scales : s1_k_q8_scales;
+        auto& vs    = (sid == 0) ? d_v_q8_scales : s1_v_q8_scales;
         auto& ir    = (sid == 0) ? d_idx_raw_caches : s1_idx_raw_caches;
         auto& ip    = (sid == 0) ? d_idx_pool_caches : s1_idx_pool_caches;
 
         size_t off = 0;
         auto copy_h2d = [&](void* dst, size_t nbytes) -> bool {
-            if (off + nbytes > payload.size()) return false;
+            if (off + nbytes > size) return false;
             if (nbytes > 0) {
-                q.memcpy(dst, payload.data() + off, nbytes);
+                q.memcpy(dst, data + off, nbytes);
                 off += nbytes;
             }
             return true;
@@ -3230,21 +3578,58 @@ struct Qwen4Engine {
             if (!layers[il].is_recr) {
                 size_t len = (il >= n_layer) ? size_t(mlen) : size_t(n_tok);
                 size_t plen = (len + 3) / 4;
-                ok = copy_h2d(kc[il], len * 512 * sizeof(__half)) &&
-                     copy_h2d(vc[il], len * 512 * sizeof(__half)) &&
+                if (kv_q8) {
+                    ok = copy_h2d(kq[il], len * 512) &&
+                         copy_h2d(ks[il], len * 16 * sizeof(__half)) &&
+                         copy_h2d(vq[il], len * 512) &&
+                         copy_h2d(vs[il], len * 16 * sizeof(__half));
+                } else {
+                    ok = copy_h2d(kc[il], len * 512 * sizeof(__half)) &&
+                         copy_h2d(vc[il], len * 512 * sizeof(__half));
+                }
+                ok = ok &&
                      copy_h2d(ir[il], len * 128 * sizeof(float)) &&
                      copy_h2d(ip[il], plen * 128 * sizeof(float));
             }
         }
         q.wait();
-        if (!ok || off != payload.size()) {
+        if (!ok || off != size) {
             reset_slot(sid);
             return false;
         }
         save_prefix_cache(sid);
+        return true;
+    }
+
+    // Restore a matched Tier-1.5 RAM snapshot directly into slot `sid`.
+    bool restore_ram_checkpoint(int sid, const PrefixRamCache::Entry& entry) {
+        if (!ram_cache.enabled || !entry.payload) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!restore_slot_payload(sid, entry.tokens, entry.mtp_kv_len, entry.payload->data(), entry.payload->size())) {
+            return false;
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ram_cache.record_restore(entry.n_tokens, ms);
+        fprintf(stderr, "[helios-cache] Restored %u tok (%.1f MiB) from Tier-1.5 RAM -> s%d in %.1f ms\n",
+                entry.n_tokens, entry.payload->size() / (1024.0 * 1024.0), sid, ms);
+        return true;
+    }
+
+    // Restore a matched NVMe DiskStore checkpoint directly into slot `sid` (and promote to Tier-1.5 RAM!).
+    bool restore_disk_checkpoint(int sid, const PrefixDiskCache::Entry& entry) {
+        if (!disk_cache.enabled || sid < 0 || sid > 1) return false;
+        auto t0 = std::chrono::steady_clock::now();
+        auto payload = std::make_shared<std::vector<uint8_t>>();
+        if (!disk_cache.load_payload(entry, *payload)) return false;
+        if (!restore_slot_payload(sid, entry.tokens, entry.mtp_kv_len, payload->data(), payload->size())) {
+            return false;
+        }
+        if (ram_cache.enabled) {
+            ram_cache.put(entry.tokens, entry.mtp_kv_len, payload);
+        }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "[helios-cache] Restored %u tok (%.1f MiB) from NVMe DiskStore -> s%d in %.1f ms\n",
-                n_tok, entry.file_bytes / (1024.0 * 1024.0), sid, ms);
+                entry.n_tokens, entry.file_bytes / (1024.0 * 1024.0), sid, ms);
         return true;
     }
 
@@ -3283,9 +3668,8 @@ struct Qwen4Engine {
         int sp_m = (slot >= 512) ? 1 : 0;
         SyclGraphExec& gx = (sid == 0) ? mtp_graph[sp_m] : mtp_s1_graph[sp_m];
         if (!gx.valid()) {
+            last_step_captured_graph = true;
             float*  mh = (sid == 0) ? d_mtp_h : s1_mtp_h;
-            __half* kc = (sid == 0) ? d_k_caches[n_layer] : s1_k_caches[n_layer];
-            __half* vc = (sid == 0) ? d_v_caches[n_layer] : s1_v_caches[n_layer];
             sycl_exp::command_graph _cg(q.get_context(), q.get_device());
                 _cg.begin_recording(q);
             invalidate_q8();
@@ -3298,17 +3682,14 @@ struct Qwen4Engine {
             linear(L.wq, d_cur, d_q_full, 1);
             linear(L.wk, d_cur, d_k, 1);
             linear(L.wv, d_cur, d_v, 1);
-            k_qsa_qk_norm_rope_store(q, dim3(18, 1), dim3(256), 
-                d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
-                d_q, d_attn_gate, kc, vc, d_sl, 0, freq_base, eps);
+            qsa_store_kv(n_layer, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                         d_q, d_attn_gate, d_sl, 0, 1);
             if (sp_m) {
-                k_qsa_sparse_gqa8_split<16>(q, dim3(2, 16, 1), dim3(256), 
-                    d_q, kc, vc, nullptr, d_qsa_part_o, d_qsa_part_ml, d_sl, 0, false);
+                qsa_attend_gqa8_split<16>(n_layer, sid, d_q, nullptr, d_sl, 0, false, 1);
                 k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
                     d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
             } else {
-                k_qsa_sparse_gqa8(q, dim3(2, 1), dim3(256), 
-                    d_q, d_attn_gate, kc, vc, nullptr, d_attn_out, nullptr, d_sl, 0, false);
+                qsa_attend_gqa8(n_layer, sid, d_q, d_attn_gate, nullptr, d_attn_out, nullptr, d_sl, 0, false, 1);
             }
             invalidate_q8();
             linear(L.wo, d_attn_out, d_block_out, 1);
@@ -3330,6 +3711,137 @@ struct Qwen4Engine {
         }
         q.ext_oneapi_graph(*gx.exec);
         last_topk_graphed = true;
+    }
+
+    // GPU-Chained K-Step MTP Draft (K in 2..4): runs all K steps of blk.40 + topk32 + pick +
+    // bit-exact draft token embedding lookup inside ONE captured graph with ONE host sync!
+    void mtp_draft_chain_slot(
+        int32_t tok_in, int K,
+        float temp, int top_k, float top_p, float min_p,
+        std::mt19937_64& rng, int sid,
+        int32_t* out_toks,
+        float (*out_q_probs)[32], int32_t (*out_q_ids)[32], int* out_q_K,
+        float* out_confs)
+    {
+        int& mlen = (sid == 0) ? mtp_kv_len : s1_mtp_kv_len;
+        int base_slot = mlen;
+        // Fallback for K==1, unavailable GPU draft_tok_emb, or single-step sp_m=0->1 boundary crossing at slot 511
+        if (K <= 1 || K > 4 || !d_draft_tok_emb || (base_slot < 512 && base_slot + K - 1 >= 512)) {
+            int32_t dt = tok_in;
+            for (int d = 0; d < K; ++d) {
+                float c = 1.0f;
+                dt = mtp_draft_sampled(dt, temp, top_k, top_p, rng, out_q_probs[d], out_q_ids[d], out_q_K[d], sid, &c, min_p);
+                out_toks[d] = dt;
+                if (out_confs) out_confs[d] = c;
+            }
+            return;
+        }
+
+        const auto& L = layers[n_layer];
+        if (ev_tok_pending) { ev_tok_copied.wait(); ev_tok_pending = false; }
+        prepare_tok_host(&tok_in, 1, 0);
+        q.memcpy(d_tok_emb, h_tok_emb, size_t(n_embd) * sizeof(float));
+        ev_tok_copied = q.ext_oneapi_submit_barrier();
+        ev_tok_pending = true;
+
+        int32_t slots_h[4] = {base_slot, base_slot + 1, base_slot + 2, base_slot + 3};
+        mlen += K;
+        int32_t* d_sl_arr = (sid == 0) ? d_mtp_slots : d_mtp_slots1;
+        q.memcpy(d_sl_arr, slots_h, size_t(K) * sizeof(int32_t));
+
+        MtpChainParams p{};
+        p.temp = temp; p.top_p = top_p; p.min_p = min_p; p.top_k = top_k;
+        if (temp > 0.0f) {
+            std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+            for (int d = 0; d < K; ++d) p.u[d] = udist(rng);
+        }
+        q.memcpy(d_mtp_params, &p, sizeof(MtpChainParams));
+
+        int sp_m = (base_slot >= 512) ? 1 : 0;
+        SyclGraphExec& gx = mtp_chain_graph[sid][K][sp_m];
+        if (!gx.valid()) {
+            last_step_captured_graph = true;
+            float*  mh = (sid == 0) ? d_mtp_h : s1_mtp_h;
+            sycl_exp::command_graph _cg(q.get_context(), q.get_device());
+            _cg.begin_recording(q);
+            for (int step = 0; step < K; ++step) {
+                const int32_t* d_sl = d_sl_arr + step;
+                float*   tv_dst = d_topk_val + size_t(step) * 32;
+                int32_t* ti_dst = d_topk_idx + size_t(step) * 32;
+                invalidate_q8();
+                k_rmsnorm_1d(q, dim3(1), dim3(256), d_tok_emb, L.nextn_enorm, d_mtp_enorm, n_embd, eps);
+                k_grouped_rmsnorm_q8(q, dim3(hc, 1), dim3(256), mh, L.nextn_hnorm, d_mtp_hnorm, nullptr, nullptr, n_embd, hc, eps);
+                k_mtp_concat(q, dim3(n_embd / 256, hc, 1), dim3(256), d_mtp_enorm, d_mtp_hnorm, d_mtp_ehcat, n_embd, hc, 1);
+                linear(L.nextn_eh_proj, d_mtp_ehcat, d_mtp_res, 4, 1.0f);
+
+                hc_mix(d_mtp_res, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, 1);
+                linear(L.wq, d_cur, d_q_full, 1);
+                linear(L.wk, d_cur, d_k, 1);
+                linear(L.wv, d_cur, d_v, 1);
+                qsa_store_kv(n_layer, sid, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
+                             d_q, d_attn_gate, d_sl, 0, 1);
+                if (sp_m) {
+                    qsa_attend_gqa8_split<16>(n_layer, sid, d_q, nullptr, d_sl, 0, false, 1);
+                    k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                        d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
+                } else {
+                    qsa_attend_gqa8(n_layer, sid, d_q, d_attn_gate, nullptr, d_attn_out, nullptr, d_sl, 0, false, 1);
+                }
+                invalidate_q8();
+                linear(L.wo, d_attn_out, d_block_out, 1);
+
+                hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 1);
+                linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 1);
+                k_moe_top8_softmax(q, dim3(1), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                auto dummy_tp = std::chrono::steady_clock::now();
+                run_moe_decode(L, 1, dummy_tp);
+                k_hc_combine_from_loinj(q, dim3(n_embd / 32, 1), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 1);
+
+                k_copy_f32(q, dim3(hc_dim / 256), dim3(256), d_mtp_res, mh, hc_dim);
+                hc_mix(d_mtp_res, L.nextn_hc_head_norm, L.nextn_hc_head_down, L.nextn_hc_head_up, d_cur, false, 1);
+                linear(lm_head_draft, d_cur, d_logits, 1, 1.0f);
+                k_topk32_stage1(q, dim3(32, 1), dim3(256), d_logits, draft_n_vocab, d_topk_tmp_val, d_topk_tmp_idx);
+                k_topk32_stage2(q, dim3(1), dim3(256), d_topk_tmp_val, d_topk_tmp_idx, tv_dst, ti_dst);
+                k_mtp_pick_and_embed(q, dim3(1), dim3(256),
+                    tv_dst, ti_dst, d_mtp_params, step,
+                    d_mtp_picked + step,
+                    d_draft_tok_emb, tok_embd_tv.type, draft_tok_rb,
+                    (step + 1 < K) ? d_tok_emb : nullptr, n_embd);
+            }
+            _cg.end_recording(q);
+            gx.exec = std::make_unique<sycl_exp::command_graph<sycl_exp::graph_state::executable>>(_cg.finalize());
+        }
+        q.ext_oneapi_graph(*gx.exec);
+        q.memcpy(h_topk_val,   d_topk_val,   size_t(K) * 32 * sizeof(float));
+        q.memcpy(h_topk_idx,   d_topk_idx,   size_t(K) * 32 * sizeof(int32_t));
+        q.memcpy(h_mtp_picked, d_mtp_picked, size_t(K) * sizeof(int32_t));
+        q.wait();
+        last_topk_graphed = false;
+
+        for (int d = 0; d < K; ++d) {
+            const float*   vd = h_topk_val + size_t(d) * 32;
+            const int32_t* id = h_topk_idx + size_t(d) * 32;
+            for (int i = 0; i < 32; ++i) out_q_ids[d][i] = h_draft_to_full[id[i]];
+            int32_t tok = h_draft_to_full[h_mtp_picked[d]];
+            out_toks[d] = tok;
+            if (temp <= 0.0f) {
+                if (out_confs) {
+                    float cp[32];
+                    build_probs_top32(vd, out_q_ids[d], 0.7f, 32, 1.0f, cp);
+                    out_confs[d] = cp[0];
+                }
+                out_q_ids[d][0] = tok;
+                out_q_probs[d][0] = 1.0f;
+                out_q_K[d] = 1;
+            } else {
+                out_q_K[d] = build_probs_top32(vd, out_q_ids[d], temp, top_k, top_p, out_q_probs[d], min_p);
+                if (out_confs) {
+                    float c = 0.0f;
+                    for (int j = 0; j < out_q_K[d]; ++j) if (out_q_ids[d][j] == tok) { c = out_q_probs[d][j]; break; }
+                    out_confs[d] = c;
+                }
+            }
+        }
     }
 
     // Run 1 step of MTP head with temperature/top_k/top_p/min_p sampling (returns sampled token + saves q distribution + confidence!)
@@ -3636,6 +4148,20 @@ struct ServerScheduler {
         int   lora_idx = -1;
         float lora_scale = 0.0f;
 
+        // Resumable chunked prefill state (enables prefill-decode interleaving across slots!)
+        bool prefilling = false;
+        std::vector<int32_t> pf_prompt_ids;
+        std::vector<std::vector<float>> pf_img_storage;
+        std::unordered_map<int, const float*> pf_img_map;
+        bool pf_has_images = false;
+        int  pf_start_pos = 0;
+        int  pf_off = 0;
+        int  pf_last_ckpt_pos = 0;
+        int  pf_sys_boundary = 0;
+        bool pf_want_sys_ckpt = false;
+        int  pf_next_mid_ckpt = 0;
+        std::chrono::steady_clock::time_point pf_tp0;
+
         bool constraint_enabled() const { return json_constraint.active() && !in_think; }
         bool is_cancelled() const { return job && job->req.is_cancelled && job->req.is_cancelled(); }
 
@@ -3688,12 +4214,25 @@ struct ServerScheduler {
     std::condition_variable q_cv;
     std::deque<std::shared_ptr<PendingJob>> queue;
     ActiveSlot slots[2];
+    DraftCostModel draft_cost_model;
     ServerMetrics metrics;
+    int interleave_chunk = 1024;
+    int interleave_decode_steps = 2;
     std::vector<float> h_full_logits; // lazily allocated only when constrained top-32 misses
     std::atomic<bool> stop_flag{false};
     std::thread worker;
 
     explicit ServerScheduler(Qwen4Engine& e) : eng(e) {
+        if (const char* v = std::getenv("HELIOS_INTERLEAVE_CHUNK")) {
+            int c = std::atoi(v);
+            if (c >= 128 && c <= 4096) interleave_chunk = (c / 64) * 64;
+        }
+        if (const char* v = std::getenv("HELIOS_INTERLEAVE_DECODE_STEPS")) {
+            int d = std::atoi(v);
+            if (d >= 1 && d <= 8) interleave_decode_steps = d;
+        }
+        slots[0].draft_ctrl.set_cost_model(&draft_cost_model);
+        slots[1].draft_ctrl.set_cost_model(&draft_cost_model);
         worker = std::thread([this]() { loop(); });
     }
     ~ServerScheduler() {
@@ -3748,6 +4287,23 @@ struct ServerScheduler {
                 s.n_steps ? s.t_topk_ms / s.n_steps : 0.0,
                 s.n_steps ? s.t_post_ms / s.n_steps : 0.0,
                 s.st.finish_reason.c_str());
+        if (draft_cost_model.total_observations(false) > 0) {
+            float sc[DraftCostModel::kMaxSingleDepth + 1];
+            draft_cost_model.get_costs(false, sc);
+            fprintf(stderr, "[draft-cal] single ms: d0=%.1f d1=%.1f(n=%d) d2=%.1f(n=%d) d3=%.1f(n=%d) d4=%.1f(n=%d)",
+                    sc[0], sc[1], draft_cost_model.observations(false, 1),
+                    sc[2], draft_cost_model.observations(false, 2),
+                    sc[3], draft_cost_model.observations(false, 3),
+                    sc[4], draft_cost_model.observations(false, 4));
+            if (draft_cost_model.total_observations(true) > 0) {
+                float dc[DraftCostModel::kMaxDualDepth + 1];
+                draft_cost_model.get_costs(true, dc);
+                fprintf(stderr, " | dual ms: d0=%.1f d1=%.1f(n=%d) d2=%.1f(n=%d)",
+                        dc[0], dc[1], draft_cost_model.observations(true, 1),
+                        dc[2], draft_cost_model.observations(true, 2));
+            }
+            fprintf(stderr, "\n");
+        }
         metrics.active_slots.fetch_sub(1, std::memory_order_relaxed);
         metrics.record_completion(s.st);
         s.job->prom.set_value(std::move(s.st));
@@ -3755,6 +4311,10 @@ struct ServerScheduler {
         s.json_constraint = JsonSchemaState{};
         s.gen_counts.clear();
         s.stop_filter.reset({});
+        s.prefilling = false;
+        s.pf_prompt_ids.clear();
+        s.pf_img_storage.clear();
+        s.pf_img_map.clear();
         s.active = false;
     }
 
@@ -3930,7 +4490,18 @@ struct ServerScheduler {
             eng.reset_slot(sid);
         }
 
-        // Tier 2: Check persistent NVMe DiskStore for a longer exact prefix checkpoint!
+        // Tier 1.5: Check in-RAM multi-session snapshot cache before falling back to NVMe DiskStore!
+        if (use_cache && eng.ram_cache.enabled) {
+            PrefixRamCache::Entry ram_entry;
+            if (eng.ram_cache.find_best_prefix(prompt_ids, size_t(start_pos), ram_entry)) {
+                if (eng.restore_ram_checkpoint(sid, ram_entry)) {
+                    start_pos = int(ram_entry.n_tokens);
+                    s.st.cached_n = start_pos;
+                }
+            }
+        }
+
+        // Tier 2: Check persistent NVMe DiskStore for an even longer exact prefix checkpoint!
         if (use_cache && eng.disk_cache.enabled) {
             PrefixDiskCache::Entry disk_entry;
             if (eng.disk_cache.find_best_prefix(prompt_ids, size_t(start_pos), disk_entry)) {
@@ -3942,32 +4513,68 @@ struct ServerScheduler {
         }
 
         int total_p = int(prompt_ids.size());
-        int off = start_pos;
         // Mid-prefill system+tools boundary checkpoint (so fresh sessions sharing system/tools hit cache on turn 1!)
-        bool want_sys_ckpt = (s.lora_idx < 0 && !has_images && s.job->req.cache_persist && eng.disk_cache.enabled &&
+        bool any_ckpt_tier = eng.ram_cache.enabled || (s.job->req.cache_persist && eng.disk_cache.enabled);
+        bool want_sys_ckpt = (s.lora_idx < 0 && !has_images && s.job->req.cache_prompt && any_ckpt_tier &&
                               sys_boundary_tok >= 256 && sys_boundary_tok + 4 <= total_p &&
                               start_pos < sys_boundary_tok);
         if (want_sys_ckpt) {
             std::vector<int32_t> sys_slice(prompt_ids.begin(), prompt_ids.begin() + sys_boundary_tok);
-            if (eng.disk_cache.has_exact_prefix(sys_slice)) want_sys_ckpt = false;
+            bool in_ram  = !eng.ram_cache.enabled || eng.ram_cache.has_exact_prefix(sys_slice);
+            bool in_disk = !(s.job->req.cache_persist && eng.disk_cache.enabled) || eng.disk_cache.has_exact_prefix(sys_slice);
+            if (in_ram && in_disk) want_sys_ckpt = false;
         }
-        int next_mid_ckpt = (start_pos == 0 && total_p >= 12288) ? 4096 : (start_pos + 16384);
-        while (off < total_p) {
-            if (s.is_cancelled()) {
-                s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-                if (!has_images && off >= 64) {
-                    eng.save_prefix_cache(sid);
-                    if (s.job->req.cache_persist && eng.disk_cache.enabled && off >= 256 && (off - start_pos) >= 128) {
-                        eng.enqueue_disk_checkpoint(sid);
-                    }
+        s.pf_prompt_ids    = std::move(prompt_ids);
+        s.pf_img_storage   = std::move(img_emb_storage);
+        s.pf_img_map       = std::move(img_emb_map);
+        s.pf_has_images    = has_images;
+        s.pf_start_pos     = start_pos;
+        s.pf_off           = start_pos;
+        s.pf_last_ckpt_pos = start_pos;
+        s.pf_sys_boundary  = sys_boundary_tok;
+        s.pf_want_sys_ckpt = want_sys_ckpt;
+        s.pf_next_mid_ckpt = (start_pos == 0 && total_p >= 12288) ? 4096 : (start_pos + 16384);
+        s.pf_tp0           = tp0;
+        s.prefilling       = true;
+    }
+
+    // Advance one prefill chunk on slot sid. When other_decoding is true, cap chunk size to
+    // interleave_chunk (default 512) so an active streaming decode slot never stalls for seconds!
+    void step_prefill_chunk(int sid, bool other_decoding) {
+        auto& s = slots[sid];
+        eng.active_lora_idx = s.lora_idx;
+        eng.active_lora_scale = s.lora_scale;
+        int total_p = int(s.pf_prompt_ids.size());
+
+        if (s.is_cancelled()) {
+            s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.pf_tp0).count();
+            if (!s.pf_has_images && s.pf_off >= 64) {
+                eng.save_prefix_cache(sid);
+                if (s.job->req.cache_prompt && (eng.ram_cache.enabled || (s.job->req.cache_persist && eng.disk_cache.enabled)) &&
+                    s.pf_off >= 256 && (s.pf_off - s.pf_last_ckpt_pos) >= 256) {
+                    eng.save_prefix_checkpoint(sid, s.job->req.cache_persist);
                 }
-                cancel_slot(sid);
-                return;
             }
-            int rem = total_p - off;
+            cancel_slot(sid);
+            return;
+        }
+
+        if (s.pf_off < total_p) {
+            int rem = total_p - s.pf_off;
             int chunk;
-            if (off < 2048) {
-                chunk = std::min(rem, 2048 - off);
+            if (other_decoding) {
+                int cap = interleave_chunk;
+                if (s.pf_off < 2048) {
+                    chunk = std::min(rem, std::min(cap, 2048 - s.pf_off));
+                } else {
+                    chunk = std::min(rem, cap);
+                }
+                // Avoid leaving a tiny <64-token tail (or T=1 final chunk after >4096)
+                if (rem > chunk && (rem - chunk) < 64 && (s.pf_off >= 2048 || s.pf_off + rem <= 2048)) {
+                    chunk = rem;
+                }
+            } else if (s.pf_off < 2048) {
+                chunk = std::min(rem, 2048 - s.pf_off);
             } else {
                 // Balanced 128-aligned sparse chunks <= 4096 (4 total chunks for 12.7K, 13 for 50.8K, zero orphan tails!)
                 int n_sp = (rem + 4095) / 4096;
@@ -3976,30 +4583,35 @@ struct ServerScheduler {
                 if (chunk > rem) chunk = rem;
             }
             // Align chunk end to system+tools boundary so we capture an exact reusable checkpoint!
-            if (want_sys_ckpt && off < sys_boundary_tok && off + chunk > sys_boundary_tok) {
-                chunk = sys_boundary_tok - off;
+            if (s.pf_want_sys_ckpt && s.pf_off < s.pf_sys_boundary && s.pf_off + chunk > s.pf_sys_boundary) {
+                chunk = s.pf_sys_boundary - s.pf_off;
             }
-            bool is_last = (off + chunk == total_p);
+            bool is_last = (s.pf_off + chunk == total_p);
             bool skip_mtp = (total_p > 4096 && !is_last);
-            eng.forward_chunk(prompt_ids.data() + off, chunk, is_last, false, sid,
-                              skip_mtp, has_images ? &img_emb_map : nullptr, off);
-            off += chunk;
-            if (want_sys_ckpt && off == sys_boundary_tok) {
-                want_sys_ckpt = false;
-                eng.enqueue_disk_checkpoint(sid);
-            } else if (s.job->req.cache_persist && !has_images && eng.disk_cache.enabled &&
-                       !is_last && off >= next_mid_ckpt && (total_p - off) >= 4096) {
-                eng.enqueue_disk_checkpoint(sid);
-                next_mid_ckpt = off + 16384;
+            eng.forward_chunk(s.pf_prompt_ids.data() + s.pf_off, chunk, is_last, false, sid,
+                              skip_mtp, s.pf_has_images ? &s.pf_img_map : nullptr, s.pf_off);
+            s.pf_off += chunk;
+            if (s.pf_want_sys_ckpt && s.pf_off == s.pf_sys_boundary) {
+                s.pf_want_sys_ckpt = false;
+                if (eng.save_prefix_checkpoint(sid, s.job->req.cache_persist))
+                    s.pf_last_ckpt_pos = s.pf_off;
+            } else if (s.job->req.cache_prompt && !s.pf_has_images &&
+                       (eng.ram_cache.enabled || (s.job->req.cache_persist && eng.disk_cache.enabled)) &&
+                       !is_last && s.pf_off >= s.pf_next_mid_ckpt && (total_p - s.pf_off) >= 4096) {
+                if (eng.save_prefix_checkpoint(sid, s.job->req.cache_persist))
+                    s.pf_last_ckpt_pos = s.pf_off;
+                s.pf_next_mid_ckpt = s.pf_off + 16384;
             }
+            if (!is_last) return;
         }
 
         if (s.is_cancelled()) {
-            s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-            if (!has_images && total_p >= 64) {
+            s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.pf_tp0).count();
+            if (!s.pf_has_images && total_p >= 64) {
                 eng.save_prefix_cache(sid);
-                if (s.job->req.cache_persist && eng.disk_cache.enabled && total_p >= 256 && (total_p - start_pos) >= 128) {
-                    eng.enqueue_disk_checkpoint(sid);
+                if (s.job->req.cache_prompt && (eng.ram_cache.enabled || (s.job->req.cache_persist && eng.disk_cache.enabled)) &&
+                    total_p >= 256 && (total_p - s.pf_last_ckpt_pos) >= 256) {
+                    eng.save_prefix_checkpoint(sid, s.job->req.cache_persist);
                 }
             }
             cancel_slot(sid);
@@ -4020,16 +4632,23 @@ struct ServerScheduler {
                 s.job->req.logprobs ? &first_lp : nullptr);
             if (s.job->req.logprobs) first_lp_ptr = &first_lp;
         }
-        s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        if (s.lora_idx < 0 && !has_images && total_p >= 64) {
+        s.st.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.pf_tp0).count();
+        if (s.lora_idx < 0 && !s.pf_has_images && total_p >= 64) {
             eng.save_prefix_cache(sid);
-            if (s.job->req.cache_persist && eng.disk_cache.enabled && total_p >= 256 && (total_p - start_pos) >= 128) {
-                eng.enqueue_disk_checkpoint(sid);
+            if (s.job->req.cache_prompt && (eng.ram_cache.enabled || (s.job->req.cache_persist && eng.disk_cache.enabled)) &&
+                total_p >= 256 && (total_p - s.pf_last_ckpt_pos) >= 256) {
+                eng.save_prefix_checkpoint(sid, s.job->req.cache_persist);
             }
         }
 
-        s.lookup.begin_request(prompt_ids.size());
+        s.lookup.begin_request(s.pf_prompt_ids.size());
         s.lookup.sync((sid == 0) ? eng.token_history : eng.s1_token_history);
+
+        // Prefill done -> transition slot to DECODING
+        s.prefilling = false;
+        s.pf_prompt_ids.clear();
+        s.pf_img_storage.clear();
+        s.pf_img_map.clear();
 
         int cpos = (sid == 0) ? eng.cur_pos : eng.s1_cur_pos;
         s.max_new = std::max(1, std::min(s.job->req.max_tokens, eng.max_ctx - cpos - 8));
@@ -4219,6 +4838,7 @@ struct ServerScheduler {
         if (s.is_cancelled()) { cancel_slot(sid); return; }
         eng.active_lora_idx = s.lora_idx;
         eng.active_lora_scale = s.lora_scale;
+        eng.last_step_captured_graph = false;
         auto ts0 = std::chrono::steady_clock::now();
         int rem = s.max_new - s.st.pred_n;
         int32_t batch[Qwen4Engine::MAX_VERIFY];
@@ -4249,49 +4869,83 @@ struct ServerScheduler {
                 q_K[d] = 1;
             }
         } else if (rem >= 2) {
-            // 2. Adaptive-depth lossless-calibrated MTP (d in 1..4 chosen from live acceptance + gfx1151 cost curve!)
+            // 2. Adaptive-depth lossless-calibrated MTP (GPU-chained single graph for target_d >= 2!)
             float td = (s.job->req.temperature > 0.0f) ? (s.job->req.temperature * eng.draft_temp_scale) : 0.0f;
             int max_d = std::min(s.constraint_enabled() ? 2 : 4, rem - 1);
             int target_d = s.draft_ctrl.choose_depth(max_d, false);
-            int32_t prev_dt = s.cur_tok;
-            JsonSchemaState draft_cst = s.constraint_enabled() ? s.json_constraint : JsonSchemaState{};
 
-            for (int d = 0; d < target_d; ++d) {
-                float conf = 1.0f;
-                int32_t dt = eng.mtp_draft_sampled(prev_dt, td, s.job->req.top_k, s.job->req.top_p,
-                                                   s.rng, q_probs[d], q_ids[d], q_K[d], sid, &conf, s.job->req.min_p);
-                batch[1 + d] = dt;
-                n_draft = d + 1;
-                prev_dt = dt;
+            if (target_d >= 2 && !s.constraint_enabled() && eng.d_draft_tok_emb) {
+                int32_t chain_toks[4] = {};
+                float   chain_confs[4] = {};
+                eng.mtp_draft_chain_slot(s.cur_tok, target_d, td, s.job->req.top_k, s.job->req.top_p, s.job->req.min_p,
+                                         s.rng, sid, chain_toks, q_probs, q_ids, q_K, chain_confs);
+                for (int d = 0; d < target_d; ++d) {
+                    int32_t dt = chain_toks[d];
+                    float conf = chain_confs[d];
+                    batch[1 + d] = dt;
+                    n_draft = d + 1;
 
-                // Stop drafting further if constrained and MTP strayed outside grammar
-                if (draft_cst.active()) {
-                    if (!TokenConstraintSampler::token_allowed(draft_cst, eng.tokenizer, dt) || eng.tokenizer.is_stop(dt)) {
-                        break;
-                    }
-                    if (dt < 248044) draft_cst.advance(eng.tokenizer.decode_token(dt));
-                }
-
-                // O(1) MTP-confirmed 4-gram suffix extension after d=0 (0 ms extra draft cost when history & blk.40 agree!)
-                if (d == 0 && !s.constraint_enabled() && conf >= 0.72f && rem >= 4) {
-                    int ext_max = std::min(3, rem - 2);
-                    int ext = s.lookup.propose_after_pair(hist, s.cur_tok, dt, is_greedy, ext_max, batch + 2);
-                    if (ext >= 2) {
-                        suffix_catchup_from = 1;
-                        for (int e = 0; e < ext; ++e) {
-                            q_ids[1 + e][0] = batch[2 + e];
-                            q_probs[1 + e][0] = 1.0f;
-                            q_K[1 + e] = 1;
+                    // O(1) MTP-confirmed 4-gram suffix extension after d=0 (0 ms extra draft cost when history & blk.40 agree!)
+                    if (d == 0 && conf >= 0.72f && rem >= 4) {
+                        int ext_max = std::min(3, rem - 2);
+                        int ext = s.lookup.propose_after_pair(hist, s.cur_tok, dt, is_greedy, ext_max, batch + 2);
+                        if (ext >= 2) {
+                            suffix_catchup_from = 1;
+                            for (int e = 0; e < ext; ++e) {
+                                q_ids[1 + e][0] = batch[2 + e];
+                                q_probs[1 + e][0] = 1.0f;
+                                q_K[1 + e] = 1;
+                            }
+                            n_draft = 1 + ext;
+                            break;
                         }
-                        n_draft = 1 + ext;
-                        break;
                     }
-                }
 
-                // Confidence early-exit gates: bail out on uncertain steps so we never overpay trunk verify!
-                if (d == 0 && conf < 0.42f) break;
-                if (d == 1 && conf < 0.62f) break;
-                if (d == 2 && conf < 0.78f) break;
+                    // Confidence early-exit gates: truncate uncertain drafts so we never overpay trunk verify!
+                    if (d == 0 && conf < 0.42f) break;
+                    if (d == 1 && conf < 0.62f) break;
+                    if (d == 2 && conf < 0.78f) break;
+                }
+            } else {
+                int32_t prev_dt = s.cur_tok;
+                JsonSchemaState draft_cst = s.constraint_enabled() ? s.json_constraint : JsonSchemaState{};
+                for (int d = 0; d < target_d; ++d) {
+                    float conf = 1.0f;
+                    int32_t dt = eng.mtp_draft_sampled(prev_dt, td, s.job->req.top_k, s.job->req.top_p,
+                                                       s.rng, q_probs[d], q_ids[d], q_K[d], sid, &conf, s.job->req.min_p);
+                    batch[1 + d] = dt;
+                    n_draft = d + 1;
+                    prev_dt = dt;
+
+                    // Stop drafting further if constrained and MTP strayed outside grammar
+                    if (draft_cst.active()) {
+                        if (!TokenConstraintSampler::token_allowed(draft_cst, eng.tokenizer, dt) || eng.tokenizer.is_stop(dt)) {
+                            break;
+                        }
+                        if (dt < 248044) draft_cst.advance(eng.tokenizer.decode_token(dt));
+                    }
+
+                    // O(1) MTP-confirmed 4-gram suffix extension after d=0 (0 ms extra draft cost when history & blk.40 agree!)
+                    if (d == 0 && !s.constraint_enabled() && conf >= 0.72f && rem >= 4) {
+                        int ext_max = std::min(3, rem - 2);
+                        int ext = s.lookup.propose_after_pair(hist, s.cur_tok, dt, is_greedy, ext_max, batch + 2);
+                        if (ext >= 2) {
+                            suffix_catchup_from = 1;
+                            for (int e = 0; e < ext; ++e) {
+                                q_ids[1 + e][0] = batch[2 + e];
+                                q_probs[1 + e][0] = 1.0f;
+                                q_K[1 + e] = 1;
+                            }
+                            n_draft = 1 + ext;
+                            break;
+                        }
+                    }
+
+                    // Confidence early-exit gates: bail out on uncertain steps so we never overpay trunk verify!
+                    if (d == 0 && conf < 0.42f) break;
+                    if (d == 1 && conf < 0.62f) break;
+                    if (d == 2 && conf < 0.78f) break;
+                }
             }
         }
         int pos0 = (sid == 0) ? eng.cur_pos : eng.s1_cur_pos;
@@ -4326,6 +4980,10 @@ struct ServerScheduler {
         mlen = saved_mtp + acc + 1;
         eng.commit_snapshot(pos0, acc, sid, 0);
         auto ts4 = std::chrono::steady_clock::now();
+        double step_ms = std::chrono::duration<double, std::milli>(ts4 - ts0).count();
+        if (!eng.last_step_captured_graph && !from_lookup && suffix_catchup_from < 0 && n_draft >= 0 && n_draft <= DraftCostModel::kMaxSingleDepth) {
+            draft_cost_model.observe_step(false, n_draft, float(step_ms));
+        }
         s.n_steps++; s.n_t_sum += T;
         s.t_draft_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
         s.t_fwd_ms   += std::chrono::duration<double, std::milli>(ts2 - ts1).count();
@@ -4354,6 +5012,8 @@ struct ServerScheduler {
             return;
         }
         int rem0 = s0.max_new - s0.st.pred_n, rem1 = s1.max_new - s1.st.pred_n;
+        eng.last_step_captured_graph = false;
+        auto ts0 = std::chrono::steady_clock::now();
         int d0_lim = s0.draft_ctrl.choose_depth(std::min(2, rem0 - 1), true);
         int d1_lim = s1.draft_ctrl.choose_depth(std::min(2, rem1 - 1), true);
 
@@ -4382,23 +5042,41 @@ struct ServerScheduler {
         if (!lk0_hit && !lk1_hit) {
             int d_both = std::min(d0_lim, d1_lim);
             int32_t dt0 = s0.cur_tok, dt1 = s1.cur_tok;
-            for (int d = 0; d < d_both; ++d) {
-                eng.mtp_draft_2slot_logits(dt0, dt1);
-                eng.extract_topk32(eng.draft_n_vocab, 2);
-                for (int i = 0; i < 32; ++i) qi0[d][i] = eng.h_draft_to_full[eng.h_topk_idx[i]];
-                for (int i = 0; i < 32; ++i) qi1[d][i] = eng.h_draft_to_full[eng.h_topk_idx[32 + i]];
-                qk0[d] = Qwen4Engine::build_probs_top32(eng.h_topk_val,      qi0[d], s0.job->req.temperature, s0.job->req.top_k, s0.job->req.top_p, qp0[d]);
-                qk1[d] = Qwen4Engine::build_probs_top32(eng.h_topk_val + 32, qi1[d], s1.job->req.temperature, s1.job->req.top_k, s1.job->req.top_p, qp1[d]);
-                dt0 = (s0.job->req.temperature <= 0.0f) ? qi0[d][0] : Qwen4Engine::sample_from_probs(qp0[d], qi0[d], qk0[d], s0.rng);
-                dt1 = (s1.job->req.temperature <= 0.0f) ? qi1[d][0] : Qwen4Engine::sample_from_probs(qp1[d], qi1[d], qk1[d], s1.rng);
-                b0[1 + d] = dt0; b1[1 + d] = dt1;
-                nd0++; nd1++;
-                float c0 = 0.0f, c1 = 0.0f;
-                if (s0.job->req.temperature <= 0.0f) { float cp[32]; Qwen4Engine::build_probs_top32(eng.h_topk_val, qi0[d], 0.7f, 32, 1.0f, cp); c0 = cp[0]; }
-                else { for (int j = 0; j < qk0[d]; ++j) if (qi0[d][j] == dt0) { c0 = qp0[d][j]; break; } }
-                if (s1.job->req.temperature <= 0.0f) { float cp[32]; Qwen4Engine::build_probs_top32(eng.h_topk_val + 32, qi1[d], 0.7f, 32, 1.0f, cp); c1 = cp[0]; }
-                else { for (int j = 0; j < qk1[d]; ++j) if (qi1[d][j] == dt1) { c1 = qp1[d][j]; break; } }
-                if (d == 0 && (c0 + c1) < 0.70f) break;
+            if (d_both == 2 && eng.d_draft_tok_emb) {
+                int32_t ct0[2], ct1[2];
+                float cf0[2], cf1[2];
+                eng.mtp_draft_2slot_chain2(
+                    dt0, dt1,
+                    s0.job->req.temperature, s0.job->req.top_k, s0.job->req.top_p, s0.job->req.min_p, s0.rng,
+                    s1.job->req.temperature, s1.job->req.top_k, s1.job->req.top_p, s1.job->req.min_p, s1.rng,
+                    ct0, ct1, qp0, qi0, qk0, cf0, qp1, qi1, qk1, cf1);
+                b0[1] = ct0[0]; b1[1] = ct1[0];
+                dt0 = ct0[0]; dt1 = ct1[0];
+                nd0 = 1; nd1 = 1;
+                if ((cf0[0] + cf1[0]) >= 0.70f) {
+                    b0[2] = ct0[1]; b1[2] = ct1[1];
+                    dt0 = ct0[1]; dt1 = ct1[1];
+                    nd0 = 2; nd1 = 2;
+                }
+            } else {
+                for (int d = 0; d < d_both; ++d) {
+                    eng.mtp_draft_2slot_logits(dt0, dt1);
+                    eng.extract_topk32(eng.draft_n_vocab, 2);
+                    for (int i = 0; i < 32; ++i) qi0[d][i] = eng.h_draft_to_full[eng.h_topk_idx[i]];
+                    for (int i = 0; i < 32; ++i) qi1[d][i] = eng.h_draft_to_full[eng.h_topk_idx[32 + i]];
+                    qk0[d] = Qwen4Engine::build_probs_top32(eng.h_topk_val,      qi0[d], s0.job->req.temperature, s0.job->req.top_k, s0.job->req.top_p, qp0[d]);
+                    qk1[d] = Qwen4Engine::build_probs_top32(eng.h_topk_val + 32, qi1[d], s1.job->req.temperature, s1.job->req.top_k, s1.job->req.top_p, qp1[d]);
+                    dt0 = (s0.job->req.temperature <= 0.0f) ? qi0[d][0] : Qwen4Engine::sample_from_probs(qp0[d], qi0[d], qk0[d], s0.rng);
+                    dt1 = (s1.job->req.temperature <= 0.0f) ? qi1[d][0] : Qwen4Engine::sample_from_probs(qp1[d], qi1[d], qk1[d], s1.rng);
+                    b0[1 + d] = dt0; b1[1 + d] = dt1;
+                    nd0++; nd1++;
+                    float c0 = 0.0f, c1 = 0.0f;
+                    if (s0.job->req.temperature <= 0.0f) { float cp[32]; Qwen4Engine::build_probs_top32(eng.h_topk_val, qi0[d], 0.7f, 32, 1.0f, cp); c0 = cp[0]; }
+                    else { for (int j = 0; j < qk0[d]; ++j) if (qi0[d][j] == dt0) { c0 = qp0[d][j]; break; } }
+                    if (s1.job->req.temperature <= 0.0f) { float cp[32]; Qwen4Engine::build_probs_top32(eng.h_topk_val + 32, qi1[d], 0.7f, 32, 1.0f, cp); c1 = cp[0]; }
+                    else { for (int j = 0; j < qk1[d]; ++j) if (qi1[d][j] == dt1) { c1 = qp1[d][j]; break; } }
+                    if (d == 0 && (c0 + c1) < 0.70f) break;
+                }
             }
             if (nd0 == d_both && nd1 == d_both) {
                 for (int d = d_both; d < d0_lim; ++d) {
@@ -4433,9 +5111,12 @@ struct ServerScheduler {
 
         int pos0 = eng.cur_pos, pos1 = eng.s1_cur_pos;
         int T0 = 1 + nd0, T1 = 1 + nd1, T = T0 + T1;
+        auto ts1 = std::chrono::steady_clock::now();
         eng.forward_2slot(b0, T0, b1, T1);
+        auto ts2 = std::chrono::steady_clock::now();
 
         eng.extract_topk32(eng.n_vocab, T);
+        auto ts3 = std::chrono::steady_clock::now();
 
         int acc0 = 0, acc1 = 0; int32_t bon0 = 0, bon1 = 0;
         TokenLogprobInfo lps0[Qwen4Engine::MAX_VERIFY], lps1[Qwen4Engine::MAX_VERIFY];
@@ -4468,6 +5149,17 @@ struct ServerScheduler {
         eng.s1_mtp_kv_len = saved_m1 + acc1 + 1;
         eng.commit_snapshot(pos0, acc0, 0, 0);
         eng.commit_snapshot(pos1, acc1, 1, T0);
+        auto ts4 = std::chrono::steady_clock::now();
+        double dual_step_ms = std::chrono::duration<double, std::milli>(ts4 - ts0).count();
+        if (!eng.last_step_captured_graph && !lk0_hit && !lk1_hit && nd0 == nd1 && nd0 >= 0 && nd0 <= DraftCostModel::kMaxDualDepth) {
+            draft_cost_model.observe_step(true, nd0, float(dual_step_ms));
+        }
+        double d_dr = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+        double d_fw = std::chrono::duration<double, std::milli>(ts2 - ts1).count();
+        double d_tk = std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+        double d_po = std::chrono::duration<double, std::milli>(ts4 - ts3).count();
+        s0.n_steps++; s0.n_t_sum += T0; s0.t_draft_ms += d_dr; s0.t_fwd_ms += d_fw; s0.t_topk_ms += d_tk; s0.t_post_ms += d_po;
+        s1.n_steps++; s1.n_t_sum += T1; s1.t_draft_ms += d_dr; s1.t_fwd_ms += d_fw; s1.t_topk_ms += d_tk; s1.t_post_ms += d_po;
 
         auto emit_both = [&](int sid, const int32_t* b, int acc, int32_t bon, const TokenLogprobInfo* lp) {
             auto& s = slots[sid];
@@ -4547,17 +5239,37 @@ struct ServerScheduler {
                 continue;
             }
             if (slots[0].active && slots[1].active) {
-                if (slots[0].lora_idx == slots[1].lora_idx &&
-                    std::fabs(slots[0].lora_scale - slots[1].lora_scale) < 1e-6f) {
-                    eng.active_lora_idx = slots[0].lora_idx;
-                    eng.active_lora_scale = slots[0].lora_scale;
-                    step_dual();
+                bool p0 = slots[0].prefilling, p1 = slots[1].prefilling;
+                if (!p0 && !p1) {
+                    if (slots[0].lora_idx == slots[1].lora_idx &&
+                        std::fabs(slots[0].lora_scale - slots[1].lora_scale) < 1e-6f) {
+                        eng.active_lora_idx = slots[0].lora_idx;
+                        eng.active_lora_scale = slots[0].lora_scale;
+                        step_dual();
+                    } else {
+                        step_single(0);
+                        if (slots[1].active && !slots[1].prefilling) step_single(1);
+                    }
+                } else if (p0 && p1) {
+                    // Both slots prefilling: advance slot 0 at full chunk size so decode starts ASAP
+                    step_prefill_chunk(0, false);
                 } else {
-                    step_single(0);
-                    if (slots[1].active) step_single(1);
+                    // Interleave 1 capped prefill chunk with N decode steps on the live streaming slot!
+                    int pf_sid  = p0 ? 0 : 1;
+                    int dec_sid = p0 ? 1 : 0;
+                    step_prefill_chunk(pf_sid, true);
+                    if (slots[pf_sid].prefilling) {
+                        // Drain async prefill chunk so decode step timers & DraftCostModel stay clean
+                        eng.q.wait();
+                        for (int d = 0; d < interleave_decode_steps && slots[dec_sid].active && !slots[dec_sid].prefilling; ++d) {
+                            step_single(dec_sid);
+                        }
+                    }
                 }
             } else {
-                step_single(slots[0].active ? 0 : 1);
+                int sid = slots[0].active ? 0 : 1;
+                if (slots[sid].prefilling) step_prefill_chunk(sid, false);
+                else step_single(sid);
             }
         }
     }
@@ -4588,6 +5300,8 @@ int main(int argc, char** argv) {
     double moe_cache_gb = 10.0;
     std::string moe_cache_file;
     bool moe_prefetch = true;
+    size_t cache_ram_mb = 1024;
+    bool kv_q8 = false;
     std::string cache_disk_dir;
     double cache_disk_gb = 32.0;
     std::string repack_cache_dir;
@@ -4596,6 +5310,8 @@ int main(int argc, char** argv) {
         quant_profile = p;
         if (p == "q4") {
             dense_q4_mode = 1; moe_q4_mode = 3; lm_q4_mode = 3;
+        } else if (p == "q4-fast") {
+            dense_q4_mode = 1; moe_q4_mode = 4; lm_q4_mode = 3;
         } else if (p == "hybrid") {
             dense_q4_mode = 0; moe_q4_mode = 3; lm_q4_mode = 0;
         } else if (p == "q8") {
@@ -4619,6 +5335,8 @@ int main(int argc, char** argv) {
     if (const char* env_mg = getenv_helios("HELIOS_MOE_CACHE_GB", "HALO_MOE_CACHE_GB")) moe_cache_gb = std::atof(env_mg);
     if (const char* env_mf = getenv_helios("HELIOS_MOE_CACHE_FILE", "HALO_MOE_CACHE_FILE")) moe_cache_file = env_mf;
     if (const char* env_mp = getenv_helios("HELIOS_MOE_PREFETCH", "HALO_MOE_PREFETCH")) moe_prefetch = (std::atoi(env_mp) != 0);
+    if (const char* env_crm = getenv_helios("HELIOS_CACHE_RAM_MB", "HALO_CACHE_RAM_MB")) cache_ram_mb = size_t(std::max(0, std::atoi(env_crm)));
+    if (const char* env_kvq = getenv_helios("HELIOS_KV_QUANT", "HALO_KV_QUANT")) kv_q8 = (std::string(env_kvq) == "q8_0" || std::string(env_kvq) == "q8");
     if (const char* env_cd = getenv_helios("HELIOS_CACHE_DISK", "HALO_CACHE_DISK")) cache_disk_dir = env_cd;
     if (const char* env_cb = getenv_helios("HELIOS_CACHE_DISK_GB", "HALO_CACHE_DISK_GB")) cache_disk_gb = std::atof(env_cb);
     if (const char* env_rc = getenv_helios("HELIOS_REPACK_CACHE", "HALO_REPACK_CACHE")) repack_cache_dir = env_rc;
@@ -4711,6 +5429,13 @@ int main(int argc, char** argv) {
         else if (a == "--moe-prefetch" && i + 1 < argc) {
             moe_prefetch = (std::atoi(argv[++i]) != 0);
         }
+        else if (a == "--cache-ram-mb" && i + 1 < argc) {
+            cache_ram_mb = size_t(std::max(0, std::atoi(argv[++i])));
+        }
+        else if (a == "--kv-quant" && i + 1 < argc) {
+            std::string m = argv[++i];
+            kv_q8 = (m == "q8_0" || m == "q8");
+        }
         else if (a == "--cache-disk" && i + 1 < argc) {
             cache_disk_dir = argv[++i];
         }
@@ -4729,6 +5454,7 @@ int main(int argc, char** argv) {
             else if (m == "q4_1") dense_q4_mode = 1;
             else if (m == "q4_0") dense_q4_mode = 2;
             else if (m == "q4_1_64") dense_q4_mode = 3;
+            else if (m == "q4_0_64") dense_q4_mode = 4;
         }
         else if (a == "--dense-mask" && i + 1 < argc) {
             dense_mask = uint32_t(std::strtoul(argv[++i], nullptr, 0));
@@ -4745,6 +5471,7 @@ int main(int argc, char** argv) {
             else if (m == "q4_1") moe_q4_mode = 1;
             else if (m == "q4_0") moe_q4_mode = 2;
             else if (m == "q4_1_64") moe_q4_mode = 3;
+            else if (m == "q4_0_64") moe_q4_mode = 4;
         }
         else if (a == "--lm-quant" && i + 1 < argc) {
             std::string m = argv[++i];
@@ -4752,6 +5479,7 @@ int main(int argc, char** argv) {
             else if (m == "q4_1") lm_q4_mode = 1;
             else if (m == "q4_0") lm_q4_mode = 2;
             else if (m == "q4_1_64") lm_q4_mode = 3;
+            else if (m == "q4_0_64") lm_q4_mode = 4;
         }
         else if (a == "--moe-q8" && i + 1 < argc) {
             ++i;
@@ -5006,6 +5734,8 @@ int main(int argc, char** argv) {
     eng.active_quant_profile = quant_profile;
     eng.ple_cache_mb         = ple_cache_mb;
     eng.ple_use_uring        = ple_use_uring;
+    eng.cache_ram_mb         = cache_ram_mb;
+    eng.kv_q8                = kv_q8;
     eng.cache_disk_dir       = cache_disk_dir;
     eng.cache_disk_gb        = cache_disk_gb;
     eng.repack_cache_dir     = repack_cache_dir;

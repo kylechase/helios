@@ -287,7 +287,7 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
     __half* __restrict__ Y_fp16,
     int N, int T, int K, float scale)
 {
-    constexpr bool IS_GS64 = (QMODE == 2);
+    constexpr bool IS_GS64 = (QMODE == 2 || QMODE == 3);
     constexpr int  N_GRP   = IS_GS64 ? 1 : 2;
     constexpr int  WM = 4, WN = 2; // 8 waves: 2 row-tiles x 4 tok-tiles per wave
 
@@ -359,6 +359,11 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
         r_q = *reinterpret_cast<const uint4*>(w_q_base + size_t(ks) * 32);
         if constexpr (QMODE == 2) {
             if (w_k32 == 0) r_dm = reinterpret_cast<const __half2*>(w_s_base)[ks];
+        } else if constexpr (QMODE == 3) {
+            if (w_k32 == 0) {
+                __half d = reinterpret_cast<const __half*>(w_s_base)[ks];
+                r_dm = __halves2half2(d, d);
+            }
         } else if constexpr (QMODE == 1) {
             r_dm = reinterpret_cast<const __half2*>(w_s_base)[ks * 2 + w_k32];
         } else {
@@ -395,10 +400,16 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
                          int((r_q.z >> 4) & 0x0F0F0F0Fu), int((r_q.w >> 4) & 0x0F0F0F0Fu) };
         sh.st.s_a[w_rs][w_k32 * 2 + 0][w_rl] = qa;
         sh.st.s_a[w_rs][w_k32 * 2 + 1][w_rl] = qb;
-        if constexpr (IS_GS64) {
+        if constexpr (QMODE == 2) {
             if (w_k32 == 0) {
                 sh.st.s_dw[0][w_rs][w_sc_idx] = __low2float(r_dm)  * r_live;
                 sh.st.s_mw[0][w_rs][w_sc_idx] = __high2float(r_dm) * r_live;
+            }
+        } else if constexpr (QMODE == 3) {
+            if (w_k32 == 0) {
+                float d = __low2float(r_dm) * r_live;
+                sh.st.s_dw[0][w_rs][w_sc_idx] = d;
+                sh.st.s_mw[0][w_rs][w_sc_idx] = -8.0f * d;
             }
         } else if constexpr (QMODE == 1) {
             sh.st.s_dw[w_k32][w_rs][w_sc_idx] = __low2float(r_dm)  * r_live;
@@ -766,7 +777,7 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_wmma_128x128(
     const __half* __restrict__ X,
     float* __restrict__ Y, int N, int T, int K, float scale)
 {
-    constexpr bool IS_Q4_1 = (QMODE != 0);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 128;
     constexpr int BK = 2;
     constexpr int ACT_STRIDE = BN + 1;
@@ -814,7 +825,7 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_wmma_128x128(
         if (!rp) return __floats2half2_rn(0.0f, 0.0f);
         if constexpr (QMODE == 2) return reinterpret_cast<const __half2*>(rp + sc_off)[b >> 1];
         else if constexpr (QMODE == 1) return reinterpret_cast<const __half2*>(rp + sc_off)[b];
-        else { __half d = reinterpret_cast<const __half*>(rp + sc_off)[b]; return __halves2half2(d, d); }
+        else { int sb = (QMODE == 3) ? (b >> 1) : b; __half d = reinterpret_cast<const __half*>(rp + sc_off)[sb]; return __halves2half2(d, d); }
     };
 
     uint4   wq0[2][BK], wq1[2][BK];
@@ -827,12 +838,12 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_wmma_128x128(
             int kb = kb0 + b;
             if (w_r0 && kb < nb) {
                 wq0[S][b] = *reinterpret_cast<const uint4*>(w_r0 + (kb << 4));
-                if constexpr (QMODE == 2) { if (b == 0) dm0[S][0] = load_dm(w_r0, kb); dm0[S][b] = dm0[S][0]; }
+                if constexpr (QMODE == 2 || QMODE == 3) { if (b == 0) dm0[S][0] = load_dm(w_r0, kb); dm0[S][b] = dm0[S][0]; }
                 else dm0[S][b] = load_dm(w_r0, kb);
             } else { wq0[S][b] = make_uint4(0,0,0,0); dm0[S][b] = __floats2half2_rn(0.0f, 0.0f); }
             if (w_r1 && kb < nb) {
                 wq1[S][b] = *reinterpret_cast<const uint4*>(w_r1 + (kb << 4));
-                if constexpr (QMODE == 2) { if (b == 0) dm1[S][0] = load_dm(w_r1, kb); dm1[S][b] = dm1[S][0]; }
+                if constexpr (QMODE == 2 || QMODE == 3) { if (b == 0) dm1[S][0] = load_dm(w_r1, kb); dm1[S][b] = dm1[S][0]; }
                 else dm1[S][b] = load_dm(w_r1, kb);
             } else { wq1[S][b] = make_uint4(0,0,0,0); dm1[S][b] = __floats2half2_rn(0.0f, 0.0f); }
         }
@@ -940,7 +951,7 @@ __global__ void __launch_bounds__(128, 4) k_gemm_halo_q4_wmma_64x64(
     const __half* __restrict__ X,
     float* __restrict__ Y, int N, int T, int K, float scale)
 {
-    constexpr bool IS_Q4_1 = (QMODE != 0);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     int bn = blockIdx.x << 6, bt = blockIdx.y << 6;
     int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     int w_n = (wave & 1) * 32, w_t = (wave >> 1) * 32;
@@ -960,7 +971,7 @@ __global__ void __launch_bounds__(128, 4) k_gemm_halo_q4_wmma_64x64(
         if (!rp) return __floats2half2_rn(0.0f, 0.0f);
         if constexpr (QMODE == 2) return reinterpret_cast<const __half2*>(rp + sc_off)[b >> 1];
         else if constexpr (QMODE == 1) return reinterpret_cast<const __half2*>(rp + sc_off)[b];
-        else { __half d = reinterpret_cast<const __half*>(rp + sc_off)[b]; return __halves2half2(d, d); }
+        else { int sb = (QMODE == 3) ? (b >> 1) : b; __half d = reinterpret_cast<const __half*>(rp + sc_off)[sb]; return __halves2half2(d, d); }
     };
 
     uint2   q8_cur = w_row ? *reinterpret_cast<const uint2*>(w_row + (lhi << 3)) : make_uint2(0, 0);
@@ -1316,7 +1327,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
     __half* __restrict__ mixed_fp16,
     int D, int T)
 {
-    constexpr bool IS_Q4_1 = (QMODE != 0);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 64;
     constexpr int BK = 2;
     constexpr int ACT_STRIDE = BN + 1;
@@ -1354,7 +1365,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
     auto load_dm = [&](const uint8_t* rp, int b) -> __half2 {
         if constexpr (QMODE == 2) return reinterpret_cast<const __half2*>(rp + SC_OFF)[b >> 1];
         else if constexpr (QMODE == 1) return reinterpret_cast<const __half2*>(rp + SC_OFF)[b];
-        else { __half d = reinterpret_cast<const __half*>(rp + SC_OFF)[b]; return __halves2half2(d, d); }
+        else { int sb = (QMODE == 3) ? (b >> 1) : b; __half d = reinterpret_cast<const __half*>(rp + SC_OFF)[sb]; return __halves2half2(d, d); }
     };
 
     uint4   q0[2][BK], q1[2][BK];
@@ -1367,7 +1378,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
             int kb = kb0 + b;
             q0[S][b] = *reinterpret_cast<const uint4*>(w_r0 + (kb << 4));
             q1[S][b] = *reinterpret_cast<const uint4*>(w_r1 + (kb << 4));
-            if constexpr (QMODE == 2) {
+            if constexpr (QMODE == 2 || QMODE == 3) {
                 if (b == 0) { d0[S][0] = load_dm(w_r0, kb); d1[S][0] = load_dm(w_r1, kb); }
                 d0[S][b] = d0[S][0]; d1[S][b] = d1[S][0];
             } else {
@@ -1550,7 +1561,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
     const MoETask* __restrict__ tasks, const int32_t* __restrict__ n_tasks_ptr,
     __half* __restrict__ inter_pad_fp16)
 {
-    constexpr bool IS_Q4_1 = (QMODE != 0);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 128;
     constexpr int BK = 2;
     constexpr int NB = 2048 >> 5; // 64
@@ -1595,7 +1606,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
     auto load_dm = [&](int b) -> __half2 {
         if constexpr (QMODE == 2) return reinterpret_cast<const __half2*>(w_row + SC_OFF)[b >> 1];
         else if constexpr (QMODE == 1) return reinterpret_cast<const __half2*>(w_row + SC_OFF)[b];
-        else { __half d = reinterpret_cast<const __half*>(w_row + SC_OFF)[b]; return __halves2half2(d, d); }
+        else { int sb = (QMODE == 3) ? (b >> 1) : b; __half d = reinterpret_cast<const __half*>(w_row + SC_OFF)[sb]; return __halves2half2(d, d); }
     };
 
     uint4   w_q[2][BK];
@@ -1607,7 +1618,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
         for (int b = 0; b < BK; ++b) {
             int kb = kb0 + b;
             w_q[S][b] = *reinterpret_cast<const uint4*>(w_row + (kb << 4));
-            if constexpr (QMODE == 2) { if (b == 0) w_dm[S][0] = load_dm(kb); w_dm[S][b] = w_dm[S][0]; }
+            if constexpr (QMODE == 2 || QMODE == 3) { if (b == 0) w_dm[S][0] = load_dm(kb); w_dm[S][b] = w_dm[S][0]; }
             else w_dm[S][b] = load_dm(kb);
         }
         int x_koff = kb0 * 32 + x_sub * 8;
@@ -1698,7 +1709,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
     const MoETask* __restrict__ tasks, const int32_t* __restrict__ n_tasks_ptr,
     __half* __restrict__ down_pad_fp16)
 {
-    constexpr bool IS_Q4_1 = (QMODE != 0);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 128;
     constexpr int BK = 2;
     constexpr int NB = 512 >> 5; // 16
@@ -1732,7 +1743,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
     auto load_dm = [&](int b) -> __half2 {
         if constexpr (QMODE == 2) return reinterpret_cast<const __half2*>(w_row + SC_OFF)[b >> 1];
         else if constexpr (QMODE == 1) return reinterpret_cast<const __half2*>(w_row + SC_OFF)[b];
-        else { __half d = reinterpret_cast<const __half*>(w_row + SC_OFF)[b]; return __halves2half2(d, d); }
+        else { int sb = (QMODE == 3) ? (b >> 1) : b; __half d = reinterpret_cast<const __half*>(w_row + SC_OFF)[sb]; return __halves2half2(d, d); }
     };
 
     uint4   w_q[2][BK];
@@ -1744,7 +1755,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
         for (int b = 0; b < BK; ++b) {
             int kb = kb0 + b;
             w_q[S][b] = *reinterpret_cast<const uint4*>(w_row + (kb << 4));
-            if constexpr (QMODE == 2) { if (b == 0) w_dm[S][0] = load_dm(kb); w_dm[S][b] = w_dm[S][0]; }
+            if constexpr (QMODE == 2 || QMODE == 3) { if (b == 0) w_dm[S][0] = load_dm(kb); w_dm[S][b] = w_dm[S][0]; }
             else w_dm[S][b] = load_dm(kb);
         }
         int x_koff = kb0 * 32 + x_sub * 8;
@@ -2449,14 +2460,34 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
 //    Grid: dim3((T+31)/32, 16), Block: 128 (4 waves -> 2 along Q x 2 along D -> 16(Q) x 128(D) per wave!)
 //    Zero 64 MB d_attn_s_fp16 DRAM, causal skip 50% FLOPs, fused sigmoid output gate!
 // ============================================================================
+__device__ __forceinline__ uint4 wmma_dequant_kv_q8_8(const int8_t* src8, float sc) {
+    uint2 q;
+    memcpy(&q, src8, 8);
+    __half2 h[4];
+    h[0] = __floats2half2_rn(float(int8_t(q.x & 0xFFu)) * sc,         float(int8_t((q.x >> 8)  & 0xFFu)) * sc);
+    h[1] = __floats2half2_rn(float(int8_t((q.x >> 16) & 0xFFu)) * sc, float(int8_t((q.x >> 24) & 0xFFu)) * sc);
+    h[2] = __floats2half2_rn(float(int8_t(q.y & 0xFFu)) * sc,         float(int8_t((q.y >> 8)  & 0xFFu)) * sc);
+    h[3] = __floats2half2_rn(float(int8_t((q.y >> 16) & 0xFFu)) * sc, float(int8_t((q.y >> 24) & 0xFFu)) * sc);
+    uint4 out;
+    memcpy(&out, h, 16);
+    return out;
+}
+
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     const float* __restrict__ q_all,
     const float* __restrict__ gate_all,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache_v,
+    const void* __restrict__ v_cache_v,
     float* __restrict__ attn_out,
-    int pos0, int T)
+    int pos0, int T,
+    const __half* __restrict__ k_scales = nullptr,
+    const __half* __restrict__ v_scales = nullptr)
 {
+    const __half* k_cache = reinterpret_cast<const __half*>(k_cache_v);
+    const __half* v_cache = reinterpret_cast<const __half*>(v_cache_v);
+    const int8_t* k_q8    = reinterpret_cast<const int8_t*>(k_cache_v);
+    const int8_t* v_q8    = reinterpret_cast<const int8_t*>(v_cache_v);
     int qb = blockIdx.x, hq = blockIdx.y, hk = hq >> 3;
     int q0 = qb * 32;
     int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -2512,9 +2543,19 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
         for (int d_half = 0; d_half < 2; ++d_half) {
             int d0 = d_half * 128;
             if (kv0 + kr < max_kv) {
-                const uint4* ks = reinterpret_cast<const uint4*>(k_cache + (size_t(kv0 + kr) * 2 + hk) * 256 + d0 + kc_off);
                 uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
-                kd[0] = ks[0]; kd[1] = ks[1]; kd[2] = ks[2]; kd[3] = ks[3];
+                size_t hidx = size_t(kv0 + kr) * 2 + hk;
+                if constexpr (KV_Q8) {
+                    const int8_t* ks8 = k_q8 + hidx * 256 + d0 + kc_off;
+                    float sc = __half2float(k_scales[hidx * 8 + ((d0 + kc_off) >> 5)]);
+                    kd[0] = wmma_dequant_kv_q8_8(ks8 + 0,  sc);
+                    kd[1] = wmma_dequant_kv_q8_8(ks8 + 8,  sc);
+                    kd[2] = wmma_dequant_kv_q8_8(ks8 + 16, sc);
+                    kd[3] = wmma_dequant_kv_q8_8(ks8 + 24, sc);
+                } else {
+                    const uint4* ks = reinterpret_cast<const uint4*>(k_cache + hidx * 256 + d0 + kc_off);
+                    kd[0] = ks[0]; kd[1] = ks[1]; kd[2] = ks[2]; kd[3] = ks[3];
+                }
             } else {
                 uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
                 kd[0] = {0,0,0,0}; kd[1] = {0,0,0,0}; kd[2] = {0,0,0,0}; kd[3] = {0,0,0,0};
@@ -2576,8 +2617,19 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
             int d0 = d_half * 128;
             // 128 threads load V[kv0..kv0+31, d0..d0+127]: 4 threads/kv row x 32 halfs (4 uint4 coalesced!)
             if (kv0 + kr < max_kv) {
-                const uint4* vs = reinterpret_cast<const uint4*>(v_cache + (size_t(kv0 + kr) * 2 + hk) * 256 + d0 + kc_off);
-                uint4 v0 = vs[0], v1 = vs[1], v2 = vs[2], v3 = vs[3];
+                size_t hidx = size_t(kv0 + kr) * 2 + hk;
+                uint4 v0, v1, v2, v3;
+                if constexpr (KV_Q8) {
+                    const int8_t* vs8 = v_q8 + hidx * 256 + d0 + kc_off;
+                    float sc = __half2float(v_scales[hidx * 8 + ((d0 + kc_off) >> 5)]);
+                    v0 = wmma_dequant_kv_q8_8(vs8 + 0,  sc);
+                    v1 = wmma_dequant_kv_q8_8(vs8 + 8,  sc);
+                    v2 = wmma_dequant_kv_q8_8(vs8 + 16, sc);
+                    v3 = wmma_dequant_kv_q8_8(vs8 + 24, sc);
+                } else {
+                    const uint4* vs = reinterpret_cast<const uint4*>(v_cache + hidx * 256 + d0 + kc_off);
+                    v0 = vs[0]; v1 = vs[1]; v2 = vs[2]; v3 = vs[3];
+                }
                 __half buf[32];
                 *reinterpret_cast<uint4*>(buf + 0)  = v0;
                 *reinterpret_cast<uint4*>(buf + 8)  = v1;
@@ -2631,15 +2683,22 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
 //    keeps Q 100% in VGPRs, overlaps next K load with PV and V load with QK, < 32 KB LDS (2 blocks/CU)!
 //    Grid: dim3(2 * ((T + 3) / 4)), Block: 256 (8 waves)
 // ============================================================================
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
     const float* __restrict__ q_all,
     const float* __restrict__ gate_all,
-    const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache,
+    const void* __restrict__ k_cache_v,
+    const void* __restrict__ v_cache_v,
     const int32_t* __restrict__ top_pools,
     float* __restrict__ attn_out,
-    int pos0, int T)
+    int pos0, int T,
+    const __half* __restrict__ k_scales = nullptr,
+    const __half* __restrict__ v_scales = nullptr)
 {
+    const __half* k_cache = reinterpret_cast<const __half*>(k_cache_v);
+    const __half* v_cache = reinterpret_cast<const __half*>(v_cache_v);
+    const int8_t* k_q8    = reinterpret_cast<const int8_t*>(k_cache_v);
+    const int8_t* v_q8    = reinterpret_cast<const int8_t*>(v_cache_v);
     constexpr uint32_t HT_SIZE = 4096;
     constexpr uint32_t HT_MASK = HT_SIZE - 1;
     constexpr uint32_t MAX_UNION = 2056;
@@ -2823,9 +2882,16 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
             int krow = idx >> 5;       // 0..15
             int d8 = (idx & 31) * 8;   // 0..248 step 8
             int kp = tile_kv_pos(tl, krow);
-            kr[n] = (kp < max_ctx_pos)
-                ? *reinterpret_cast<const uint4*>(k_cache + (size_t(kp) * 2 + hk) * 256 + d8)
-                : make_uint4(0, 0, 0, 0);
+            if (kp < max_ctx_pos) {
+                size_t hidx = size_t(kp) * 2 + hk;
+                if constexpr (KV_Q8) {
+                    kr[n] = wmma_dequant_kv_q8_8(k_q8 + hidx * 256 + d8, __half2float(k_scales[hidx * 8 + (d8 >> 5)]));
+                } else {
+                    kr[n] = *reinterpret_cast<const uint4*>(k_cache + hidx * 256 + d8);
+                }
+            } else {
+                kr[n] = make_uint4(0, 0, 0, 0);
+            }
         }
     };
 
@@ -2842,8 +2908,15 @@ __global__ void __launch_bounds__(256, 2) k_qsa_sparse_flash2_wmma_4q(
     auto load_v = [&](const Tile& tl, uint4 (&vr)[2]) {
         int kp = tile_kv_pos(tl, v_key);
         if (kp < max_ctx_pos) {
-            const uint4* vp = reinterpret_cast<const uint4*>(v_cache + (size_t(kp) * 2 + hk) * 256 + v_slice);
-            vr[0] = vp[0]; vr[1] = vp[1];
+            size_t hidx = size_t(kp) * 2 + hk;
+            if constexpr (KV_Q8) {
+                float sc = __half2float(v_scales[hidx * 8 + (v_slice >> 5)]);
+                vr[0] = wmma_dequant_kv_q8_8(v_q8 + hidx * 256 + v_slice + 0, sc);
+                vr[1] = wmma_dequant_kv_q8_8(v_q8 + hidx * 256 + v_slice + 8, sc);
+            } else {
+                const uint4* vp = reinterpret_cast<const uint4*>(v_cache + hidx * 256 + v_slice);
+                vr[0] = vp[0]; vr[1] = vp[1];
+            }
         } else {
             vr[0] = make_uint4(0, 0, 0, 0); vr[1] = make_uint4(0, 0, 0, 0);
         }

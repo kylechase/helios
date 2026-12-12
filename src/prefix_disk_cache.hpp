@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -46,7 +47,7 @@ struct PrefixDiskCache {
         uint32_t mtp_kv_len;
         uint32_t n_recr_layers;
         uint32_t n_attn_layers;
-        uint32_t reserved;
+        uint32_t kv_quant_mode; // 0 = FP16 KV (backwards-compatible with reserved=0), 1 = Q8_0 KV
         uint64_t model_fp;
         uint64_t token_hash;
         uint64_t payload_bytes;
@@ -58,6 +59,7 @@ struct PrefixDiskCache {
         uint64_t    token_hash = 0;
         uint32_t    n_tokens = 0;
         uint32_t    mtp_kv_len = 0;
+        uint32_t    kv_quant_mode = 0;
         uint64_t    payload_bytes = 0;
         uint64_t    file_bytes = 0;
         uint64_t    last_used = 0;
@@ -69,14 +71,16 @@ struct PrefixDiskCache {
         uint32_t mtp_kv_len = 0;
         uint32_t n_recr_layers = 0;
         uint32_t n_attn_layers = 0;
+        uint32_t kv_quant_mode = 0;
         std::vector<int32_t> tokens;
-        std::vector<uint8_t> payload;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
     };
 
     bool        enabled = false;
     std::string dir;
     uint64_t    max_bytes = 32ULL * 1024ULL * 1024ULL * 1024ULL; // 32 GiB default
     uint64_t    model_fp = 0;
+    uint32_t    active_kv_quant_mode = 0;
 
     mutable std::mutex mu;
     std::vector<Entry> entries;
@@ -155,7 +159,7 @@ struct PrefixDiskCache {
         return true;
     }
 
-    bool init(const std::string& cache_dir, uint64_t budget_bytes, uint64_t fp) {
+    bool init(const std::string& cache_dir, uint64_t budget_bytes, uint64_t fp, uint32_t kv_quant_mode = 0) {
         shutdown();
         if (cache_dir.empty() || budget_bytes == 0) {
             enabled = false;
@@ -173,6 +177,7 @@ struct PrefixDiskCache {
         dir = cache_dir;
         max_bytes = budget_bytes;
         model_fp = fp;
+        active_kv_quant_mode = kv_quant_mode;
 
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -239,7 +244,8 @@ struct PrefixDiskCache {
         if (fd < 0) return false;
         Header hdr{};
         bool ok = pread_all_fd(fd, &hdr, sizeof(hdr), 0);
-        if (!ok || std::memcmp(hdr.magic, kMagic, 8) != 0 || hdr.version != kVersion || hdr.model_fp != model_fp) {
+        if (!ok || std::memcmp(hdr.magic, kMagic, 8) != 0 || hdr.version != kVersion ||
+            hdr.model_fp != model_fp || hdr.kv_quant_mode != active_kv_quant_mode) {
             ::close(fd);
             return false;
         }
@@ -258,6 +264,7 @@ struct PrefixDiskCache {
         out.token_hash = hdr.token_hash;
         out.n_tokens = hdr.n_tokens;
         out.mtp_kv_len = hdr.mtp_kv_len;
+        out.kv_quant_mode = hdr.kv_quant_mode;
         out.payload_bytes = hdr.payload_bytes;
         out.file_bytes = expected_size;
         return true;
@@ -317,11 +324,11 @@ struct PrefixDiskCache {
         return false;
     }
 
-    // Enqueue a checkpoint payload for asynchronous atomic write to NVMe.
-    bool enqueue_save(std::vector<int32_t> tokens, uint32_t mtp_kv_len,
-                      uint32_t n_recr_layers, uint32_t n_attn_layers,
-                      std::vector<uint8_t> payload) {
-        if (!enabled || tokens.empty() || payload.empty()) return false;
+    // Enqueue a checkpoint payload (shared_ptr avoids copying when also stored in Tier-1.5 RAM cache).
+    bool enqueue_save_shared(std::vector<int32_t> tokens, uint32_t mtp_kv_len,
+                             uint32_t n_recr_layers, uint32_t n_attn_layers,
+                             std::shared_ptr<const std::vector<uint8_t>> payload) {
+        if (!enabled || tokens.empty() || !payload || payload->empty()) return false;
         uint64_t th = hash_tokens(tokens);
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -332,7 +339,7 @@ struct PrefixDiskCache {
                 }
             }
         }
-        uint64_t est_bytes = sizeof(Header) + tokens.size() * sizeof(int32_t) + payload.size();
+        uint64_t est_bytes = sizeof(Header) + tokens.size() * sizeof(int32_t) + payload->size();
         if (est_bytes > max_bytes) return false; // single checkpoint exceeds total disk budget
 
         PendingWrite pw;
@@ -340,6 +347,7 @@ struct PrefixDiskCache {
         pw.mtp_kv_len = mtp_kv_len;
         pw.n_recr_layers = n_recr_layers;
         pw.n_attn_layers = n_attn_layers;
+        pw.kv_quant_mode = active_kv_quant_mode;
         pw.tokens = std::move(tokens);
         pw.payload = std::move(payload);
 
@@ -361,6 +369,14 @@ struct PrefixDiskCache {
         }
         wq_cv.notify_one();
         return true;
+    }
+
+    // Backwards-compatible wrapper accepting an owned payload vector.
+    bool enqueue_save(std::vector<int32_t> tokens, uint32_t mtp_kv_len,
+                      uint32_t n_recr_layers, uint32_t n_attn_layers,
+                      std::vector<uint8_t> payload) {
+        return enqueue_save_shared(std::move(tokens), mtp_kv_len, n_recr_layers, n_attn_layers,
+                                   std::make_shared<std::vector<uint8_t>>(std::move(payload)));
     }
 
     std::string stats_json() const {
@@ -437,10 +453,10 @@ private:
         hdr.mtp_kv_len = pw.mtp_kv_len;
         hdr.n_recr_layers = pw.n_recr_layers;
         hdr.n_attn_layers = pw.n_attn_layers;
-        hdr.reserved = 0;
+        hdr.kv_quant_mode = pw.kv_quant_mode;
         hdr.model_fp = model_fp;
         hdr.token_hash = pw.token_hash;
-        hdr.payload_bytes = uint64_t(pw.payload.size());
+        hdr.payload_bytes = uint64_t(pw.payload->size());
         uint64_t fbytes = sizeof(Header) + uint64_t(pw.tokens.size()) * sizeof(int32_t) + hdr.payload_bytes;
 
         {
@@ -452,7 +468,7 @@ private:
         if (fd < 0) return;
         bool ok = write_all_fd(fd, &hdr, sizeof(hdr)) &&
                   write_all_fd(fd, pw.tokens.data(), pw.tokens.size() * sizeof(int32_t)) &&
-                  write_all_fd(fd, pw.payload.data(), pw.payload.size());
+                  write_all_fd(fd, pw.payload->data(), pw.payload->size());
         ::close(fd);
         if (!ok || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
             ::unlink(tmp_path.c_str());
@@ -494,6 +510,177 @@ private:
                 write_queue.pop_front();
             }
             write_one(std::move(pw));
+        }
+    }
+};
+
+// ============================================================================
+// Tier-1.5 In-RAM Multi-Session Prefix Snapshot Cache (PrefixRamCache)
+//
+// Sits between Tier-1 GPU hot slots (2 slots) and Tier-2 NVMe DiskStore.
+// Eliminates Tier-1 thrashing when 3+ concurrent/alternating sessions or system
+// prompts share the server, restoring multi-thousand-token recurrent+KV states
+// from host RAM in a few milliseconds with zero NVMe I/O.
+// Uses the same frontier-preserving LRU eviction policy as PrefixDiskCache.
+// ============================================================================
+struct PrefixRamCache {
+    struct Entry {
+        uint64_t token_hash = 0;
+        uint32_t n_tokens = 0;
+        uint32_t mtp_kv_len = 0;
+        uint32_t kv_quant_mode = 0;
+        uint64_t last_used = 0;
+        std::vector<int32_t> tokens;
+        std::shared_ptr<const std::vector<uint8_t>> payload;
+    };
+
+    bool     enabled = false;
+    uint64_t max_bytes = 1024ULL * 1024ULL * 1024ULL; // 1 GiB default
+    uint32_t active_kv_quant_mode = 0;
+
+    mutable std::mutex mu;
+    std::vector<Entry> entries;
+    uint64_t total_bytes = 0;
+    uint64_t lru_clock = 1;
+
+    uint64_t total_hits = 0;
+    uint64_t total_saves = 0;
+    uint64_t total_evictions = 0;
+    uint64_t total_tokens_restored = 0;
+    double   total_restore_ms = 0.0;
+
+    bool init(uint64_t budget_bytes, uint32_t kv_quant_mode = 0) {
+        std::lock_guard<std::mutex> lk(mu);
+        entries.clear();
+        total_bytes = 0;
+        lru_clock = 1;
+        active_kv_quant_mode = kv_quant_mode;
+        max_bytes = budget_bytes;
+        enabled = (budget_bytes > 0);
+        if (enabled) {
+            fprintf(stderr, "[helios-cache] Tier-1.5 RAM prefix cache ready: budget=%.0f MiB (kv=%s)\n",
+                    max_bytes / (1024.0 * 1024.0), kv_quant_mode ? "q8_0" : "fp16");
+        }
+        return enabled;
+    }
+
+    bool has_exact_prefix(const std::vector<int32_t>& tokens) const {
+        if (!enabled) return false;
+        uint64_t h = PrefixDiskCache::hash_tokens(tokens);
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& e : entries) {
+            if (e.token_hash == h && e.tokens == tokens && e.kv_quant_mode == active_kv_quant_mode) return true;
+        }
+        return false;
+    }
+
+    // Find the longest strict-prefix snapshot in RAM strictly longer than `min_len`.
+    bool find_best_prefix(const std::vector<int32_t>& prompt_ids, size_t min_len, Entry& out_entry) {
+        if (!enabled) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        int best_idx = -1;
+        size_t best_len = min_len;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& e = entries[i];
+            if (e.kv_quant_mode != active_kv_quant_mode) continue;
+            if (e.tokens.size() <= best_len || e.tokens.size() >= prompt_ids.size()) continue;
+            if (std::equal(e.tokens.begin(), e.tokens.end(), prompt_ids.begin())) {
+                best_len = e.tokens.size();
+                best_idx = int(i);
+            }
+        }
+        if (best_idx < 0) return false;
+        entries[size_t(best_idx)].last_used = lru_clock++;
+        out_entry = entries[size_t(best_idx)];
+        return true;
+    }
+
+    void record_restore(uint32_t n_tokens, double ms) {
+        std::lock_guard<std::mutex> lk(mu);
+        total_hits++;
+        total_tokens_restored += n_tokens;
+        total_restore_ms += ms;
+    }
+
+    bool put(std::vector<int32_t> tokens, uint32_t mtp_kv_len,
+             std::shared_ptr<const std::vector<uint8_t>> payload) {
+        if (!enabled || tokens.empty() || !payload || payload->empty()) return false;
+        const uint64_t pbytes = uint64_t(payload->size());
+        if (pbytes > max_bytes) return false;
+        uint64_t th = PrefixDiskCache::hash_tokens(tokens);
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+            if (e.token_hash == th && e.tokens == tokens && e.kv_quant_mode == active_kv_quant_mode) {
+                e.last_used = lru_clock++;
+                return false;
+            }
+        }
+        evict_to_budget_locked(pbytes);
+        Entry e;
+        e.token_hash = th;
+        e.n_tokens = uint32_t(tokens.size());
+        e.mtp_kv_len = mtp_kv_len;
+        e.kv_quant_mode = active_kv_quant_mode;
+        e.last_used = lru_clock++;
+        e.tokens = std::move(tokens);
+        e.payload = std::move(payload);
+        total_bytes += pbytes;
+        total_saves++;
+        entries.push_back(std::move(e));
+        return true;
+    }
+
+    std::string stats_json() const {
+        std::lock_guard<std::mutex> lk(mu);
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+            "{\"enabled\":%s,\"entries\":%zu,\"used_mb\":%.1f,\"budget_mb\":%.1f,"
+            "\"hits\":%llu,\"saves\":%llu,\"evictions\":%llu,"
+            "\"tokens_restored\":%llu,\"restore_ms\":%.1f}",
+            enabled ? "true" : "false",
+            entries.size(),
+            total_bytes / (1024.0 * 1024.0),
+            max_bytes / (1024.0 * 1024.0),
+            (unsigned long long)total_hits,
+            (unsigned long long)total_saves,
+            (unsigned long long)total_evictions,
+            (unsigned long long)total_tokens_restored,
+            total_restore_ms);
+        return buf;
+    }
+
+private:
+    bool is_superseded_locked(size_t idx) const {
+        const auto& a = entries[idx].tokens;
+        for (size_t j = 0; j < entries.size(); ++j) {
+            if (j == idx) continue;
+            const auto& b = entries[j].tokens;
+            if (b.size() > a.size() && std::equal(a.begin(), a.end(), b.begin())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void evict_to_budget_locked(uint64_t incoming_bytes) {
+        while (!entries.empty() && (total_bytes + incoming_bytes > max_bytes)) {
+            int victim = -1;
+            bool victim_superseded = false;
+            uint64_t victim_lru = UINT64_MAX;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                bool sup = is_superseded_locked(i);
+                if (victim < 0 ||
+                    (sup && !victim_superseded) ||
+                    (sup == victim_superseded && entries[i].last_used < victim_lru)) {
+                    victim = int(i);
+                    victim_superseded = sup;
+                    victim_lru = entries[i].last_used;
+                }
+            }
+            if (victim < 0) break;
+            total_bytes -= uint64_t(entries[size_t(victim)].payload->size());
+            entries.erase(entries.begin() + victim);
+            total_evictions++;
         }
     }
 };

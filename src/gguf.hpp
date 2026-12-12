@@ -29,14 +29,15 @@ enum GGMLType : uint32_t {
     GGML_HALO_Q4_0    = 101, // Per-row SoA group-32 symmetric  4-bit: qs[nb*16] + d (__half) [nb] (18 B/32)
     GGML_HALO_Q8_0    = 102, // Per-row SoA lossless group-32 8-bit:   qs[nb*32] + d (__half) [nb] (34 B/32, 16B+ aligned!)
     GGML_HALO_Q4_1_64 = 103, // Per-row SoA group-64 asymmetric 4-bit: qs[nb32*16] + dm(__half2)[nb32/2] (36 B/64 = 4.50 bpw!)
+    GGML_HALO_Q4_0_64 = 104, // Per-row SoA group-64 symmetric  4-bit: qs[nb32*16] + d (__half) [nb32/2] (34 B/64 = 4.25 bpw!)
 };
 
 inline bool ggml_is_halo_q4(uint32_t t) {
-    return t == GGML_HALO_Q4_1 || t == GGML_HALO_Q4_0 || t == GGML_HALO_Q4_1_64;
+    return t == GGML_HALO_Q4_1 || t == GGML_HALO_Q4_0 || t == GGML_HALO_Q4_1_64 || t == GGML_HALO_Q4_0_64;
 }
 
 inline bool ggml_uses_q8_1(uint32_t t) {
-    return t == GGML_Q8_0 || t == GGML_HALO_Q4_1 || t == GGML_HALO_Q4_0 || t == GGML_HALO_Q8_0 || t == GGML_HALO_Q4_1_64;
+    return t == GGML_Q8_0 || t == GGML_HALO_Q4_1 || t == GGML_HALO_Q4_0 || t == GGML_HALO_Q8_0 || t == GGML_HALO_Q4_1_64 || t == GGML_HALO_Q4_0_64;
 }
 
 #pragma pack(push, 1)
@@ -92,6 +93,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_HALO_Q4_0:    return 32;
         case GGML_HALO_Q8_0:    return 32;
         case GGML_HALO_Q4_1_64: return 64;
+        case GGML_HALO_Q4_0_64: return 64;
         case GGML_Q4_K:   return 256;
         case GGML_Q5_K:   return 256;
         case GGML_Q6_K:   return 256;
@@ -111,6 +113,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_HALO_Q4_0:    return 18;
         case GGML_HALO_Q8_0:    return 34;
         case GGML_HALO_Q4_1_64: return 36;
+        case GGML_HALO_Q4_0_64: return 34;
         case GGML_Q4_K:   return sizeof(block_q4_K);
         case GGML_Q5_K:   return sizeof(block_q5_K);
         case GGML_Q6_K:   return sizeof(block_q6_K);

@@ -79,18 +79,21 @@ inline void xmx_dequant_halo_q4_8(
         float2 dm = __half22float2(reinterpret_cast<const __half2*>(row_ptr + sc_off)[k_blk]);
         d = dm.x; m = dm.y;
     } else {
-        d = __half2float(reinterpret_cast<const __half*>(row_ptr + sc_off)[k_blk]);
+        int sb = (QMODE == 3) ? (k_blk >> 1) : k_blk;
+        d = __half2float(reinterpret_cast<const __half*>(row_ptr + sc_off)[sb]);
         m = -8.0f * d;
     }
 
-    dst8[0] = __float2half(float(w0 & 0xFFu)         * d + m);
-    dst8[1] = __float2half(float((w0 >> 8)  & 0xFFu) * d + m);
-    dst8[2] = __float2half(float((w0 >> 16) & 0xFFu) * d + m);
-    dst8[3] = __float2half(float((w0 >> 24) & 0xFFu) * d + m);
-    dst8[4] = __float2half(float(w1 & 0xFFu)         * d + m);
-    dst8[5] = __float2half(float((w1 >> 8)  & 0xFFu) * d + m);
-    dst8[6] = __float2half(float((w1 >> 16) & 0xFFu) * d + m);
-    dst8[7] = __float2half(float((w1 >> 24) & 0xFFu) * d + m);
+    __half2 h01 = __floats2half2_rn(float(w0 & 0xFFu)         * d + m, float((w0 >> 8)  & 0xFFu) * d + m);
+    __half2 h23 = __floats2half2_rn(float((w0 >> 16) & 0xFFu) * d + m, float((w0 >> 24) & 0xFFu) * d + m);
+    __half2 h45 = __floats2half2_rn(float(w1 & 0xFFu)         * d + m, float((w1 >> 8)  & 0xFFu) * d + m);
+    __half2 h67 = __floats2half2_rn(float((w1 >> 16) & 0xFFu) * d + m, float((w1 >> 24) & 0xFFu) * d + m);
+    uint4 out;
+    out.x = sycl::bit_cast<uint32_t>(h01);
+    out.y = sycl::bit_cast<uint32_t>(h23);
+    out.z = sycl::bit_cast<uint32_t>(h45);
+    out.w = sycl::bit_cast<uint32_t>(h67);
+    *reinterpret_cast<uint4*>(dst8) = out;
 }
 
 // ============================================================================
@@ -656,15 +659,36 @@ inline void k_moe_dn_xmx_i8(
 // 2. 100%-Register-Resident Causal Xe3 XMX FlashAttention-2 (Dense QSA Prefill)
 //    - Grid: dim3((T + 31) / 32, 16), Block: 128 (8 subgroups of 16 = 4 Q-groups x 2 D-halves!)
 //    - Each subgroup holds ONLY 8 joint_matrix<8,16> accumulators (128 dims!) 100% in registers!
+inline uint4 xmx_dequant_kv_q8_8(const int8_t* src8, float sc) {
+    uint2 q;
+    std::memcpy(&q, src8, 8);
+    __half2 h[4];
+    h[0] = __floats2half2_rn(float(int8_t(q.x & 0xFFu)) * sc,         float(int8_t((q.x >> 8)  & 0xFFu)) * sc);
+    h[1] = __floats2half2_rn(float(int8_t((q.x >> 16) & 0xFFu)) * sc, float(int8_t((q.x >> 24) & 0xFFu)) * sc);
+    h[2] = __floats2half2_rn(float(int8_t(q.y & 0xFFu)) * sc,         float(int8_t((q.y >> 8)  & 0xFFu)) * sc);
+    h[3] = __floats2half2_rn(float(int8_t((q.y >> 16) & 0xFFu)) * sc, float(int8_t((q.y >> 24) & 0xFFu)) * sc);
+    uint4 out;
+    std::memcpy(&out, h, 16);
+    return out;
+}
+
+// ============================================================================
+// 2. Register-Resident Dense Xe3 XMX FlashAttention-2
 //    - ZERO sO SLM, ZERO sPV SLM, ZERO barriers inside the D-loop!
 //    - Total SLM: sQ(16.5KB) + sK(16.5KB) + sV(16.5KB) + sS(4KB) + sP(2KB) = 55.5 KB!
 // ============================================================================
+template <bool KV_Q8 = false>
 inline void k_qsa_flash2_xmx(
     sycl::queue& q, dim3 grid, dim3 block,
     const float* Q_in, const float* attn_gate,
-    const __half* K_cache, const __half* V_cache,
-    float* O_out, int pos0, int T)
+    const void* K_cache_v, const void* V_cache_v,
+    float* O_out, int pos0, int T,
+    const __half* K_scales = nullptr, const __half* V_scales = nullptr)
 {
+    const __half* K_cache = reinterpret_cast<const __half*>(K_cache_v);
+    const __half* V_cache = reinterpret_cast<const __half*>(V_cache_v);
+    const int8_t* K_q8    = reinterpret_cast<const int8_t*>(K_cache_v);
+    const int8_t* V_q8    = reinterpret_cast<const int8_t*>(V_cache_v);
     sycl_launch_sg16(q, grid, block, [=](sycl::nd_item<3> it) {
         auto sg = it.get_sub_group();
         const int tid   = int(it.get_local_id(2));       // 0..127
@@ -714,9 +738,16 @@ inline void k_qsa_flash2_xmx(
                 int d8 = (idx & 31) << 3;
                 int kp = kv0 + kr;
                 if (kp < kv_limit) {
-                    size_t off = (size_t(kp) * 2 + hkv) * 256 + d8;
-                    *reinterpret_cast<uint4*>(&sK[kr][d8]) = *reinterpret_cast<const uint4*>(K_cache + off);
-                    *reinterpret_cast<uint4*>(&sV[kr][d8]) = *reinterpret_cast<const uint4*>(V_cache + off);
+                    size_t hidx = size_t(kp) * 2 + hkv;
+                    size_t off = hidx * 256 + d8;
+                    if constexpr (KV_Q8) {
+                        int g = d8 >> 5;
+                        *reinterpret_cast<uint4*>(&sK[kr][d8]) = xmx_dequant_kv_q8_8(K_q8 + off, __half2float(K_scales[hidx * 8 + g]));
+                        *reinterpret_cast<uint4*>(&sV[kr][d8]) = xmx_dequant_kv_q8_8(V_q8 + off, __half2float(V_scales[hidx * 8 + g]));
+                    } else {
+                        *reinterpret_cast<uint4*>(&sK[kr][d8]) = *reinterpret_cast<const uint4*>(K_cache + off);
+                        *reinterpret_cast<uint4*>(&sV[kr][d8]) = *reinterpret_cast<const uint4*>(V_cache + off);
+                    }
                 } else {
                     *reinterpret_cast<uint4*>(&sK[kr][d8]) = uint4{0, 0, 0, 0};
                     *reinterpret_cast<uint4*>(&sV[kr][d8]) = uint4{0, 0, 0, 0};
@@ -807,13 +838,19 @@ inline void k_qsa_flash2_xmx(
 //    - Shared sK[16][264] (8.4KB) + sV[16][264] (8.4KB) + sQ[8][264] (4.2KB) + sS_part[4][8][16] (2KB) + sP[8][16] (0.25KB)
 //    - ZERO sO SLM, ZERO final 4-way merge, only 4 accO tiles/sg (4x lower GRF pressure, 4-5 WGs/Xe-core!)
 // ============================================================================
+template <bool KV_Q8 = false>
 inline void k_qsa_sparse_flash2_xmx(
     sycl::queue& q, dim3 grid, dim3 block,
     const float* Q_in, const float* attn_gate,
-    const __half* K_cache, const __half* V_cache,
+    const void* K_cache_v, const void* V_cache_v,
     const int32_t* top_pools,
-    float* O_out, int pos0, int T)
+    float* O_out, int pos0, int T,
+    const __half* K_scales = nullptr, const __half* V_scales = nullptr)
 {
+    const __half* K_cache = reinterpret_cast<const __half*>(K_cache_v);
+    const __half* V_cache = reinterpret_cast<const __half*>(V_cache_v);
+    const int8_t* K_q8    = reinterpret_cast<const int8_t*>(K_cache_v);
+    const int8_t* V_q8    = reinterpret_cast<const int8_t*>(V_cache_v);
     sycl_launch_sg16(q, grid, block, [=](sycl::nd_item<3> it) {
         auto sg = it.get_sub_group();
         const int tid   = int(it.get_local_id(2));       // 0..63
@@ -875,11 +912,21 @@ inline void k_qsa_sparse_flash2_xmx(
                     int kr = sg_id * 4 + sub;
                     int kp = (pid_my >= 0) ? (pid_my * 4 + sub) : -1;
                     if (kp >= 0 && kp <= q_pos) {
-                        size_t base_off = (size_t(kp) * 2 + hkv) * 256;
-                        *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 0);
-                        *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 8);
-                        *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 0);
-                        *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 8);
+                        size_t hidx = size_t(kp) * 2 + hkv;
+                        size_t base_off = hidx * 256;
+                        if constexpr (KV_Q8) {
+                            float ks = __half2float(K_scales[hidx * 8 + (lane >> 1)]);
+                            float vs = __half2float(V_scales[hidx * 8 + (lane >> 1)]);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = xmx_dequant_kv_q8_8(K_q8 + base_off + lane * 16 + 0, ks);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = xmx_dequant_kv_q8_8(K_q8 + base_off + lane * 16 + 8, ks);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = xmx_dequant_kv_q8_8(V_q8 + base_off + lane * 16 + 0, vs);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = xmx_dequant_kv_q8_8(V_q8 + base_off + lane * 16 + 8, vs);
+                        } else {
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 0);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 8);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 0);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 8);
+                        }
                     } else {
                         *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = uint4{0, 0, 0, 0};
                         *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = uint4{0, 0, 0, 0};
@@ -895,11 +942,21 @@ inline void k_qsa_sparse_flash2_xmx(
                 for (int sub = 0; sub < 4; ++sub) {
                     int kr = sg_id * 4 + sub;
                     if (kr < tail_cnt) {
-                        size_t base_off = (size_t(tail_beg + kr) * 2 + hkv) * 256;
-                        *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 0);
-                        *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 8);
-                        *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 0);
-                        *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 8);
+                        size_t hidx = size_t(tail_beg + kr) * 2 + hkv;
+                        size_t base_off = hidx * 256;
+                        if constexpr (KV_Q8) {
+                            float ks = __half2float(K_scales[hidx * 8 + (lane >> 1)]);
+                            float vs = __half2float(V_scales[hidx * 8 + (lane >> 1)]);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = xmx_dequant_kv_q8_8(K_q8 + base_off + lane * 16 + 0, ks);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = xmx_dequant_kv_q8_8(K_q8 + base_off + lane * 16 + 8, ks);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = xmx_dequant_kv_q8_8(V_q8 + base_off + lane * 16 + 0, vs);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = xmx_dequant_kv_q8_8(V_q8 + base_off + lane * 16 + 8, vs);
+                        } else {
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 0);
+                            *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(K_cache + base_off + lane * 16 + 8);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 0]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 0);
+                            *reinterpret_cast<uint4*>(&sV[kr][lane * 16 + 8]) = *reinterpret_cast<const uint4*>(V_cache + base_off + lane * 16 + 8);
+                        }
                     } else {
                         *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 0]) = uint4{0, 0, 0, 0};
                         *reinterpret_cast<uint4*>(&sK[kr][lane * 16 + 8]) = uint4{0, 0, 0, 0};
@@ -972,6 +1029,133 @@ inline void k_qsa_sparse_flash2_xmx(
             });
         }
         (void)sAlpha;
+    });
+}
+
+// ============================================================================
+// 4. Fused Xe3 XMX Hyper-Connection (HC) Up + Sigmoid + Gated Mean Prefill
+//    - 64x128 tile (2x2 register tile/sg, 2x XMX DPAS/load reuse, 16.9 KB union SLM)
+//    - Eliminates 33.5 MB d_y_fp16 DRAM round-trip, w_up FP16 dequant, and
+//      16.8 MB unnecessary FP32 mixed_out writes when !write_f32!
+// ============================================================================
+
+inline void xmx_dequant_halo_q8_8(
+    const uint8_t* row_ptr, int K, int k_blk, int q_half, __half* dst8)
+{
+    const float sc = __half2float(reinterpret_cast<const __half*>(row_ptr + K)[k_blk]);
+    const int8_t* src8 = reinterpret_cast<const int8_t*>(row_ptr) + (k_blk << 5) + (q_half << 3);
+    *reinterpret_cast<uint4*>(dst8) = xmx_dequant_kv_q8_8(src8, sc);
+}
+
+union HcUpSlm {
+    struct {
+        __half sX[64][40];   //  5,120 B
+        __half sW[128][40];  // 10,240 B
+    } m;                     // 15,360 B
+    float sG[32][132];       // 16,896 B (16B-aligned stride for joint_matrix_store)
+};
+
+// Single-Pass Interleaved 4-Stream Fused HC Up + Sigmoid + Gated Mean Xe3 XMX Kernel
+// QMODE: 0=HALO_Q4_0, 1=HALO_Q4_1, 2=HALO_Q4_1_64, 3=HALO_Q4_0_64, 8=HALO_Q8_0
+// Grid: dim3(D / 32, (T + 63) / 64), Block: 256 (16 SIMD16 subgroups, 2x2 register tile!)
+template <int QMODE>
+inline void k_hc_up_gated_mean_xmx(
+    sycl::queue& q, dim3 grid, dim3 block,
+    const uint8_t* W_up, size_t w_rb,
+    const __half* lo_fp16,
+    const __half* xn_fp16,
+    float* mixed_f32,
+    __half* mixed_fp16,
+    int D, int T)
+{
+    sycl_launch_sg16(q, grid, block, [=](sycl::nd_item<3> it) {
+        auto sg = it.get_sub_group();
+        const int tid   = int(it.get_local_id(2));
+        const int sg_id = int(sg.get_group_linear_id());
+        const int sg_m  = sg_id >> 2; // 0..3 -> 16 tokens/sg (64 total)
+        const int sg_n  = sg_id & 3;  // 0..3 -> 32 interleaved rows = 8 hidden cols x 4 streams (128 total)
+        const int bd    = int(it.get_group(2)) * 32;
+        const int bt    = int(it.get_group(1)) * 64;
+
+        constexpr int LD_S = 40;
+        constexpr int G_STRIDE = 132;
+        auto& sh = *sycl::ext::oneapi::group_local_memory_for_overwrite<HcUpSlm>(it.get_group());
+
+        sycl_m::joint_matrix<sycl::sub_group, float, sycl_m::use::accumulator, 8, 16> acc[2][2];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni)
+                sycl_m::joint_matrix_fill(sg, acc[mi][ni], 0.0f);
+
+        const int ld_row  = tid >> 2; // 0..63
+        const int ld_half = tid & 3;  // 0..3
+        const int t0 = bt + ld_row;
+        const __half* x_base = (t0 < T) ? (lo_fp16 + size_t(t0) * 256) : nullptr;
+        const int r0 = ld_row;
+        const int r1 = ld_row + 64;
+        const uint8_t* w_row0 = W_up + size_t((r0 & 3) * D + bd + (r0 >> 2)) * w_rb;
+        const uint8_t* w_row1 = W_up + size_t((r1 & 3) * D + bd + (r1 >> 2)) * w_rb;
+
+        for (int kb = 0; kb < 8; ++kb) { // K = 256 = 8 * 32
+            const int k0 = kb << 5;
+            __half* sx = &sh.m.sX[ld_row][ld_half << 3];
+            if (x_base) *reinterpret_cast<uint4*>(sx) = *reinterpret_cast<const uint4*>(x_base + k0 + (ld_half << 3));
+            else        *reinterpret_cast<uint4*>(sx) = uint4{0, 0, 0, 0};
+
+            if constexpr (QMODE == 8) {
+                xmx_dequant_halo_q8_8(w_row0, 256, kb, ld_half, &sh.m.sW[r0][ld_half << 3]);
+                xmx_dequant_halo_q8_8(w_row1, 256, kb, ld_half, &sh.m.sW[r1][ld_half << 3]);
+            } else {
+                xmx_dequant_halo_q4_8<QMODE>(w_row0, 256, kb, ld_half, &sh.m.sW[r0][ld_half << 3]);
+                xmx_dequant_halo_q4_8<QMODE>(w_row1, 256, kb, ld_half, &sh.m.sW[r1][ld_half << 3]);
+            }
+            sycl::group_barrier(it.get_group());
+
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::a, 8, 16, sycl_m::layout::row_major> mA0, mA1;
+                sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::b, 16, 16, sycl_m::layout::col_major> mB0, mB1;
+                sycl_m::joint_matrix_load(sg, mA0, xmx_local_ptr(&sh.m.sX[sg_m * 16 + 0][kk]),  LD_S);
+                sycl_m::joint_matrix_load(sg, mA1, xmx_local_ptr(&sh.m.sX[sg_m * 16 + 8][kk]),  LD_S);
+                sycl_m::joint_matrix_load(sg, mB0, xmx_local_ptr(&sh.m.sW[sg_n * 32 + 0][kk]),  LD_S);
+                sycl_m::joint_matrix_load(sg, mB1, xmx_local_ptr(&sh.m.sW[sg_n * 32 + 16][kk]), LD_S);
+                sycl_m::joint_matrix_mad(sg, acc[0][0], mA0, mB0, acc[0][0]);
+                sycl_m::joint_matrix_mad(sg, acc[0][1], mA0, mB1, acc[0][1]);
+                sycl_m::joint_matrix_mad(sg, acc[1][0], mA1, mB0, acc[1][0]);
+                sycl_m::joint_matrix_mad(sg, acc[1][1], mA1, mB1, acc[1][1]);
+            }
+            sycl::group_barrier(it.get_group());
+        }
+
+        // Coalesced 2-pass epilogue (32 tokens/pass): 32 consecutive threads = 64B cacheline!
+        const int t_l = tid >> 5; // 0..7
+        const int h   = tid & 31; // 0..31
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            if (mi > 0) sycl::group_barrier(it.get_group());
+            sycl_m::joint_matrix_store(sg, acc[mi][0], xmx_local_ptr(&sh.sG[sg_m * 8][sg_n * 32 + 0]),  G_STRIDE, sycl_m::layout::row_major);
+            sycl_m::joint_matrix_store(sg, acc[mi][1], xmx_local_ptr(&sh.sG[sg_m * 8][sg_n * 32 + 16]), G_STRIDE, sycl_m::layout::row_major);
+            sycl::group_barrier(it.get_group());
+
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int row32 = t_l + p * 8;
+                const int tok = bt + (row32 >> 3) * 16 + mi * 8 + (row32 & 7);
+                if (tok < T) {
+                    const float* g4 = &sh.sG[row32][h * 4];
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        float x = __half2float(xn_fp16[(size_t(tok) * 4 + s) * D + bd + h]);
+                        sum += x / (1.0f + expf(-g4[s]));
+                    }
+                    float out = sum * 0.25f;
+                    if (mixed_f32)  mixed_f32[size_t(tok) * D + bd + h]  = out;
+                    if (mixed_fp16) mixed_fp16[size_t(tok) * D + bd + h] = __float2half(out);
+                }
+            }
+        }
     });
 }
 

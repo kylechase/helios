@@ -1274,10 +1274,43 @@ static void test_prefix_disk_cache_store() {
         assert(!dc.find_best_prefix(qA_old, 0, e)); // superseded ancestor was evicted first!
         assert(dc.stats_json().find("\"enabled\":true") != std::string::npos);
         dc.shutdown();
+
+        // Verify kv_quant_mode isolation: FP16 checkpoints on disk are rejected when opened in Q8_0 mode!
+        halo::PrefixDiskCache dc_q8;
+        assert(dc_q8.init(dir, 16000, fp, 1));
+        assert(dc_q8.entries.empty());
+        dc_q8.shutdown();
+    }
+
+    // Tier-1.5 RAM Prefix Cache: longest-prefix match, frontier-preserving LRU eviction, zero-copy shared_ptr
+    {
+        halo::PrefixRamCache rc;
+        assert(rc.init(12000, 1)); // fits 3 x 4096B = 12288 > 12000 -> fits 2, evicts on 3rd!
+        auto pA1 = std::make_shared<std::vector<uint8_t>>(4000, 0x11);
+        auto pA2 = std::make_shared<std::vector<uint8_t>>(4000, 0x22);
+        auto pB1 = std::make_shared<std::vector<uint8_t>>(4000, 0x33);
+        auto pC1 = std::make_shared<std::vector<uint8_t>>(4000, 0x44);
+        assert(rc.put(sessA_100, 2, pA1));
+        assert(rc.put(sessA_200, 4, pA2));
+        assert(rc.put(sessB_150, 3, pB1));
+        assert(rc.entries.size() == 3);
+        // 4th entry triggers eviction -> MUST evict superseded sessA_100 first!
+        assert(rc.put(sessC_160, 4, pC1));
+        assert(rc.total_evictions == 1);
+        halo::PrefixRamCache::Entry re;
+        std::vector<int32_t> qA = sessA_200; qA.push_back(7);
+        std::vector<int32_t> qB = sessB_150; qB.push_back(7);
+        std::vector<int32_t> qC = sessC_160; qC.push_back(7);
+        std::vector<int32_t> qA_old = sessA_100; qA_old.push_back(99999);
+        assert(rc.find_best_prefix(qA, 0, re) && re.n_tokens == 200 && re.payload == pA2);
+        assert(rc.find_best_prefix(qB, 0, re) && re.n_tokens == 150 && re.payload == pB1);
+        assert(rc.find_best_prefix(qC, 0, re) && re.n_tokens == 160 && re.payload == pC1);
+        assert(!rc.find_best_prefix(qA_old, 0, re));
+        assert(rc.stats_json().find("\"enabled\":true") != std::string::npos);
     }
 
     fs::remove_all(dir, ec);
-    fprintf(stderr, "[PASS] test_prefix_disk_cache_store (async save + restart recovery + mid-prompt fallback + frontier LRU)\n");
+    fprintf(stderr, "[PASS] test_prefix_disk_cache_store (async save + restart recovery + mid-prompt fallback + frontier LRU + Tier-1.5 RAM)\n");
 }
 
 static void test_socket_disconnect_and_cancellation() {
@@ -1346,8 +1379,43 @@ static void test_resume_prompt_lookup_and_adaptive_draft() {
     for (int i = 0; i < 12; ++i) ctrl.observe(3, 0);
     int d_low = ctrl.choose_depth(4, false);
     assert(d_low == 1);
-    fprintf(stderr, "[PASS] test_resume_prompt_lookup_and_adaptive_draft (O(1) 3-gram + resume window + d=%d->%d->%d)\n",
-            d_init, d_high, d_low);
+
+    // Online DraftCostModel calibration: spike rejection, interpolation, and steep-slope adaptation (e.g. Mode 3 NVMe / Panther Lake)
+    halo::DraftCostModel cm;
+    // Cold graph-capture spike on first observation (600ms) followed by warm step (54ms) should self-heal immediately
+    cm.observe_step(false, 2, 600.0f);
+    cm.observe_step(false, 2, 54.0f);
+    // Warm transient stall (>2.2x) should be ignored
+    cm.observe_step(false, 2, 55.0f);
+    cm.observe_step(false, 2, 300.0f);
+    // Observe d=1 as well (45ms -> slope = 9.5ms/draft)
+    for (int i = 0; i < 4; ++i) cm.observe_step(false, 1, 45.0f);
+    float est[5] = {};
+    cm.get_costs(false, est);
+    assert(est[1] > 44.0f && est[1] < 46.0f);
+    assert(est[2] > 53.0f && est[2] < 56.0f);
+    assert(est[3] > 61.0f && est[3] < 66.0f); // linear extrapolation from d=1,2
+    assert(est[4] > est[3] && est[3] > est[2] && est[2] > est[1] && est[1] > est[0]);
+
+    // Steep cost curve (e.g. Mode 3 NVMe where each extra draft costs +25ms) chooses shallower d than flat curve at same p!
+    halo::DraftCostModel cm_flat, cm_steep;
+    for (int i = 0; i < 5; ++i) {
+        cm_flat.observe_step(false, 1, 40.0f);  cm_flat.observe_step(false, 2, 43.0f);
+        cm_flat.observe_step(false, 3, 46.0f);  cm_flat.observe_step(false, 4, 49.0f);
+        cm_steep.observe_step(false, 1, 40.0f); cm_steep.observe_step(false, 2, 65.0f);
+        cm_steep.observe_step(false, 3, 90.0f); cm_steep.observe_step(false, 4, 115.0f);
+    }
+    halo::AdaptiveDraftController c_flat, c_steep;
+    c_flat.set_cost_model(&cm_flat);   c_flat.reset();
+    c_steep.set_cost_model(&cm_steep); c_steep.reset();
+    // Feed identical moderate acceptance (~60%, 1.5 accepted)
+    for (int i = 0; i < 6; ++i) { c_flat.observe(3, 1); c_steep.observe(3, 1); }
+    int d_flat  = c_flat.choose_depth(4, false);
+    int d_steep = c_steep.choose_depth(4, false);
+    assert(d_flat > d_steep && d_steep == 1);
+
+    fprintf(stderr, "[PASS] test_resume_prompt_lookup_and_adaptive_draft (O(1) 3-gram + resume window + d=%d->%d->%d, cal flat=%d steep=%d)\n",
+            d_init, d_high, d_low, d_flat, d_steep);
 }
 
 static void test_sys_boundary_prompt_split() {

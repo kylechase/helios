@@ -81,10 +81,11 @@ inline void k_gemv_halo_q4_4row_t1_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
                 a2 += s2.x * dx * float(d2) + s2.y * xs;
                 a3 += s3.x * dx * float(d3) + s3.y * xs;
             } else {
-                float s0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[b]);
-                float s1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[b]);
-                float s2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[b]);
-                float s3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[b]);
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                float s0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]);
+                float s1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]);
+                float s2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[sb]);
+                float s3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[sb]);
                 a0 += s0 * (dx * float(d0) - 8.0f * xs);
                 a1 += s1 * (dx * float(d1) - 8.0f * xs);
                 a2 += s2 * (dx * float(d2) - 8.0f * xs);
@@ -140,10 +141,11 @@ inline void k_gemv_halo_q4_4row_mt_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
                 d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
                 d2 = s2.x; mq2 = s2.y; d3 = s3.x; mq3 = s3.y;
             } else {
-                d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[b]); mq0 = -8.0f * d0;
-                d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[b]); mq1 = -8.0f * d1;
-                d2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[b]); mq2 = -8.0f * d2;
-                d3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[b]); mq3 = -8.0f * d3;
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]); mq0 = -8.0f * d0;
+                d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]); mq1 = -8.0f * d1;
+                d2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[sb]); mq2 = -8.0f * d2;
+                d3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[sb]); mq3 = -8.0f * d3;
             }
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -207,8 +209,9 @@ inline void k_gemv_halo_q4_2row_mt_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
                 float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
                 d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
             } else {
-                d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[b]); mq0 = -8.0f * d0;
-                d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[b]); mq1 = -8.0f * d1;
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]); mq0 = -8.0f * d0;
+                d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]); mq1 = -8.0f * d1;
             }
             #pragma unroll
             for (int m = 0; m < MT; ++m) if (m < T) {
@@ -282,8 +285,9 @@ inline void k_moe_gate_up_silu_t1_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 
                 ag += sg.x * dx * float(dg) + sg.y * xs;
                 au += su.x * dx * float(du) + su.y * xs;
             } else {
-                float sg = __half2float(reinterpret_cast<const __half*>(rg + SC_OFF)[b]);
-                float su = __half2float(reinterpret_cast<const __half*>(ru + SC_OFF)[b]);
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                float sg = __half2float(reinterpret_cast<const __half*>(rg + SC_OFF)[sb]);
+                float su = __half2float(reinterpret_cast<const __half*>(ru + SC_OFF)[sb]);
                 ag += sg * (dx * float(dg) - 8.0f * xs);
                 au += su * (dx * float(du) - 8.0f * xs);
             }
@@ -352,10 +356,11 @@ inline void k_moe_gate_up_dedup_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _b
                     ag1 += sg1.x * dx * float(pg1) + sg1.y * xs;
                     au1 += su1.x * dx * float(pu1) + su1.y * xs;
                 } else {
-                    float sg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[b]);
-                    float su0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[b]);
-                    float sg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[b]);
-                    float su1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[b]);
+                    int sb = (QMODE == 3) ? (b >> 1) : b;
+                    float sg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]);
+                    float su0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]);
+                    float sg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]);
+                    float su1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]);
                     ag0 += sg0 * (dx * float(pg0) - 8.0f * xs);
                     au0 += su0 * (dx * float(pu0) - 8.0f * xs);
                     ag1 += sg1 * (dx * float(pg1) - 8.0f * xs);
@@ -399,10 +404,11 @@ inline void k_moe_gate_up_dedup_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _b
                 dg0 = sg0.x; mg0 = sg0.y; du0 = su0.x; mu0 = su0.y;
                 dg1 = sg1.x; mg1 = sg1.y; du1 = su1.x; mu1 = su1.y;
             } else {
-                dg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[b]); mg0 = -8.0f * dg0;
-                du0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[b]); mu0 = -8.0f * du0;
-                dg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[b]); mg1 = -8.0f * dg1;
-                du1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[b]); mu1 = -8.0f * du1;
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                dg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]); mg0 = -8.0f * dg0;
+                du0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]); mu0 = -8.0f * du0;
+                dg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]); mg1 = -8.0f * dg1;
+                du1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]); mu1 = -8.0f * du1;
             }
             #pragma unroll
             for (int k = 0; k < MC; ++k) if (k < cnt) {
@@ -473,8 +479,9 @@ inline void k_moe_down_dedup_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                 float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
                 d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
             } else {
-                d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[b]); mq0 = -8.0f * d0;
-                d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[b]); mq1 = -8.0f * d1;
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]); mq0 = -8.0f * d0;
+                d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]); mq1 = -8.0f * d1;
             }
             for (int k = 0; k < cnt; ++k) {
                 int t = toks[k], sl = slots[k];
@@ -542,8 +549,9 @@ inline void k_moe_down_dedup_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                 float2 s1 = __half22float2(reinterpret_cast<const __half2*>(rsh1 + SC_OFF)[sb]);
                 ds0 = s0.x; ms0 = s0.y; ds1 = s1.x; ms1 = s1.y;
             } else {
-                ds0 = __half2float(reinterpret_cast<const __half*>(rsh0 + SC_OFF)[b]); ms0 = -8.0f * ds0;
-                ds1 = __half2float(reinterpret_cast<const __half*>(rsh1 + SC_OFF)[b]); ms1 = -8.0f * ds1;
+                int sb = (t_dsh == GGML_HALO_Q4_0_64) ? (b >> 1) : b;
+                ds0 = __half2float(reinterpret_cast<const __half*>(rsh0 + SC_OFF)[sb]); ms0 = -8.0f * ds0;
+                ds1 = __half2float(reinterpret_cast<const __half*>(rsh1 + SC_OFF)[sb]); ms1 = -8.0f * ds1;
             }
             #pragma unroll
             for (int m = 0; m < MT; ++m) if (m < T) {
