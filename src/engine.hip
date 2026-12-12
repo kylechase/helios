@@ -1813,7 +1813,7 @@ struct Qwen4Engine {
     // Fused combine(prev_out) + norm(next) + hc_mix: ONLY 3 kernels instead of 6!
     void hc_combine_and_mix(float* res_hc, const float* prev_out, const float* w_norm,
                             const WeightRef& w_down_inj, const WeightRef& w_up,
-                            float* mixed_out, bool has_inj, int T, bool defer_res = false)
+                            float* mixed_out, bool has_inj, int T, bool defer_res = false, bool write_f32 = true)
     {
         bool want_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(w_down_inj.type));
         bool want_fp16 = (T > MAX_VERIFY);
@@ -1829,7 +1829,7 @@ struct Qwen4Engine {
         }
         last_q8_src   = want_q8 ? d_xn : nullptr; last_q8_K = hc_dim; last_q8_T = T;
         last_fp16_src = nullptr; last_q8t_src = nullptr;
-        hc_mix_from_xn(w_down_inj, w_up, mixed_out, has_inj, T);
+        hc_mix_from_xn(w_down_inj, w_up, mixed_out, has_inj, T, write_f32);
     }
 
     void prepare_tok_host(const int32_t* tokens, int T, int dst_off = 0,
@@ -2576,11 +2576,21 @@ struct Qwen4Engine {
             // Fused combine(attn_out) + ffn_hc_norm + ffn_hc_mix
             // In prefill (T > MAX_VERIFY), defer res_hc writeback and fuse MoE unpermute+reduce into the FFN combine!
             bool defer_hc = (T > MAX_VERIFY && n_embd == 2048 && hc == 4);
-            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc);
+            bool ffn_x_fp16_only = (T > MAX_VERIFY && active_lora_idx < 0 && !moe_offload_enabled &&
+                                    n_embd == 2048 && hc == 4 && hc_lr == 256 &&
+                                    (L.hc_ffn_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(L.hc_ffn_up.type)) &&
+                                    ggml_is_halo_q4(L.ffn_gate_exps.type) &&
+                                    L.ffn_up_exps.type == L.ffn_gate_exps.type &&
+                                    L.ffn_down_exps.type == L.ffn_gate_exps.type);
+            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc, !ffn_x_fp16_only);
             prof_hc += sync_ms(tp);
 
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, T);
-            k_moe_top8_softmax<<<T, 256, 0, stream>>>(d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+            if (ffn_x_fp16_only) {
+                k_moe_top8_softmax<__half><<<T, 256, 0, stream>>>(d_rtr_logits, d_x_fp16, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+            } else {
+                k_moe_top8_softmax<float><<<T, 256, 0, stream>>>(d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+            }
             prof_moe_rtr += sync_ms(tp);
 
             if (T <= MAX_VERIFY) run_moe_decode(L, T, tp, il);

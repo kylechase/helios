@@ -3615,8 +3615,9 @@ __global__ void k_qsa_attn_and_gate(
 // MoE Router + Decode (fast coalesced Q4_K/Q5_K + sudot4 Q8_0!) + Prefill hipBLASLt
 // ============================================================================
 // Parallel warp-reduce Top-8 Softmax Router (256 threads in parallel, ~30x faster than serial lane-0 loop!)
+template<typename XT = float>
 __global__ void k_moe_top8_softmax(
-    const float* __restrict__ logits, const float* __restrict__ X,
+    const float* __restrict__ logits, const XT* __restrict__ X,
     const float* __restrict__ W_sh_gate, int32_t* __restrict__ top_idx,
     float* __restrict__ top_w, float* __restrict__ sh_gate_out)
 {
@@ -3640,9 +3641,12 @@ __global__ void k_moe_top8_softmax(
     float prob = ex * rbuf[0];
 
     // Shared expert sigmoid gate dot product in parallel
-    const float* x = X + size_t(t) * 2048;
+    const XT* x = X + size_t(t) * 2048;
     float sdot = 0.0f;
-    for (int k = e; k < 2048; k += 256) sdot += W_sh_gate[k] * x[k];
+    for (int k = e; k < 2048; k += 256) {
+        if constexpr (std::is_same_v<XT, __half>) sdot += W_sh_gate[k] * __half2float(x[k]);
+        else                                      sdot += W_sh_gate[k] * x[k];
+    }
     sdot = warp_sum32(sdot);
     if (lane == 0) rbuf[wave] = sdot;
     __syncthreads();

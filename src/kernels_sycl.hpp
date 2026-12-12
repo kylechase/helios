@@ -3855,8 +3855,9 @@ inline void k_qsa_attn_and_gate(sycl::queue& _q, dim3 _grid, dim3 _block,
 // MoE Router + Decode (fast coalesced Q4_K/Q5_K + sudot4 Q8_0!) + Prefill hipBLASLt
 // ============================================================================
 // Parallel warp-reduce Top-8 Softmax Router (256 threads in parallel, ~30x faster than serial lane-0 loop!)
+template<typename XT = float>
 inline void k_moe_top8_softmax(sycl::queue& _q, dim3 _grid, dim3 _block, 
-    const float*  logits, const float*  X,
+    const float*  logits, const XT*  X,
     const float*  W_sh_gate, int32_t*  top_idx,
     float*  top_w, float*  sh_gate_out) {
     sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
@@ -3884,9 +3885,12 @@ inline void k_moe_top8_softmax(sycl::queue& _q, dim3 _grid, dim3 _block,
     float prob = ex * rbuf[0];
 
     // Shared expert sigmoid gate dot product in parallel
-    const float* x = X + size_t(t) * 2048;
+    const XT* x = X + size_t(t) * 2048;
     float sdot = 0.0f;
-    for (int k = e; k < 2048; k += 256) sdot += W_sh_gate[k] * x[k];
+    for (int k = e; k < 2048; k += 256) {
+        if constexpr (std::is_same_v<XT, __half>) sdot += W_sh_gate[k] * __half2float(x[k]);
+        else                                      sdot += W_sh_gate[k] * x[k];
+    }
     sdot = warp_sum32(sdot);
     if (lane == 0) rbuf[wave] = sdot;
     __syncthreads();
@@ -6342,6 +6346,238 @@ inline void k_gdn_prefill_fused_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
         for (int i = 0; i < K_VEC; ++i) st4[vec0 + i] = s[rr][i];
     }
 
+    });
+}
+
+// ============================================================================
+// Native SIMD16 Register-Resident GDN Prefill Kernel (Block=512 = 32 SIMD16 sg!)
+// 4x less GRF pressure (32 state floats/lane = 64 GRFs vs 256 GRFs in SIMD32!)
+// + 4x more HW threads/workgroup + zero extra DRAM traffic + bit-exact FP32!
+// ============================================================================
+template<bool Z_IS_FP16 = false>
+inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
+    const float*  qkv_conv, // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
+    const void*   qkvz_raw, // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
+    const float*  ba,       // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
+    const float*  ssm_a,    // [32]
+    const float*  ssm_dt,   // [32]
+    const float*  ssm_norm, // [128]
+    StateSlot*    slot,
+    __half*       out_fp16, // [T, 4096] direct FP16 output for ssm_out!
+    int T, float eps) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> it) {
+        auto sg = it.get_sub_group();
+        constexpr int D = 128;
+        constexpr int K_VEC = 8;
+        constexpr int K_LANES = 4;
+        constexpr int K_W = 4;
+        constexpr int K_AHEAD = 3;
+        constexpr float Q_SCALE = 0.08838834764831845f; // 1/sqrt(128)
+
+        const int hv        = int(it.get_group(2));    // 0..31
+        const int hk        = hv & 15;
+        const int tid       = int(it.get_local_id(2)); // 0..511
+        const int sg_id     = tid >> 4;                // 0..31
+        const int lane      = tid & 15;                // 0..15
+        const int segment   = lane & 3;                // 0..3
+        const int row_group = lane >> 2;               // 0..3
+        const int row       = sg_id * 4 + row_group;   // 0..127 (1 state row/lane!)
+        const int vec0      = segment * K_VEC;         // 0, 8, 16, 24
+        const int last      = T - 1;
+        const int n_windows = (T + K_W - 1) / K_W;
+
+        auto& s_qk   = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][2][K_W][D / 4]>(it.get_group()); //  8,192 B
+        auto& s_v    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][K_W][D / 4]>(it.get_group());    //  4,096 B
+        auto& s_misc = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][5]>(it.get_group());         //    160 B
+        auto& s_o    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][D]>(it.get_group());         //  4,096 B
+        auto& s_z    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[3][K_W][D / 4]>(it.get_group());    //  6,144 B -> 22.7 KB
+
+        float* S_gmem = slot->cur + size_t(hv) * (D * D);
+        float4 s[K_VEC];
+        {
+            const float4* st4 = reinterpret_cast<const float4*>(S_gmem + size_t(row) * D);
+            #pragma unroll
+            for (int i = 0; i < K_VEC; ++i) s[i] = st4[vec0 + i];
+        }
+
+        const bool qk_sg    = (sg_id < 4);
+        const bool vz_sg    = (sg_id >= 4 && sg_id < 8);
+        const int  load_tok = sg_id & 3;
+        const float* src0   = qkv_conv + (qk_sg ? (hk * D) : (4096 + hv * D)) + lane * 4;
+        const float* k_src  = qkv_conv + 2048 + hk * D + lane * 4;
+        const float* z_f32  = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+        const __half* z_f16 = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
+        const float* gate_src = ba + hv + ((lane & 1) == 0 ? 32 : 0);
+        const float a_h  = ssm_a[hv];
+        const float dt_h = ssm_dt[hv];
+        const int qk_slot0 = ((lane & 7) * K_LANES) + (lane >> 3);
+        const int qk_slot1 = qk_slot0 + 2;
+
+        struct Win { float4 a0, a1, b0, b1; float gate; };
+        Win r0, r1, r2;
+
+        auto load_win = [&](int w, Win& r) {
+            if (!qk_sg && !vz_sg) return;
+            const size_t t = size_t(min(w * K_W + load_tok, last));
+            r.a0 = *reinterpret_cast<const float4*>(src0 + t * 8192);
+            r.a1 = *reinterpret_cast<const float4*>(src0 + t * 8192 + 64);
+            if (qk_sg) {
+                r.b0 = *reinterpret_cast<const float4*>(k_src + t * 8192);
+                r.b1 = *reinterpret_cast<const float4*>(k_src + t * 8192 + 64);
+            } else if constexpr (Z_IS_FP16) {
+                uint2 zu0 = *reinterpret_cast<const uint2*>(z_f16 + t * 12288);
+                uint2 zu1 = *reinterpret_cast<const uint2*>(z_f16 + t * 12288 + 64);
+                __half2 h01, h23, h45, h67;
+                memcpy(&h01, &zu0.x, 4); memcpy(&h23, &zu0.y, 4);
+                memcpy(&h45, &zu1.x, 4); memcpy(&h67, &zu1.y, 4);
+                float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+                float2 f45 = __half22float2(h45), f67 = __half22float2(h67);
+                r.b0 = make_float4(f01.x, f01.y, f23.x, f23.y);
+                r.b1 = make_float4(f45.x, f45.y, f67.x, f67.y);
+                r.gate = gate_src[t * 64];
+            } else {
+                r.b0 = *reinterpret_cast<const float4*>(z_f32 + t * 12288);
+                r.b1 = *reinterpret_cast<const float4*>(z_f32 + t * 12288 + 64);
+                r.gate = gate_src[t * 64];
+            }
+        };
+
+        auto commit_win = [&](const Win& r, int lds, int zslot) {
+            if (qk_sg) {
+                const float4 q0 = r.a0, q1 = r.a1, k0 = r.b0, k1 = r.b1;
+                s_qk[lds][0][load_tok][qk_slot0] = q0;
+                s_qk[lds][0][load_tok][qk_slot1] = q1;
+                s_qk[lds][1][load_tok][qk_slot0] = k0;
+                s_qk[lds][1][load_tok][qk_slot1] = k1;
+                float qs = q0.x*q0.x + q0.y*q0.y + q0.z*q0.z + q0.w*q0.w
+                         + q1.x*q1.x + q1.y*q1.y + q1.z*q1.z + q1.w*q1.w;
+                float ks = k0.x*k0.x + k0.y*k0.y + k0.z*k0.z + k0.w*k0.w
+                         + k1.x*k1.x + k1.y*k1.y + k1.z*k1.z + k1.w*k1.w;
+                float kq = k0.x*q0.x + k0.y*q0.y + k0.z*q0.z + k0.w*q0.w
+                         + k1.x*q1.x + k1.y*q1.y + k1.z*q1.z + k1.w*q1.w;
+                qs = sycl::reduce_over_group(sg, qs, sycl::plus<float>());
+                ks = sycl::reduce_over_group(sg, ks, sycl::plus<float>());
+                kq = sycl::reduce_over_group(sg, kq, sycl::plus<float>());
+                if (lane == 0) {
+                    s_misc[lds][load_tok][0] = rsqrtf(fmaxf(ks, eps * eps));
+                    s_misc[lds][load_tok][1] = rsqrtf(fmaxf(qs, eps * eps)) * Q_SCALE;
+                    s_misc[lds][load_tok][2] = kq;
+                }
+            } else if (vz_sg) {
+                s_v[lds][load_tok][lane]        = r.a0;
+                s_v[lds][load_tok][lane + 16]   = r.a1;
+                s_z[zslot][load_tok][lane]      = r.b0;
+                s_z[zslot][load_tok][lane + 16] = r.b1;
+                if (lane == 0) {
+                    const float ar = r.gate + dt_h;
+                    const float sp = (ar > 20.0f) ? ar : log1pf(expf(ar));
+                    s_misc[lds][load_tok][3] = expf(sp * a_h);
+                } else if (lane == 1) {
+                    s_misc[lds][load_tok][4] = 1.0f / (1.0f + expf(-r.gate));
+                }
+            }
+        };
+
+        auto run_epilogue = [&](int w, int zslot) {
+            const int t = w * K_W + load_tok;
+            if (t >= T) return;
+            const float* zrow = reinterpret_cast<const float*>(s_z[zslot][load_tok]);
+            float v[8], zv[8];
+            float ss = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = r * 16 + lane;
+                v[r]  = s_o[w & 1][load_tok][idx];
+                zv[r] = zrow[idx];
+                ss = __builtin_fmaf(v[r], v[r], ss);
+            }
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+            __half* dst = out_fp16 + size_t(t) * 4096 + hv * 128;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int idx = r * 16 + lane;
+                const float val = (v[r] * inv * ssm_norm[idx]) / (1.0f + expf(-zv[r]));
+                dst[idx] = __float2half_rn(val);
+            }
+        };
+
+        load_win(0, r0);
+        load_win(1, r1);
+        load_win(2, r2);
+        commit_win(r0, 0, 0);
+        sycl::group_barrier(it.get_group());
+
+        const bool is_epi = (sg_id >= 8 && sg_id < 16);
+        const int epi_grp = (sg_id - 8) >> 2; // 0 for sg 8..11, 1 for sg 12..15
+
+        auto run_window = [&](int w, int k_slot, Win& cur, const Win& nxt) {
+            if (w >= n_windows) return;
+            const int lds = w & 1;
+            load_win(w + K_AHEAD, cur);
+            const int t_end = min(K_W, T - w * K_W);
+            for (int tl = 0; tl < t_end; ++tl) {
+                const float4* q4 = s_qk[lds][0][tl];
+                const float4* k4 = s_qk[lds][1][tl];
+                const float decay = s_misc[lds][tl][3];
+                float u = 0.0f, p = 0.0f;
+                float4 kc[K_VEC];
+                #pragma unroll
+                for (int i = 0; i < K_VEC; ++i) {
+                    const float4 qv = q4[i * K_LANES + segment];
+                    kc[i]           = k4[i * K_LANES + segment];
+                    s[i].x *= decay; s[i].y *= decay; s[i].z *= decay; s[i].w *= decay;
+                    if (i == 0) {
+                        u = s[i].x * kc[i].x;
+                        p = s[i].x * qv.x;
+                    } else {
+                        u = __builtin_fmaf(s[i].x, kc[i].x, u);
+                        p = __builtin_fmaf(s[i].x, qv.x,    p);
+                    }
+                    u = __builtin_fmaf(s[i].y, kc[i].y, u);
+                    p = __builtin_fmaf(s[i].y, qv.y,    p);
+                    u = __builtin_fmaf(s[i].z, kc[i].z, u);
+                    p = __builtin_fmaf(s[i].z, qv.z,    p);
+                    u = __builtin_fmaf(s[i].w, kc[i].w, u);
+                    p = __builtin_fmaf(s[i].w, qv.w,    p);
+                }
+                u += sycl::permute_group_by_xor(sg, u, 1u);
+                u += sycl::permute_group_by_xor(sg, u, 2u);
+                p += sycl::permute_group_by_xor(sg, p, 1u);
+                p += sycl::permute_group_by_xor(sg, p, 2u);
+
+                const float inv_k = s_misc[lds][tl][0];
+                const float q_sc  = s_misc[lds][tl][1];
+                const float kq    = s_misc[lds][tl][2];
+                const float beta  = s_misc[lds][tl][4];
+                const float vv    = reinterpret_cast<const float*>(s_v[lds][tl])[row];
+                const float delta = __builtin_fmaf(-u, inv_k, vv) * beta;
+                const float upd   = delta * inv_k;
+                if (segment == 0) s_o[lds][tl][row] = __builtin_fmaf(kq, upd, p) * q_sc;
+                #pragma unroll
+                for (int i = 0; i < K_VEC; ++i) {
+                    s[i].x = __builtin_fmaf(upd, kc[i].x, s[i].x);
+                    s[i].y = __builtin_fmaf(upd, kc[i].y, s[i].y);
+                    s[i].z = __builtin_fmaf(upd, kc[i].z, s[i].z);
+                    s[i].w = __builtin_fmaf(upd, kc[i].w, s[i].w);
+                }
+            }
+            if (w + 1 < n_windows) commit_win(nxt, lds ^ 1, (k_slot + 1) % 3);
+            sycl::group_barrier(it.get_group());
+            if (is_epi && epi_grp == lds) run_epilogue(w, k_slot);
+        };
+
+        for (int w = 0; w < n_windows; w += K_AHEAD) {
+            run_window(w,     0, r0, r1);
+            run_window(w + 1, 1, r1, r2);
+            run_window(w + 2, 2, r2, r0);
+        }
+
+        {
+            float4* st4 = reinterpret_cast<float4*>(S_gmem + size_t(row) * D);
+            #pragma unroll
+            for (int i = 0; i < K_VEC; ++i) st4[vec0 + i] = s[i];
+        }
     });
 }
 

@@ -164,7 +164,7 @@ inline void k_moe_scatter_pairs_xmx(
     });
 }
 
-// Fused MoE Gate + Up + SiLU*Up Xe3 XMX Kernel (HALO_Q4, K=2048, N=512, 128x64 tile)
+// Fused MoE Gate + Up + SiLU*Up Xe3 XMX Kernel (HALO_Q4, K=2048, N=512, 128x64 tile + empty-row XMX skip!)
 // Grid: dim3(512 / 64, max_tasks), Block: 256 (16 subgroups of 16 -> 4 M-warps x 4 N-warps, 32x16/sg!)
 template <int QMODE>
 inline void k_moe_gu_pair_xmx(
@@ -190,6 +190,8 @@ inline void k_moe_gu_pair_xmx(
         const int sg_m  = sg_id >> 2; // 0..3 -> 32 rows each (128 total)
         const int sg_n  = sg_id & 3;  // 0..3 -> 16 cols each (64 total)
         const int n0    = int(it.get_group(2)) * 64;
+        const int m_base = sg_m * 32;
+        const bool active_m = (m_base < cnt);
 
         constexpr int LD_S = 40; // Bank-conflict-free stride (80 bytes, 16B-aligned)
         // Total SLM: sX(10KB) + sWg(5KB) + sWu(5KB) + sTok(0.5KB) = 20.5 KB!
@@ -232,17 +234,20 @@ inline void k_moe_gu_pair_xmx(
             xmx_dequant_halo_q4_8<QMODE>(wu_row, 2048, kb, ld_half, &sWu[ld_row][ld_half << 3]);
             sycl::group_barrier(it.get_group());
 
-            #pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::b, 16, 16, sycl_m::layout::col_major> mBg, mBu;
-                sycl_m::joint_matrix_load(sg, mBg, xmx_local_ptr(&sWg[sg_n * 16][kk]), LD_S);
-                sycl_m::joint_matrix_load(sg, mBu, xmx_local_ptr(&sWu[sg_n * 16][kk]), LD_S);
+            if (active_m) {
                 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::a, 8, 16, sycl_m::layout::row_major> mA;
-                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sX[sg_m * 32 + mi * 8][kk]), LD_S);
-                    sycl_m::joint_matrix_mad(sg, ag[mi], mA, mBg, ag[mi]);
-                    sycl_m::joint_matrix_mad(sg, au[mi], mA, mBu, au[mi]);
+                for (int kk = 0; kk < 32; kk += 16) {
+                    sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::b, 16, 16, sycl_m::layout::col_major> mBg, mBu;
+                    sycl_m::joint_matrix_load(sg, mBg, xmx_local_ptr(&sWg[sg_n * 16][kk]), LD_S);
+                    sycl_m::joint_matrix_load(sg, mBu, xmx_local_ptr(&sWu[sg_n * 16][kk]), LD_S);
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        if (m_base + mi * 8 >= cnt) break;
+                        sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::a, 8, 16, sycl_m::layout::row_major> mA;
+                        sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sX[m_base + mi * 8][kk]), LD_S);
+                        sycl_m::joint_matrix_mad(sg, ag[mi], mA, mBg, ag[mi]);
+                        sycl_m::joint_matrix_mad(sg, au[mi], mA, mBu, au[mi]);
+                    }
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -251,7 +256,7 @@ inline void k_moe_gu_pair_xmx(
         // Zero-SLM register-only epilogue: SiLU(g)*u directly in joint_matrix registers -> store to global FP16!
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
-            const int r_base = sg_m * 32 + mi * 8;
+            const int r_base = m_base + mi * 8;
             if (r_base >= cnt) break;
             xmx_apply_coord2(sg, ag[mi], au[mi], [&](float& g, float& u, size_t r, size_t c) {
                 int rr = r_base + int(r);
@@ -264,8 +269,8 @@ inline void k_moe_gu_pair_xmx(
     });
 }
 
-// Fused MoE Down Xe3 XMX Kernel (HALO_Q4, K=512, N=2048, 128x128 4x2 tile, 20 KB SLM!)
-// Halves inter_pad_fp16 reads and doubles mA register reuse vs 128x64!
+// Fused MoE Down Xe3 XMX Kernel (HALO_Q4, K=512, N=2048, 128x128 4x2 tile, 20 KB SLM + empty-row XMX skip!)
+// Halves inter_pad_fp16 reads, reads expert weights ONCE (128-pair tasks), and skips XMX on zero-padded rows!
 // Grid: dim3(2048 / 128, max_tasks), Block: 256 (16 subgroups of 16 -> 32x32/sg!)
 template <int QMODE>
 inline void k_moe_dn_xmx(
@@ -289,6 +294,8 @@ inline void k_moe_dn_xmx(
         const int sg_m  = sg_id >> 2; // 0..3 -> 32 rows each (128 total)
         const int sg_n  = sg_id & 3;  // 0..3 -> 32 cols each (128 total)
         const int n0    = int(it.get_group(2)) * 128;
+        const int m_base = sg_m * 32;
+        const bool active_m = (m_base < cnt);
 
         constexpr int LD_S = 40;
         // Total SLM: sX(10KB) + sW(10KB) = 20 KB!
@@ -322,17 +329,20 @@ inline void k_moe_dn_xmx(
             xmx_dequant_halo_q4_8<QMODE>(w_row1, 512, kb, ld_half, &sW[ld_row + 64][ld_half << 3]);
             sycl::group_barrier(it.get_group());
 
-            #pragma unroll
-            for (int kk = 0; kk < 32; kk += 16) {
-                sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::b, 16, 16, sycl_m::layout::col_major> mB0, mB1;
-                sycl_m::joint_matrix_load(sg, mB0, xmx_local_ptr(&sW[sg_n * 32 + 0][kk]),  LD_S);
-                sycl_m::joint_matrix_load(sg, mB1, xmx_local_ptr(&sW[sg_n * 32 + 16][kk]), LD_S);
+            if (active_m) {
                 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi) {
-                    sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::a, 8, 16, sycl_m::layout::row_major> mA;
-                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sX[sg_m * 32 + mi * 8][kk]), LD_S);
-                    sycl_m::joint_matrix_mad(sg, acc0[mi], mA, mB0, acc0[mi]);
-                    sycl_m::joint_matrix_mad(sg, acc1[mi], mA, mB1, acc1[mi]);
+                for (int kk = 0; kk < 32; kk += 16) {
+                    sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::b, 16, 16, sycl_m::layout::col_major> mB0, mB1;
+                    sycl_m::joint_matrix_load(sg, mB0, xmx_local_ptr(&sW[sg_n * 32 + 0][kk]),  LD_S);
+                    sycl_m::joint_matrix_load(sg, mB1, xmx_local_ptr(&sW[sg_n * 32 + 16][kk]), LD_S);
+                    #pragma unroll
+                    for (int mi = 0; mi < 4; ++mi) {
+                        if (m_base + mi * 8 >= cnt) break;
+                        sycl_m::joint_matrix<sycl::sub_group, __half, sycl_m::use::a, 8, 16, sycl_m::layout::row_major> mA;
+                        sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sX[m_base + mi * 8][kk]), LD_S);
+                        sycl_m::joint_matrix_mad(sg, acc0[mi], mA, mB0, acc0[mi]);
+                        sycl_m::joint_matrix_mad(sg, acc1[mi], mA, mB1, acc1[mi]);
+                    }
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -341,7 +351,7 @@ inline void k_moe_dn_xmx(
         // Zero-SLM register-only store directly to global down_pad_fp16!
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
-            const int r_base = sg_m * 32 + mi * 8;
+            const int r_base = m_base + mi * 8;
             if (r_base >= cnt) break;
             xmx_apply_coord(sg, acc0[mi], [&](float& v, size_t r, size_t c) {
                 int rr = r_base + int(r);
