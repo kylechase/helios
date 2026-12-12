@@ -2053,7 +2053,7 @@ struct Qwen4Engine {
                         return;
                     }
                 }
-                k_moe_dn_xmx<QM>(q, dim3(2048 / 64, max_tasks), dim3(256),
+                k_moe_dn_xmx<QM>(q, dim3(2048 / 128, max_tasks), dim3(256),
                     L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
                     d_inter_pad_fp16, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
             };

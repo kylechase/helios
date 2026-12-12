@@ -2510,17 +2510,26 @@ inline void k_gdn_conv_state_save(sycl::queue& _q, dim3 _grid, dim3 _block, cons
     });
 }
 
-// 100% COALESCED 16-VGPR GDN Recurrence: dim3(32, 8), block=128 (4 waves)!
-// Thread i (0..127) owns column i across 16 consecutive rows -> contiguous 512B bursts, 2 barriers/tok!
+// 100% COALESCED 16-VGPR Native SIMD16 GDN Recurrence: dim3(32, 8), block=128 (8 SIMD16 subgroups)!
+// Native Xe3 SIMD16 width halves GRF pressure & cuts 32x subgroup reductions/tok from 5 stages to 4!
 inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block, 
     const float*  qkv_conv, const float*  beta_in,
     const float*  gate_in, const StateSlot*  slot,
     bool save_snaps, float*  out_all, int T) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
 
+    auto sg = _it.get_sub_group();
+    auto sum16 = [&](float v) -> float {
+        v += sycl::permute_group_by_xor(sg, v, 8u);
+        v += sycl::permute_group_by_xor(sg, v, 4u);
+        v += sycl::permute_group_by_xor(sg, v, 2u);
+        v += sycl::permute_group_by_xor(sg, v, 1u);
+        return v;
+    };
+
     int hv = blockIdx.x, blk_r = blockIdx.y, hk = hv & 15;
-    int i = threadIdx.x, wave = i >> 5, lane = i & 31;
+    int i = threadIdx.x, wave = i >> 4, lane = i & 15;
     int j0 = blk_r * 16;
     float* S_base = slot->cur + size_t(hv * 128 + j0) * 128;
 
@@ -2528,8 +2537,8 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
     #pragma unroll
     for (int r = 0; r < 16; ++r) s_reg[r] = S_base[size_t(r) * 128 + i];
 
-    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][4]>(_it.get_group());
-    auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][4]>(_it.get_group());
+    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][8]>(_it.get_group());
+    auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][8]>(_it.get_group());
     auto& s_v = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
     const float q_scale = 0.08838834764831845f;
 
@@ -2544,24 +2553,26 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             s_reg[r] *= decay;
-            float p = warp_sum32(s_reg[r] * k_i);
+            float p = sum16(s_reg[r] * k_i);
             if (lane == 0) smem_k[r][wave] = p;
         }
         __syncthreads();
 
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            float dot_k = smem_k[r][0] + smem_k[r][1] + smem_k[r][2] + smem_k[r][3];
+            float dot_k = (smem_k[r][0] + smem_k[r][1]) + (smem_k[r][2] + smem_k[r][3])
+                        + (smem_k[r][4] + smem_k[r][5]) + (smem_k[r][6] + smem_k[r][7]);
             float delta = (s_v[r] - dot_k) * beta;
             s_reg[r] += k_i * delta;
-            float po = warp_sum32(s_reg[r] * q_i);
+            float po = sum16(s_reg[r] * q_i);
             if (lane == 0) smem_o[r][wave] = po;
         }
         __syncthreads();
 
         if (i < 16) {
-            out_all[size_t(t) * 4096 + hv * 128 + j0 + i] =
-                (smem_o[i][0] + smem_o[i][1] + smem_o[i][2] + smem_o[i][3]) * q_scale;
+            float tot_o = (smem_o[i][0] + smem_o[i][1]) + (smem_o[i][2] + smem_o[i][3])
+                        + (smem_o[i][4] + smem_o[i][5]) + (smem_o[i][6] + smem_o[i][7]);
+            out_all[size_t(t) * 4096 + hv * 128 + j0 + i] = tot_o * q_scale;
         }
         if (save_snaps && (t == 0 || t == T - 1)) {
             float* snap_base = slot->snap[(t == 0) ? 0 : 1] + size_t(hv * 128 + j0) * 128;
@@ -2578,17 +2589,26 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
     });
 }
 
-// Batched 30-layer exact FP32 GDN middle-step replay from snap[0] -> cur (1 <= acc_idx <= T-2).
-// Grid: dim3(32, 8, 30), Block: 128. Only invoked on partial middle acceptance (~15-22% of d>=2 steps).
+// Batched 30-layer exact FP32 Native SIMD16 GDN middle-step replay from snap[0] -> cur (1 <= acc_idx <= T-2).
+// Grid: dim3(32, 8, 30), Block: 128 (8 SIMD16 subgroups).
 inline void k_gdn_replay_mid(sycl::queue& _q, dim3 _grid, dim3 _block,
     const float* qkv_all, const float* beta_all,
     const float* gate_all, const StateSlot* ssm_slots,
     int acc_idx, int max_snap) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
 
+    auto sg = _it.get_sub_group();
+    auto sum16 = [&](float v) -> float {
+        v += sycl::permute_group_by_xor(sg, v, 8u);
+        v += sycl::permute_group_by_xor(sg, v, 4u);
+        v += sycl::permute_group_by_xor(sg, v, 2u);
+        v += sycl::permute_group_by_xor(sg, v, 1u);
+        return v;
+    };
+
     int hv = blockIdx.x, blk_r = blockIdx.y, gi = blockIdx.z, hk = hv & 15;
-    int i = threadIdx.x, wave = i >> 5, lane = i & 31;
+    int i = threadIdx.x, wave = i >> 4, lane = i & 15;
     int j0 = blk_r * 16;
     const StateSlot& slot = ssm_slots[gi];
     const float* S0_base = slot.snap[0] + size_t(hv * 128 + j0) * 128;
@@ -2598,7 +2618,7 @@ inline void k_gdn_replay_mid(sycl::queue& _q, dim3 _grid, dim3 _block,
     #pragma unroll
     for (int r = 0; r < 16; ++r) s_reg[r] = S0_base[size_t(r) * 128 + i];
 
-    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][4]>(_it.get_group());
+    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][8]>(_it.get_group());
     auto& s_v    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
 
     const float* qkv_g  = qkv_all  + size_t(gi) * max_snap * 8192;
@@ -2615,14 +2635,15 @@ inline void k_gdn_replay_mid(sycl::queue& _q, dim3 _grid, dim3 _block,
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             s_reg[r] *= decay;
-            float p = warp_sum32(s_reg[r] * k_i);
+            float p = sum16(s_reg[r] * k_i);
             if (lane == 0) smem_k[r][wave] = p;
         }
         __syncthreads();
 
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            float dot_k = smem_k[r][0] + smem_k[r][1] + smem_k[r][2] + smem_k[r][3];
+            float dot_k = (smem_k[r][0] + smem_k[r][1]) + (smem_k[r][2] + smem_k[r][3])
+                        + (smem_k[r][4] + smem_k[r][5]) + (smem_k[r][6] + smem_k[r][7]);
             float delta = (s_v[r] - dot_k) * beta;
             s_reg[r] += k_i * delta;
         }
