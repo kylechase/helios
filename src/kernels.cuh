@@ -1636,18 +1636,32 @@ __global__ void k_hc_combine_and_norm_fp16(
 }
 
 // Deferred-residual Prefill Attention->FFN HC Combine + Norm:
-// Grid: dim3(T), Block: 256. Reads d_block_out ONCE across all 4 streams, saves attn inject scale
+// Grid: dim3(T), Block: 256. Reads d_block_out ONCE across all 4 streams (FP16 or FP32), saves attn inject scale
 // into attn_scale_out[t*4+g], and SKIPS writing 67 MB res_hc back (reapplied by fused MoE combine!).
+template<bool OUT_FP16 = false>
 __global__ void k_hc_combine_defer_norm_fp16(
-    const float* __restrict__ res_hc, const float* __restrict__ out,
+    const float* __restrict__ res_hc, const void* __restrict__ out_raw,
     const float* __restrict__ lo_inj, const float* __restrict__ w_norm,
     __half* __restrict__ Y16, float* __restrict__ attn_scale_out,
     int lr, float eps)
 {
     int t = blockIdx.x;
     int i0 = threadIdx.x, i1 = threadIdx.x + 256;
-    const float4* o4 = reinterpret_cast<const float4*>(out + size_t(t) * 2048);
-    float4 b0 = o4[i0], b1 = o4[i1];
+    float4 b0, b1;
+    if constexpr (OUT_FP16) {
+        const uint2* o2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(out_raw) + size_t(t) * 2048);
+        uint2 u0 = o2[i0], u1 = o2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        b0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        b1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* o4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(out_raw) + size_t(t) * 2048);
+        b0 = o4[i0]; b1 = o4[i1];
+    }
     __shared__ float smem[8];
 
     #pragma unroll
@@ -1690,15 +1704,15 @@ __global__ void k_hc_combine_defer_norm_fp16(
 
 // Fused MoE Unpermute+Reduce + Deferred Attn Residual + FFN Residual + Next-Layer RMSNorm:
 // Grid: dim3(T), Block: 256. Eliminates k_moe_unpermute_reduce_fp16 + halves res_hc DRAM writes!
-template<bool WRITE_NORM>
+template<bool WRITE_NORM, bool ATTN_FP16 = false, bool SH_FP16 = false>
 __global__ void k_hc_combine_moe_and_norm_fp16(
     float* __restrict__ res_hc,
-    const float* __restrict__ attn_out,
+    const void* __restrict__ attn_out_raw,
     const float* __restrict__ attn_scale_in,
     const __half* __restrict__ down_pad_fp16,
     const int32_t* __restrict__ pair_to_pad,
     const float* __restrict__ top_w,
-    const float* __restrict__ sh_out,
+    const void* __restrict__ sh_out_raw,
     const float* __restrict__ sh_gate,
     const float* __restrict__ lo_inj,
     const float* __restrict__ w_norm,
@@ -1719,8 +1733,21 @@ __global__ void k_hc_combine_moe_and_norm_fp16(
     __syncthreads();
 
     float sg = sh_gate[t];
-    const float4* sh4 = reinterpret_cast<const float4*>(sh_out + size_t(t) * 2048);
-    float4 sh0 = sh4[i0], sh1 = sh4[i1];
+    float4 sh0, sh1;
+    if constexpr (SH_FP16) {
+        const uint2* sh2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(sh_out_raw) + size_t(t) * 2048);
+        uint2 u0 = sh2[i0], u1 = sh2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        sh0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        sh1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* sh4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sh_out_raw) + size_t(t) * 2048);
+        sh0 = sh4[i0]; sh1 = sh4[i1];
+    }
     float4 m0 = make_float4(sh0.x * sg, sh0.y * sg, sh0.z * sg, sh0.w * sg);
     float4 m1 = make_float4(sh1.x * sg, sh1.y * sg, sh1.z * sg, sh1.w * sg);
 
@@ -1739,8 +1766,21 @@ __global__ void k_hc_combine_moe_and_norm_fp16(
         m1.x += w * f10.x; m1.y += w * f10.y; m1.z += w * f11.x; m1.w += w * f11.y;
     }
 
-    const float4* ao4 = reinterpret_cast<const float4*>(attn_out + size_t(t) * 2048);
-    float4 ab0 = ao4[i0], ab1 = ao4[i1];
+    float4 ab0, ab1;
+    if constexpr (ATTN_FP16) {
+        const uint2* ao2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(attn_out_raw) + size_t(t) * 2048);
+        uint2 u0 = ao2[i0], u1 = ao2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        ab0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        ab1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* ao4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(attn_out_raw) + size_t(t) * 2048);
+        ab0 = ao4[i0]; ab1 = ao4[i1];
+    }
 
     #pragma unroll
     for (int g = 0; g < 4; ++g) {

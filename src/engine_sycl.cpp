@@ -1675,7 +1675,7 @@ struct Qwen4Engine {
 
     void ensure_q8(const float* X, int K, int T) {
         if (last_q8_src == X && last_q8_K == K && last_q8_T == T) return;
-        k_quantize_x_q8_1(q, dim3(((K >> 5) + 3) / 4, T), dim3(128), X, d_x_q8, K);
+        k_quantize_x_q8_1(q, dim3(((K >> 5) + 3) / 4, T), dim3(64), X, d_x_q8, K);
         last_q8_src = X; last_q8_K = K; last_q8_T = T;
     }
 
@@ -1688,16 +1688,23 @@ struct Qwen4Engine {
     }
 
     // Native Xe3 oneMKL FP16xFP16 -> FP32 (FP32 accumulation, direct FP32 output!) or FP16 when Y_f32 == nullptr
-    void gemm_fp16(const __half* W_fp16, const __half* X_fp16, float* Y_f32, int N, int T, int K, float scale = 1.0f) {
+    void gemm_fp16(const __half* W_fp16, const __half* X_fp16, float* Y_f32, int N, int T, int K, float scale = 1.0f, __half* Y_fp16 = nullptr) {
         if (Y_f32) {
             sycl_gemm_f16_to_f32(q, true, false, N, T, K, scale, W_fp16, K, X_fp16, K, 0.0f, Y_f32, N);
         } else {
-            sycl_gemm_f16(q, true, false, N, T, K, scale, W_fp16, K, X_fp16, K, 0.0f, d_y_fp16, N);
+            __half* dst_h = Y_fp16 ? Y_fp16 : d_y_fp16;
+            sycl_gemm_f16(q, true, false, N, T, K, scale, W_fp16, K, X_fp16, K, 0.0f, dst_h, N);
         }
     }
 
+    bool can_linear_fp16(const WeightRef& W, int T) const {
+        if (T <= MAX_VERIFY || active_lora_idx >= 0) return false;
+        if (size_t(W.K) * size_t(W.N) > size_t(64) * 1024 * 2048) return false;
+        return true;
+    }
+
     // Dispatches multi-token register-reused GEMV (T <= 5) or native WMMA FP16->FP16 GEMM (T > 5)!
-    void linear(const WeightRef& W, const float* X, float* Y, int T, float scale = 1.0f, const block_q8_1_act* Xq_override = nullptr) {
+    void linear(const WeightRef& W, const float* X, float* Y, int T, float scale = 1.0f, const block_q8_1_act* Xq_override = nullptr, __half* Y_fp16 = nullptr) {
         if (T <= MAX_VERIFY || size_t(W.K) * size_t(W.N) > size_t(64) * 1024 * 2048) {
             const block_q8_1_act* xq = Xq_override;
             bool use_q6k_q8 = (W.type == GGML_Q6_K && W.N >= 16384);
@@ -1714,7 +1721,14 @@ struct Qwen4Engine {
                     if (!no_s16) k_gemv_halo_q8_2row_ksplit_s16<MT>(q, dim3((int(W.N) + 1) / 2), dim3(128), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
                     else         k_gemv_ksplit_mt<MT>(q, dim3(int(W.N)), dim3(256), W.ptr, W.type, W.row_bytes, X, xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (use_ksplit) {
-                    k_gemv_ksplit_mt<MT>(q, dim3(int(W.N)), dim3(256), W.ptr, W.type, W.row_bytes, X, xq, Y, int(W.K), int(W.N), T, scale);
+                    static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
+                    if (!no_s16 && W.type == GGML_HALO_Q4_0_64)      k_gemv_halo_q4_2row_ksplit_s16<MT, 3>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else if (!no_s16 && W.type == GGML_HALO_Q4_1_64) k_gemv_halo_q4_2row_ksplit_s16<MT, 2>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else if (!no_s16 && W.type == GGML_HALO_Q4_1)    k_gemv_halo_q4_2row_ksplit_s16<MT, 1>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else if (!no_s16 && W.type == GGML_HALO_Q4_0)    k_gemv_halo_q4_2row_ksplit_s16<MT, 0>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else if (!no_s16 && W.type == GGML_F16 && (W.K & 7) == 0) k_gemv_f16_2row_ksplit_s16<MT>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, X, Y, int(W.K), int(W.N), T, scale);
+                    else if (!no_s16 && W.type == GGML_Q8_0)         k_gemv_q8_0_2row_ksplit_s16<MT>(q, dim3((int(W.N) + 1) / 2), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    else k_gemv_ksplit_mt<MT>(q, dim3(int(W.N)), dim3(256), W.ptr, W.type, W.row_bytes, X, xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (W.type == GGML_HALO_Q4_0_64 && W.N >= 1024 && T == 1) {
                     static const bool no_s16 = (std::getenv("HELIOS_NO_SIMD16") != nullptr);
                     if (!no_s16 && W.K >= 1024) k_gemv_halo_q4_4row_t1_s16<3>(q, dim3((int(W.N) + 15) / 16), dim3(64), W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), scale);
@@ -1782,19 +1796,29 @@ struct Qwen4Engine {
             ensure_x_fp16(X, K_tot, T);
             last_q8t_src = nullptr;
             size_t full_bytes = size_t(N_tot) * size_t(K_tot) * 2;
+            auto launch_dequant = [&](const uint8_t* ptr, uint32_t tp, size_t rb, __half* dst, int K, int N, int N_pad = 0) {
+                int np = (N_pad > N) ? N_pad : N;
+                bool is_halo = (tp == GGML_HALO_Q8_0 || ggml_is_halo_q4(tp));
+                if (is_halo && (K & 63) == 0) {
+                    int ks = (np <= 512 && K >= 2048) ? 4 : 1;
+                    k_dequant_halo_s16(q, dim3((np + 7) / 8, ks), dim3(128), ptr, tp, rb, dst, K, N, np, ks);
+                } else {
+                    k_dequant_to_fp16(q, dim3((N + 3) / 4), dim3(128), ptr, tp, rb, dst, K, N);
+                }
+            };
             if (full_bytes <= (16ULL << 20)) {
-                k_dequant_to_fp16(q, dim3((N_tot + 3) / 4), dim3(128), W.ptr, W.type, W.row_bytes, d_w_fp16, K_tot, N_tot);
-                gemm_fp16(d_w_fp16, d_x_fp16, Y, N_tot, T, K_tot, scale);
+                launch_dequant(W.ptr, W.type, W.row_bytes, d_w_fp16, K_tot, N_tot);
+                gemm_fp16(d_w_fp16, d_x_fp16, Y, N_tot, T, K_tot, scale, Y_fp16);
             } else {
                 int tile_N = std::max(256, int((16ULL << 20) / (size_t(K_tot) * 2)) & ~255);
+                __half* dst_h = (Y == nullptr && Y_fp16 != nullptr) ? Y_fp16 : d_y_fp16;
                 for (int r0 = 0; r0 < N_tot; r0 += tile_N) {
                     int nr = std::min(tile_N, N_tot - r0);
-                    k_dequant_to_fp16(q, dim3((nr + 3) / 4), dim3(128), 
-                        W.ptr + size_t(r0) * W.row_bytes, W.type, W.row_bytes, d_w_fp16, K_tot, nr);
+                    launch_dequant(W.ptr + size_t(r0) * W.row_bytes, W.type, W.row_bytes, d_w_fp16, K_tot, nr);
                     if (Y) {
                         sycl_gemm_f16_to_f32(q, true, false, nr, T, K_tot, scale, d_w_fp16, K_tot, d_x_fp16, K_tot, 0.0f, Y + r0, N_tot);
                     } else {
-                        sycl_gemm_f16(q, true, false, nr, T, K_tot, scale, d_w_fp16, K_tot, d_x_fp16, K_tot, 0.0f, d_y_fp16 + r0, N_tot);
+                        sycl_gemm_f16(q, true, false, nr, T, K_tot, scale, d_w_fp16, K_tot, d_x_fp16, K_tot, 0.0f, dst_h + r0, N_tot);
                     }
                 }
             }
@@ -1844,10 +1868,16 @@ struct Qwen4Engine {
             bool up_xmx_ok = !no_xmx && (w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) &&
                              hc == 4 && hc_lr == 256 && (n_embd & 31) == 0;
             last_q8t_src = nullptr;
-            k_dequant_to_fp16(q, dim3((N_dn + 3) / 4), dim3(128), w_down_inj.ptr, w_down_inj.type, w_down_inj.row_bytes, d_w_fp16, int(w_down_inj.K), N_dn);
-            sycl_gemm_f16(q, true, false, N_dn, T, hc_dim, inv_hc, d_w_fp16, hc_dim, d_xn_fp16, hc_dim, 0.0f, d_y_fp16, N_dn);
+            bool dn_halo = (w_down_inj.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_down_inj.type)) && ((hc_dim & 63) == 0);
+            int N_pad = dn_halo ? ((N_dn + 15) & ~15) : N_dn; // Align M=260 -> 272 for peak oneMKL XMX tile!
+            if (dn_halo) {
+                k_dequant_halo_s16(q, dim3((N_pad + 7) / 8, 4), dim3(128), w_down_inj.ptr, w_down_inj.type, w_down_inj.row_bytes, d_w_fp16, hc_dim, N_dn, N_pad, 4);
+            } else {
+                k_dequant_to_fp16(q, dim3((N_dn + 3) / 4), dim3(128), w_down_inj.ptr, w_down_inj.type, w_down_inj.row_bytes, d_w_fp16, int(w_down_inj.K), N_dn);
+            }
+            sycl_gemm_f16(q, true, false, N_pad, T, hc_dim, inv_hc, d_w_fp16, hc_dim, d_xn_fp16, hc_dim, 0.0f, d_y_fp16, N_pad);
             if (up_xmx_ok) {
-                k_hc_split_silu_fp16_in(q, dim3(T), dim3(256), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0);
+                k_hc_split_silu_fp16_in(q, dim3(T), dim3(128), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0, N_pad);
                 dim3 ug(n_embd / 32, (T + 63) / 64);
                 if (w_up.type == GGML_HALO_Q8_0)         k_hc_up_gated_mean_xmx<8>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 else if (w_up.type == GGML_HALO_Q4_0_64) k_hc_up_gated_mean_xmx<3>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
@@ -1858,7 +1888,7 @@ struct Qwen4Engine {
                 last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
                 return;
             }
-            k_hc_split_silu_fp16_in(q, dim3(T), dim3(256), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_x_fp16, hc_lr, has_inj ? hc : 0);
+            k_hc_split_silu_fp16_in(q, dim3(T), dim3(hc_lr == 256 ? 128 : hc_lr), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_x_fp16, hc_lr, has_inj ? hc : 0, N_pad);
             k_dequant_to_fp16(q, dim3((hc_dim + 3) / 4), dim3(128), w_up.ptr, w_up.type, w_up.row_bytes, d_w_fp16, hc_lr, hc_dim);
             sycl_gemm_f16(q, true, false, hc_dim, T, hc_lr, 1.0f, d_w_fp16, hc_lr, d_x_fp16, hc_lr, 0.0f, d_y_fp16, hc_dim);
             k_hc_gated_mean_fp16(q, dim3(n_embd / 256, T), dim3(256), d_xn_fp16, d_y_fp16, mixed_out, d_x_fp16, n_embd, hc, T);
@@ -1886,13 +1916,14 @@ struct Qwen4Engine {
     // Fused combine(prev_out) + norm(next) + hc_mix: ONLY 3 kernels instead of 6!
     void hc_combine_and_mix(float* res_hc, const float* prev_out, const float* w_norm,
                             const WeightRef& w_down_inj, const WeightRef& w_up,
-                            float* mixed_out, bool has_inj, int T, bool defer_res = false, bool write_f32 = true)
+                            float* mixed_out, bool has_inj, int T, bool defer_res = false, bool write_f32 = true, bool prev_out_fp16 = false)
     {
         bool want_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(w_down_inj.type));
         bool want_fp16 = (T > MAX_VERIFY);
         if (want_fp16 && n_embd == 2048) {
             if (defer_res && hc == 4) {
-                k_hc_combine_defer_norm_fp16(q, dim3(T), dim3(256), res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
+                if (prev_out_fp16) k_hc_combine_defer_norm_fp16<true>(q, dim3(T), dim3(256), res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
+                else               k_hc_combine_defer_norm_fp16<false>(q, dim3(T), dim3(256), res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
             } else {
                 k_hc_combine_and_norm_fp16(q, dim3(hc, T), dim3(256), res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, hc, hc_lr, eps);
             }
@@ -2000,7 +2031,7 @@ struct Qwen4Engine {
     }
 
     // Zero-Sync Grouped Fused HALO_Q4 Xe3 XMX MoE Prefill (fallback to oneMKL gemm_batch for non-HALO_Q4 or Mode 3 offload!)
-    void run_moe_prefill_hipblaslt(const LayerWeights& L, int T, std::chrono::steady_clock::time_point& tp, int il = -1, bool skip_unpermute = false) {
+    void run_moe_prefill_hipblaslt(const LayerWeights& L, int T, std::chrono::steady_clock::time_point& tp, int il = -1, bool skip_unpermute = false, bool sh_out_fp16 = false) {
         bool offload_layer = (moe_offload_enabled && il >= 0 && il < n_layer);
         if (!offload_layer && (std::getenv("HELIOS_NO_XMX") == nullptr) &&
             ggml_is_halo_q4(L.ffn_gate_exps.type) &&
@@ -2062,7 +2093,8 @@ struct Qwen4Engine {
             else if (L.ffn_down_exps.type == GGML_HALO_Q4_1)    launch_dn(std::integral_constant<int, 1>{});
             else                                                launch_dn(std::integral_constant<int, 0>{});
             invalidate_q8();
-            linear(L.ffn_down_shexp, d_sh_g, d_sh_out, T);
+            linear(L.ffn_down_shexp, d_sh_g, sh_out_fp16 ? nullptr : d_sh_out, T, 1.0f, nullptr,
+                   sh_out_fp16 ? reinterpret_cast<__half*>(d_sh_out) : nullptr);
             if (!skip_unpermute) {
                 k_moe_unpermute_reduce_fp16(q, dim3(2048 / 256, T), dim3(256),
                     d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_block_out, T);
@@ -2178,7 +2210,8 @@ struct Qwen4Engine {
             run_batched(h_A_ptrs_dn, h_B_ptrs_dn, h_C_ptrs_dn, 2048,  16, 512, sp.t16_beg,  sp.t16_cnt);
         }
         invalidate_q8();
-        linear(L.ffn_down_shexp, d_sh_g, d_sh_out, T);
+        linear(L.ffn_down_shexp, d_sh_g, sh_out_fp16 ? nullptr : d_sh_out, T, 1.0f, nullptr,
+               sh_out_fp16 ? reinterpret_cast<__half*>(d_sh_out) : nullptr);
         if (!skip_unpermute) {
             k_moe_unpermute_reduce_fp16(q, dim3(2048 / 256, T), dim3(256), 
                 d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_block_out, T);
@@ -2277,7 +2310,7 @@ struct Qwen4Engine {
                 else             launch_gu_dd(std::integral_constant<int, MAX_VERIFY>{});
             }
             prof_moe_gu += sync_ms(tp);
-            k_quantize_moe_all_q8_1(q, dim3(4, 9, T), dim3(128), d_moe_inter, d_moe_q8);
+            k_quantize_moe_all_q8_1(q, dim3(4, 9, T), dim3(64), d_moe_inter, d_moe_q8);
             auto launch_dn = [&](auto mt_tag) {
                 constexpr int MT = decltype(mt_tag)::value;
                 dispatch_qmode([&](auto qm_tag) {
@@ -2346,7 +2379,7 @@ struct Qwen4Engine {
                     d_moe_inter);
             }
             prof_moe_gu += sync_ms(tp);
-            k_quantize_moe_all_q8_1(q, dim3(4, 9, T), dim3(128), d_moe_inter, d_moe_q8);
+            k_quantize_moe_all_q8_1(q, dim3(4, 9, T), dim3(64), d_moe_inter, d_moe_q8);
             auto launch_dn_q8 = [&](auto mt_tag) {
                 constexpr int MT = decltype(mt_tag)::value;
                 k_moe_down_dedup_q8_1<MT>(q, dim3(2048 / 8), dim3(128), 
@@ -2372,7 +2405,7 @@ struct Qwen4Engine {
                 d_moe_inter);
             prof_moe_gu += sync_ms(tp);
             if (ggml_uses_q8_1(L.ffn_down_shexp.type)) {
-                k_quantize_moe_sh_q8_1(q, dim3(4, 1), dim3(128), d_moe_inter, d_sh_q8);
+                k_quantize_moe_sh_q8_1(q, dim3(4, 1), dim3(64), d_moe_inter, d_sh_q8);
             }
             k_moe_down_reduce_t1(q, dim3(2048 / 4), dim3(128), 
                 d_moe_inter, d_sh_q8, d_top_idx, d_top_w, d_sh_gate,
@@ -2402,7 +2435,7 @@ struct Qwen4Engine {
         prof_moe_gu += sync_ms(tp);
 
         if (ggml_uses_q8_1(L.ffn_down_shexp.type)) {
-            k_quantize_moe_sh_q8_1(q, dim3(4, T), dim3(128), d_moe_inter, d_sh_q8);
+            k_quantize_moe_sh_q8_1(q, dim3(4, T), dim3(64), d_moe_inter, d_sh_q8);
         }
         auto launch_dn = [&](auto mt_tag) {
             constexpr int MT = decltype(mt_tag)::value;
@@ -2523,6 +2556,8 @@ struct Qwen4Engine {
             }
             prof_hc += sync_ms(tp);
 
+            bool defer_hc = (T > MAX_VERIFY && n_embd == 2048 && hc == 4);
+            bool attn_out_fp16 = (defer_hc && can_linear_fp16(L.is_recr ? L.ssm_out : L.wo, T));
             if (L.is_recr) {
                 int gi = gdn_slot_idx[il];
                 static const bool use_gdn_s16 = (std::getenv("HELIOS_NO_SIMD16") == nullptr && std::getenv("HELIOS_NO_GDN_S16") == nullptr);
@@ -2548,7 +2583,8 @@ struct Qwen4Engine {
                     prof_gdn_rec += sync_ms(tp);
                     last_q8_src = nullptr; last_q8t_src = nullptr;
                     last_fp16_src = d_gdn_out; last_fp16_K = 4096; last_fp16_T = T;
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 } else if (!save_snaps && T >= 64) {
                     linear(L.wqkv_z, d_cur, d_qkvz, T);
@@ -2569,7 +2605,8 @@ struct Qwen4Engine {
                     prof_gdn_rec += sync_ms(tp);
                     last_q8_src = nullptr; last_q8t_src = nullptr;
                     last_fp16_src = d_gdn_out; last_fp16_K = 4096; last_fp16_T = T;
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 } else {
                     linear(L.wqkv_z, d_cur, d_qkvz, T);
@@ -2584,12 +2621,13 @@ struct Qwen4Engine {
                     k_gdn_recurrent(q, dim3(32, 8), dim3(128), 
                         qkv_c, b_buf, g_buf, st_slots + (31 + gi), save_snaps, d_gdn_out, T);
                     bool out_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(L.ssm_out.type));
-                    k_gdn_norm_gate_q8(q, dim3(32, T), dim3(128), 
+                    k_gdn_norm_gate_q8(q, dim3(32, T), dim3(64), 
                         d_gdn_out, out_q8 ? d_x_q8 : nullptr, d_qkvz, L.ssm_norm, eps);
                     prof_gdn_rec += sync_ms(tp);
                     if (out_q8) { last_q8_src = d_gdn_out; last_q8_K = 4096; last_q8_T = T; }
                     else invalidate_q8();
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 }
             } else {
@@ -2692,7 +2730,8 @@ struct Qwen4Engine {
                     last_fp16_src = d_attn_out; last_fp16_K = 4096; last_fp16_T = T;
                 } else if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
                 else invalidate_q8();
-                linear(L.wo, d_attn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
+                linear(L.wo, d_attn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr,
+                       attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                 prof_qsa_proj += sync_ms(tp);
             }
 
@@ -2700,14 +2739,13 @@ struct Qwen4Engine {
             // In prefill (T > MAX_VERIFY), defer res_hc writeback and fuse MoE unpermute+reduce into the FFN combine!
             static const bool no_xmx_ffn = (std::getenv("HELIOS_NO_XMX") != nullptr);
             static const bool use_xmx_i8_ffn = (std::getenv("HELIOS_XMX_I8") != nullptr);
-            bool defer_hc = (T > MAX_VERIFY && n_embd == 2048 && hc == 4);
             bool ffn_x_fp16_only = (T > MAX_VERIFY && active_lora_idx < 0 && !moe_offload_enabled &&
                                     !no_xmx_ffn && !use_xmx_i8_ffn && n_embd == 2048 && hc == 4 && hc_lr == 256 &&
                                     (L.hc_ffn_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(L.hc_ffn_up.type)) &&
                                     ggml_is_halo_q4(L.ffn_gate_exps.type) &&
                                     L.ffn_up_exps.type == L.ffn_gate_exps.type &&
                                     L.ffn_down_exps.type == L.ffn_gate_exps.type);
-            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc, !ffn_x_fp16_only);
+            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc, !ffn_x_fp16_only, attn_out_fp16);
             prof_hc += sync_ms(tp);
 
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, T);
@@ -2718,22 +2756,28 @@ struct Qwen4Engine {
             }
             prof_moe_rtr += sync_ms(tp);
 
+            bool sh_out_fp16 = (defer_hc && can_linear_fp16(L.ffn_down_shexp, T));
             if (T <= MAX_VERIFY) run_moe_decode(L, T, tp, il);
-            else run_moe_prefill_hipblaslt(L, T, tp, il, defer_hc);
+            else run_moe_prefill_hipblaslt(L, T, tp, il, defer_hc, sh_out_fp16);
 
             // Fuse combine(moe_out) + next layer's hc_attn_norm whenever next layer is not PLE!
             if (defer_hc) {
+                auto launch_combine_moe = [&](auto wn_tag) {
+                    constexpr bool WN = decltype(wn_tag)::value;
+                    const float* nw = WN ? layers[il + 1].hc_attn_norm : nullptr;
+                    __half*      ny = WN ? d_xn_fp16 : nullptr;
+                    if (attn_out_fp16 && sh_out_fp16)       k_hc_combine_moe_and_norm_fp16<WN, true,  true >(q, dim3(T), dim3(256), d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else if (attn_out_fp16 && !sh_out_fp16) k_hc_combine_moe_and_norm_fp16<WN, true,  false>(q, dim3(T), dim3(256), d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else if (!attn_out_fp16 && sh_out_fp16) k_hc_combine_moe_and_norm_fp16<WN, false, true >(q, dim3(T), dim3(256), d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else                                    k_hc_combine_moe_and_norm_fp16<WN, false, false>(q, dim3(T), dim3(256), d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                };
                 if (il + 1 < n_layer && !layers[il + 1].is_ple) {
-                    k_hc_combine_moe_and_norm_fp16<true>(q, dim3(T), dim3(256), 
-                        d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w,
-                        d_sh_out, d_sh_gate, d_lo_inj, layers[il + 1].hc_attn_norm, d_xn_fp16, hc_lr, eps);
+                    launch_combine_moe(std::true_type{});
                     last_q8_src = nullptr;
                     last_fp16_src = nullptr; last_q8t_src = nullptr;
                     xn_preloaded = true;
                 } else {
-                    k_hc_combine_moe_and_norm_fp16<false>(q, dim3(T), dim3(256), 
-                        d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w,
-                        d_sh_out, d_sh_gate, d_lo_inj, nullptr, nullptr, hc_lr, eps);
+                    launch_combine_moe(std::false_type{});
                 }
             } else if (il + 1 < n_layer && !layers[il + 1].is_ple) {
                 bool nq8 = (T <= MAX_VERIFY && ggml_uses_q8_1(layers[il + 1].hc_attn_down_inject.type));
@@ -2935,7 +2979,7 @@ struct Qwen4Engine {
                         qkv1, b1, g1, s1_state_slots + (31 + gi), true, d_gdn_out + size_t(T0) * 4096, T1);
 
                     bool out_q8 = ggml_uses_q8_1(L.ssm_out.type);
-                    k_gdn_norm_gate_q8(q, dim3(32, T), dim3(128), 
+                    k_gdn_norm_gate_q8(q, dim3(32, T), dim3(64), 
                         d_gdn_out, out_q8 ? d_x_q8 : nullptr, d_qkvz, L.ssm_norm, eps);
                     if (out_q8) { last_q8_src = d_gdn_out; last_q8_K = 4096; last_q8_T = T; }
                     else invalidate_q8();

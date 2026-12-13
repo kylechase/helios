@@ -70,18 +70,40 @@ inline void store_q8_1_lane(block_q8_1_act& dst, float v, int lane) {
     dst.qs[lane] = static_cast<int8_t>(q);
 }
 
+// Native Xe3 SIMD16 Q8_1 block quantizer: 16 lanes x 2 adjacent elements = 32 elements!
+inline void store_q8_1_pair_s16(sycl::sub_group sg, block_q8_1_act& dst, float v0, float v1, int lane) {
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    amax = fmaxf(amax, sycl::permute_group_by_xor(sg, amax, 8u));
+    amax = fmaxf(amax, sycl::permute_group_by_xor(sg, amax, 4u));
+    amax = fmaxf(amax, sycl::permute_group_by_xor(sg, amax, 2u));
+    amax = fmaxf(amax, sycl::permute_group_by_xor(sg, amax, 1u));
+    float d    = amax * (1.0f / 127.0f);
+    float id   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int32_t q0 = __float2int_rn(v0 * id);
+    int32_t q1 = __float2int_rn(v1 * id);
+    float qsum = float(q0 + q1);
+    qsum += sycl::permute_group_by_xor(sg, qsum, 8u);
+    qsum += sycl::permute_group_by_xor(sg, qsum, 4u);
+    qsum += sycl::permute_group_by_xor(sg, qsum, 2u);
+    qsum += sycl::permute_group_by_xor(sg, qsum, 1u);
+    if (lane == 0) { dst.d = d; dst.s = d * qsum; }
+    dst.qs[lane * 2 + 0] = static_cast<int8_t>(q0);
+    dst.qs[lane * 2 + 1] = static_cast<int8_t>(q1);
+}
+
 // ============================================================================
-// Quantize X [K, T] -> Q8_1 [K/32, T]
+// Quantize X [K, T] -> Q8_1 [K/32, T] (Native SIMD16: Block=64 = 4 blocks/WG!)
 // ============================================================================
 inline void k_quantize_x_q8_1(sycl::queue& _q, dim3 _grid, dim3 _block, const float*  X, block_q8_1_act*  Xq, int K) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int wave = threadIdx.x >> 4, lane = threadIdx.x & 15;
     int nb = K >> 5, b = (blockIdx.x << 2) + wave, t = blockIdx.y;
     if (b >= nb) return;
-    float v = X[size_t(t) * K + (b << 5) + lane];
-    store_q8_1_lane(Xq[size_t(t) * nb + b], v, lane);
+    float2 v = reinterpret_cast<const float2*>(X + size_t(t) * K + (b << 5))[lane];
+    store_q8_1_pair_s16(sg, Xq[size_t(t) * nb + b], v.x, v.y, lane);
 
     });
 }
@@ -1199,6 +1221,109 @@ inline void dequant_row_fp16_dev(
     }
 }
 
+// Fast native SIMD16 vectorized HALO_Q8_0 / HALO_Q4_* dequantizer (64B/128B full-cacheline stores + optional K-split + zero-pad!)
+// Grid: dim3((N_pad + 7) / 8, k_splits), Block: 128 (8 SIMD16 subgroups = 8 rows/WG).
+inline void k_dequant_halo_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
+    const uint8_t* W, uint32_t type, size_t row_bytes,
+    __half* dst, int K, int N, int N_pad, int k_splits) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+        HALO_SYCL_ITEM_PROLOGUE(_it);
+
+    const int sg_id = threadIdx.x >> 4;
+    const int lane  = threadIdx.x & 15;
+    const int row   = (blockIdx.x << 3) + sg_id;
+    if (row >= N_pad) return;
+
+    const int nk64 = K >> 6;
+    const int k_per = (nk64 + k_splits - 1) / k_splits;
+    const int k_beg = blockIdx.y * k_per;
+    const int k_end = min(nk64, k_beg + k_per);
+    __half* out = dst + size_t(row) * K;
+
+    if (row >= N) {
+        uint2* out_u2 = reinterpret_cast<uint2*>(out);
+        for (int k64 = k_beg; k64 < k_end; ++k64) out_u2[k64 * 16 + lane] = uint2{0, 0};
+        return;
+    }
+
+    const uint8_t* ptr = W + size_t(row) * row_bytes;
+    if (type == GGML_HALO_Q8_0) {
+        const uint32_t* qs4 = reinterpret_cast<const uint32_t*>(ptr);
+        const __half*   ds  = reinterpret_cast<const __half*>(ptr + size_t(K));
+        uint2* out_u2 = reinterpret_cast<uint2*>(out);
+        const int sub_b = lane >> 3; // 0 or 1 (32-elem block within k64)
+        for (int k64 = k_beg; k64 < k_end; ++k64) {
+            const float d = __half2float(ds[(k64 << 1) + sub_b]);
+            const uint32_t q = qs4[k64 * 16 + lane];
+            __half2 h01 = __floats2half2_rn(float(int8_t(q & 0xFFu)) * d,         float(int8_t((q >> 8)  & 0xFFu)) * d);
+            __half2 h23 = __floats2half2_rn(float(int8_t((q >> 16) & 0xFFu)) * d, float(int8_t((q >> 24) & 0xFFu)) * d);
+            uint2 u;
+            memcpy(&u.x, &h01, 4); memcpy(&u.y, &h23, 4);
+            out_u2[k64 * 16 + lane] = u;
+        }
+    } else if (type == GGML_HALO_Q4_1 || type == GGML_HALO_Q4_1_64) {
+        const bool is64 = (type == GGML_HALO_Q4_1_64);
+        const uint16_t* qs2 = reinterpret_cast<const uint16_t*>(ptr);
+        const __half2*  dm  = reinterpret_cast<const __half2*>(ptr + size_t(K >> 1));
+        uint32_t* out_u1 = reinterpret_cast<uint32_t*>(out);
+        const int hi = (lane >= 8) ? 4 : 0;
+        const int q_idx = lane & 7;
+        for (int k64 = k_beg; k64 < k_end; ++k64) {
+            const int b0 = k64 << 1;
+            const float2 dm0 = __half22float2(dm[is64 ? k64 : b0]);
+            const float2 dm1 = is64 ? dm0 : __half22float2(dm[b0 + 1]);
+            {
+                const uint32_t pair = uint32_t(qs2[b0 * 8 + q_idx]);
+                const int q0 = (pair >> hi) & 0xF;
+                const int q1 = (pair >> (8 + hi)) & 0xF;
+                __half2 h = __floats2half2_rn(dm0.x * float(q0) + dm0.y, dm0.x * float(q1) + dm0.y);
+                uint32_t u; memcpy(&u, &h, 4);
+                out_u1[b0 * 16 + lane] = u;
+            }
+            {
+                const int b1 = b0 + 1;
+                const uint32_t pair = uint32_t(qs2[b1 * 8 + q_idx]);
+                const int q0 = (pair >> hi) & 0xF;
+                const int q1 = (pair >> (8 + hi)) & 0xF;
+                __half2 h = __floats2half2_rn(dm1.x * float(q0) + dm1.y, dm1.x * float(q1) + dm1.y);
+                uint32_t u; memcpy(&u, &h, 4);
+                out_u1[b1 * 16 + lane] = u;
+            }
+        }
+    } else if (type == GGML_HALO_Q4_0 || type == GGML_HALO_Q4_0_64) {
+        const bool is64 = (type == GGML_HALO_Q4_0_64);
+        const uint16_t* qs2 = reinterpret_cast<const uint16_t*>(ptr);
+        const __half*   ds  = reinterpret_cast<const __half*>(ptr + size_t(K >> 1));
+        uint32_t* out_u1 = reinterpret_cast<uint32_t*>(out);
+        const int hi = (lane >= 8) ? 4 : 0;
+        const int q_idx = lane & 7;
+        for (int k64 = k_beg; k64 < k_end; ++k64) {
+            const int b0 = k64 << 1;
+            const float d0 = __half2float(ds[is64 ? k64 : b0]);
+            const float d1 = is64 ? d0 : __half2float(ds[b0 + 1]);
+            {
+                const uint32_t pair = uint32_t(qs2[b0 * 8 + q_idx]);
+                const int q0 = ((pair >> hi) & 0xF) - 8;
+                const int q1 = ((pair >> (8 + hi)) & 0xF) - 8;
+                __half2 h = __floats2half2_rn(d0 * float(q0), d0 * float(q1));
+                uint32_t u; memcpy(&u, &h, 4);
+                out_u1[b0 * 16 + lane] = u;
+            }
+            {
+                const int b1 = b0 + 1;
+                const uint32_t pair = uint32_t(qs2[b1 * 8 + q_idx]);
+                const int q0 = ((pair >> hi) & 0xF) - 8;
+                const int q1 = ((pair >> (8 + hi)) & 0xF) - 8;
+                __half2 h = __floats2half2_rn(d1 * float(q0), d1 * float(q1));
+                uint32_t u; memcpy(&u, &h, 4);
+                out_u1[b1 * 16 + lane] = u;
+            }
+        }
+    }
+
+    });
+}
+
 inline void k_dequant_to_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
     const uint8_t*  W, uint32_t type, size_t row_bytes,
     __half*  dst, int K, int N) {
@@ -1469,61 +1594,114 @@ inline void k_fp16_to_f32(sycl::queue& _q, dim3 _grid, dim3 _block, const __half
 // Fused Hyper-Connection Kernels (eliminates 240+ kernel launches & DRAM roundtrips!)
 // ============================================================================
 
-// Fused grouped RMSNorm + optional Q8_1 (decode) OR direct FP16 (prefill) output!
+// Fused grouped RMSNorm + optional Q8_1 (decode) OR direct FP16 (prefill) output (native SIMD16, 1 barrier!)
 inline void k_grouped_rmsnorm_q8(sycl::queue& _q, dim3 _grid, dim3 _block, 
     const float*  X, const float*  W,
     float*  Y, block_q8_1_act*  Yq,
     __half*  Y16, int D, int G, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int g = blockIdx.x, t = blockIdx.y;
-    const float* x = X + (size_t(t) * G + g) * D;
-    const float* w = W + size_t(g) * D;
-    float*       y = Y ? (Y + (size_t(t) * G + g) * D) : nullptr;
-    __half*    y16 = Y16 ? (Y16 + (size_t(t) * G + g) * D) : nullptr;
-
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = x[i]; ss += v * v; }
-    ss = warp_sum32(ss);
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total / float(D) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
-
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int nb_g = D >> 5;
+    const int g = blockIdx.x, t = blockIdx.y;
+    const int sg_id = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const int nb_g = D >> 5;
+    const float2* x2 = reinterpret_cast<const float2*>(X + (size_t(t) * G + g) * D);
+    const float2* w2 = reinterpret_cast<const float2*>(W + size_t(g) * D);
+    float2*       y2 = Y ? reinterpret_cast<float2*>(Y + (size_t(t) * G + g) * D) : nullptr;
+    uint32_t*   y16u = Y16 ? reinterpret_cast<uint32_t*>(Y16 + (size_t(t) * G + g) * D) : nullptr;
     block_q8_1_act* yq_g = Yq ? (Yq + (size_t(t) * G + g) * nb_g) : nullptr;
-    for (int b = wave; b < nb_g; b += 8) {
-        int idx = (b << 5) + lane;
-        float val = x[idx] * inv * w[idx];
-        if (y) y[idx] = val;
-        if (y16) y16[idx] = __float2half(val);
-        if (yq_g) store_q8_1_lane(yq_g[b], val, lane);
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+
+    if (D == 2048) {
+        float2 a[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = sg_id + k * 16;
+            const int i2 = (b << 4) + lane;
+            a[k] = x2[i2];
+            ss += a[k].x * a[k].x + a[k].y * a[k].y;
+        }
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = ss;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) total += smem[i];
+        const float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = sg_id + k * 16;
+            const int i2 = (b << 4) + lane;
+            const float2 wv = w2[i2];
+            const float v0 = a[k].x * inv * wv.x;
+            const float v1 = a[k].y * inv * wv.y;
+            if (y2) y2[i2] = make_float2(v0, v1);
+            if (y16u) {
+                __half2 h = __floats2half2_rn(v0, v1);
+                uint32_t u; memcpy(&u, &h, 4);
+                y16u[i2] = u;
+            }
+            if (yq_g) store_q8_1_pair_s16(sg, yq_g[b], v0, v1, lane);
+        }
+    } else {
+        float ss = 0.0f;
+        for (int b = sg_id; b < nb_g; b += 16) {
+            const float2 xv = x2[(b << 4) + lane];
+            ss += xv.x * xv.x + xv.y * xv.y;
+        }
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = ss;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) total += smem[i];
+        const float inv = rsqrtf(total / float(D) + eps);
+        for (int b = sg_id; b < nb_g; b += 16) {
+            const int i2 = (b << 4) + lane;
+            const float2 xv = x2[i2];
+            const float2 wv = w2[i2];
+            const float v0 = xv.x * inv * wv.x;
+            const float v1 = xv.y * inv * wv.y;
+            if (y2) y2[i2] = make_float2(v0, v1);
+            if (y16u) {
+                __half2 h = __floats2half2_rn(v0, v1);
+                uint32_t u; memcpy(&u, &h, 4);
+                y16u[i2] = u;
+            }
+            if (yq_g) store_q8_1_pair_s16(sg, yq_g[b], v0, v1, lane);
+        }
     }
 
     });
 }
 
-// Prefill fused split_silu -> direct FP16 lo_fp16 (reads lo_inj FP16 directly from rocBLAS!)
+// Prefill fused split_silu -> direct FP16 lo_fp16 (native SIMD16, 64B coalesced __half2, skips 168 MB dead lo_inj[0..255] write!)
+// Grid: dim3(T), Block: 128 (2 channels/thread = 256 lo channels/WG, supports padded in_stride >= lr + hc).
 inline void k_hc_split_silu_fp16_in(sycl::queue& _q, dim3 _grid, dim3 _block, 
     const __half*  lo_inj_fp16, float*  lo_inj_f32,
-    __half*  lo_fp16, int lr, int hc) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    __half*  lo_fp16, int lr, int hc, int in_stride = 0) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
 
-    int t = blockIdx.x, tid = threadIdx.x;
-    int stride = lr + hc;
-    float v = __half2float(lo_inj_fp16[size_t(t) * stride + tid]);
-    if (lo_inj_f32) lo_inj_f32[size_t(t) * stride + tid] = v;
-    lo_fp16[size_t(t) * lr + tid] = __float2half(v / (1.0f + expf(-v)));
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int out_stride = lr + hc;
+    const int src_stride = (in_stride > 0) ? in_stride : out_stride;
+    const __half* src_row = lo_inj_fp16 + size_t(t) * src_stride;
+    if (blockDim.x == 128 && (lr & 1) == 0) {
+        const uint32_t u = *reinterpret_cast<const uint32_t*>(src_row + tid * 2);
+        __half2 h; memcpy(&h, &u, 4);
+        const float2 v = __half22float2(h);
+        __half2 ho = __floats2half2_rn(v.x / (1.0f + expf(-v.x)), v.y / (1.0f + expf(-v.y)));
+        uint32_t uo; memcpy(&uo, &ho, 4);
+        *reinterpret_cast<uint32_t*>(lo_fp16 + size_t(t) * lr + tid * 2) = uo;
+    } else {
+        const float v = __half2float(src_row[tid]);
+        lo_fp16[size_t(t) * lr + tid] = __float2half(v / (1.0f + expf(-v)));
+    }
     if (lo_inj_f32 && tid < hc) {
-        lo_inj_f32[size_t(t) * stride + lr + tid] = __half2float(lo_inj_fp16[size_t(t) * stride + lr + tid]);
+        lo_inj_f32[size_t(t) * out_stride + lr + tid] = __half2float(src_row[lr + tid]);
     }
 
     });
@@ -1553,61 +1731,111 @@ inline void k_hc_gated_mean_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
 }
 
 // Fused HC combine + next grouped RMSNorm + optional Q8_1 (decode) OR direct FP16 (prefill)!
+// Native SIMD16, 1 barrier (vs 2), register-cached res_hc for D=2048 (zero re-read in pass 2!)
 inline void k_hc_combine_and_norm_q8(sycl::queue& _q, dim3 _grid, dim3 _block, 
     float*  res_hc, const float*  out,
     const float*  lo_inj, const float*  w_norm,
     float*  Y, block_q8_1_act*  Yq,
     __half*  Y16, int D, int G, int lr, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int g = blockIdx.x, t = blockIdx.y;
-    float*       x = res_hc + (size_t(t) * G + g) * D;
-    const float* o = out + size_t(t) * D;
-    const float* w = w_norm + size_t(g) * D;
-    float*       y = Y ? (Y + (size_t(t) * G + g) * D) : nullptr;
-    __half*    y16 = Y16 ? (Y16 + (size_t(t) * G + g) * D) : nullptr;
-    float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
-    float scale = 2.0f / (1.0f + expf(-inj));
-
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float v = x[i] + o[i] * scale;
-        x[i] = v;
-        ss += v * v;
-    }
-    ss = warp_sum32(ss);
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total / float(D) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
-
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int nb_g = D >> 5;
+    const int g = blockIdx.x, t = blockIdx.y;
+    const int sg_id = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const int nb_g = D >> 5;
+    float2*       x2 = reinterpret_cast<float2*>(res_hc + (size_t(t) * G + g) * D);
+    const float2* o2 = reinterpret_cast<const float2*>(out + size_t(t) * D);
+    const float2* w2 = reinterpret_cast<const float2*>(w_norm + size_t(g) * D);
+    float2*       y2 = Y ? reinterpret_cast<float2*>(Y + (size_t(t) * G + g) * D) : nullptr;
+    uint32_t*   y16u = Y16 ? reinterpret_cast<uint32_t*>(Y16 + (size_t(t) * G + g) * D) : nullptr;
     block_q8_1_act* yq_g = Yq ? (Yq + (size_t(t) * G + g) * nb_g) : nullptr;
-    for (int b = wave; b < nb_g; b += 8) {
-        int idx = (b << 5) + lane;
-        float val = x[idx] * inv * w[idx];
-        if (y) y[idx] = val;
-        if (y16) y16[idx] = __float2half(val);
-        if (yq_g) store_q8_1_lane(yq_g[b], val, lane);
+    const float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
+    const float scale = 2.0f / (1.0f + expf(-inj));
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+
+    if (D == 2048) {
+        float2 a[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = sg_id + k * 16;
+            const int i2 = (b << 4) + lane;
+            float2 xv = x2[i2];
+            const float2 ov = o2[i2];
+            xv.x += ov.x * scale;
+            xv.y += ov.y * scale;
+            x2[i2] = xv;
+            a[k] = xv;
+            ss += xv.x * xv.x + xv.y * xv.y;
+        }
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = ss;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) total += smem[i];
+        const float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int b = sg_id + k * 16;
+            const int i2 = (b << 4) + lane;
+            const float2 wv = w2[i2];
+            const float v0 = a[k].x * inv * wv.x;
+            const float v1 = a[k].y * inv * wv.y;
+            if (y2) y2[i2] = make_float2(v0, v1);
+            if (y16u) {
+                __half2 h = __floats2half2_rn(v0, v1);
+                uint32_t u; memcpy(&u, &h, 4);
+                y16u[i2] = u;
+            }
+            if (yq_g) store_q8_1_pair_s16(sg, yq_g[b], v0, v1, lane);
+        }
+    } else {
+        float ss = 0.0f;
+        for (int b = sg_id; b < nb_g; b += 16) {
+            const int i2 = (b << 4) + lane;
+            float2 xv = x2[i2];
+            const float2 ov = o2[i2];
+            xv.x += ov.x * scale;
+            xv.y += ov.y * scale;
+            x2[i2] = xv;
+            ss += xv.x * xv.x + xv.y * xv.y;
+        }
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if (lane == 0) smem[sg_id] = ss;
+        __syncthreads();
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) total += smem[i];
+        const float inv = rsqrtf(total / float(D) + eps);
+        for (int b = sg_id; b < nb_g; b += 16) {
+            const int i2 = (b << 4) + lane;
+            const float2 xv = x2[i2];
+            const float2 wv = w2[i2];
+            const float v0 = xv.x * inv * wv.x;
+            const float v1 = xv.y * inv * wv.y;
+            if (y2) y2[i2] = make_float2(v0, v1);
+            if (y16u) {
+                __half2 h = __floats2half2_rn(v0, v1);
+                uint32_t u; memcpy(&u, &h, 4);
+                y16u[i2] = u;
+            }
+            if (yq_g) store_q8_1_pair_s16(sg, yq_g[b], v0, v1, lane);
+        }
     }
 
     });
 }
 
-// Separate lean Prefill-only float4+register-cached HC combine+norm (keeps decode k_hc_combine_and_norm_q8 at 19 VGPRs!)
+// Separate lean Prefill-only float4+register-cached HC combine+norm (native SIMD16, 1 barrier!)
 inline void k_hc_combine_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
     float*  res_hc, const float*  out,
     const float*  lo_inj, const float*  w_norm,
     __half*  Y16, int G, int lr, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
     int g = blockIdx.x, t = blockIdx.y;
     float4*       x4 = reinterpret_cast<float4*>(res_hc + (size_t(t) * G + g) * 2048);
@@ -1624,16 +1852,14 @@ inline void k_hc_combine_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     x4[i0] = a0; x4[i1] = a1;
     float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
              + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-    ss = warp_sum32(ss);
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+    if ((threadIdx.x & 15) == 0) smem[threadIdx.x >> 4] = ss;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) total += smem[i];
+    float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
     float4 ww0 = w4[i0], ww1 = w4[i1];
     __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
     __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -1647,22 +1873,37 @@ inline void k_hc_combine_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     });
 }
 
-// Deferred-residual Prefill Attention->FFN HC Combine + Norm:
-// Grid: dim3(T), Block: 256. Reads d_block_out ONCE across all 4 streams, saves attn inject scale
+// Deferred-residual Prefill Attention->FFN HC Combine + Norm (native SIMD16, 4 barriers vs 11!):
+// Grid: dim3(T), Block: 256. Reads d_block_out ONCE across all 4 streams (FP16 or FP32), saves attn inject scale
 // into attn_scale_out[t*4+g], and SKIPS writing 67 MB res_hc back (reapplied by fused MoE combine!).
+template<bool OUT_FP16 = false>
 inline void k_hc_combine_defer_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
-    const float*  res_hc, const float*  out,
+    const float*  res_hc, const void*  out_raw,
     const float*  lo_inj, const float*  w_norm,
     __half*  Y16, float*  attn_scale_out,
     int lr, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
     int t = blockIdx.x;
     int i0 = threadIdx.x, i1 = threadIdx.x + 256;
-    const float4* o4 = reinterpret_cast<const float4*>(out + size_t(t) * 2048);
-    float4 b0 = o4[i0], b1 = o4[i1];
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
+    float4 b0, b1;
+    if constexpr (OUT_FP16) {
+        const uint2* o2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(out_raw) + size_t(t) * 2048);
+        uint2 u0 = o2[i0], u1 = o2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        b0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        b1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* o4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(out_raw) + size_t(t) * 2048);
+        b0 = o4[i0]; b1 = o4[i1];
+    }
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4][16]>(_it.get_group());
 
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -1680,15 +1921,13 @@ inline void k_hc_combine_defer_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bloc
 
         float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                  + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-        ss = warp_sum32(ss);
-        if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        if ((threadIdx.x & 15) == 0) smem[g][threadIdx.x >> 4] = ss;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
-            smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-        }
-        __syncthreads();
-        float inv = smem[0];
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) total += smem[g][w];
+        float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
         float4 ww0 = w4[i0], ww1 = w4[i1];
         __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
         __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -1698,37 +1937,37 @@ inline void k_hc_combine_defer_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         memcpy(&u0.x, &h00, 4); memcpy(&u0.y, &h01, 4);
         memcpy(&u1.x, &h10, 4); memcpy(&u1.y, &h11, 4);
         y16u[i0] = u0; y16u[i1] = u1;
-        if (g < 3) __syncthreads();
     }
 
     });
 }
 
-// Fused MoE Unpermute+Reduce + Deferred Attn Residual + FFN Residual + Next-Layer RMSNorm:
+// Fused MoE Unpermute+Reduce + Deferred Attn Residual + FFN Residual + Next-Layer RMSNorm (native SIMD16!):
 // Grid: dim3(T), Block: 256. Eliminates k_moe_unpermute_reduce_fp16 + halves res_hc DRAM writes!
-template<bool WRITE_NORM>
+template<bool WRITE_NORM, bool ATTN_FP16 = false, bool SH_FP16 = false>
 inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
     float*  res_hc,
-    const float*  attn_out,
+    const void*  attn_out_raw,
     const float*  attn_scale_in,
     const __half*  down_pad_fp16,
     const int32_t*  pair_to_pad,
     const float*  top_w,
-    const float*  sh_out,
+    const void*  sh_out_raw,
     const float*  sh_gate,
     const float*  lo_inj,
     const float*  w_norm,
     __half*  Y16,
     int lr, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
     int t = blockIdx.x;
     int i0 = threadIdx.x, i1 = threadIdx.x + 256;
 
     auto& s_pad = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[8]>(_it.get_group());
     auto& s_tw = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4][16]>(_it.get_group());
     if (threadIdx.x < 8) {
         int pair = t * 8 + threadIdx.x;
         s_pad[threadIdx.x] = pair_to_pad[pair];
@@ -1736,11 +1975,24 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
     }
     __syncthreads();
 
-    float sg = sh_gate[t];
-    const float4* sh4 = reinterpret_cast<const float4*>(sh_out + size_t(t) * 2048);
-    float4 sh0 = sh4[i0], sh1 = sh4[i1];
-    float4 m0 = make_float4(sh0.x * sg, sh0.y * sg, sh0.z * sg, sh0.w * sg);
-    float4 m1 = make_float4(sh1.x * sg, sh1.y * sg, sh1.z * sg, sh1.w * sg);
+    float sg_w = sh_gate[t];
+    float4 sh0, sh1;
+    if constexpr (SH_FP16) {
+        const uint2* sh2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(sh_out_raw) + size_t(t) * 2048);
+        uint2 u0 = sh2[i0], u1 = sh2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        sh0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        sh1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* sh4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(sh_out_raw) + size_t(t) * 2048);
+        sh0 = sh4[i0]; sh1 = sh4[i1];
+    }
+    float4 m0 = make_float4(sh0.x * sg_w, sh0.y * sg_w, sh0.z * sg_w, sh0.w * sg_w);
+    float4 m1 = make_float4(sh1.x * sg_w, sh1.y * sg_w, sh1.z * sg_w, sh1.w * sg_w);
 
     #pragma unroll
     for (int slot = 0; slot < 8; ++slot) {
@@ -1757,8 +2009,21 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
         m1.x += w * f10.x; m1.y += w * f10.y; m1.z += w * f11.x; m1.w += w * f11.y;
     }
 
-    const float4* ao4 = reinterpret_cast<const float4*>(attn_out + size_t(t) * 2048);
-    float4 ab0 = ao4[i0], ab1 = ao4[i1];
+    float4 ab0, ab1;
+    if constexpr (ATTN_FP16) {
+        const uint2* ao2 = reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(attn_out_raw) + size_t(t) * 2048);
+        uint2 u0 = ao2[i0], u1 = ao2[i1];
+        __half2 h00, h01, h10, h11;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+        float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+        ab0 = make_float4(f00.x, f00.y, f01.x, f01.y);
+        ab1 = make_float4(f10.x, f10.y, f11.x, f11.y);
+    } else {
+        const float4* ao4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(attn_out_raw) + size_t(t) * 2048);
+        ab0 = ao4[i0]; ab1 = ao4[i1];
+    }
 
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
@@ -1780,15 +2045,13 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
         if constexpr (WRITE_NORM) {
             float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                      + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-            ss = warp_sum32(ss);
-            if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            if ((threadIdx.x & 15) == 0) smem[g][threadIdx.x >> 4] = ss;
             __syncthreads();
-            if (threadIdx.x == 0) {
-                float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
-                smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-            }
-            __syncthreads();
-            float inv = smem[0];
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 16; ++w) total += smem[g][w];
+            float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
             const float4* w4 = reinterpret_cast<const float4*>(w_norm + size_t(g) * 2048);
             uint2*      y16u = reinterpret_cast<uint2*>(Y16 + (size_t(t) * 4 + g) * 2048);
             float4 ww0 = w4[i0], ww1 = w4[i1];
@@ -1800,7 +2063,6 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
             memcpy(&u0.x, &h00, 4); memcpy(&u0.y, &h01, 4);
             memcpy(&u1.x, &h10, 4); memcpy(&u1.y, &h11, 4);
             y16u[i0] = u0; y16u[i1] = u1;
-            if (g < 3) __syncthreads();
         }
     }
 
@@ -1810,8 +2072,9 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
 inline void k_grouped_rmsnorm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, 
     const float*  X, const float*  w_norm,
     __half*  Y16, int G, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
     int g = blockIdx.x, t = blockIdx.y;
     const float4* x4 = reinterpret_cast<const float4*>(X + (size_t(t) * G + g) * 2048);
@@ -1821,16 +2084,14 @@ inline void k_grouped_rmsnorm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     float4 a0 = x4[i0], a1 = x4[i1];
     float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
              + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-    ss = warp_sum32(ss);
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+    if ((threadIdx.x & 15) == 0) smem[threadIdx.x >> 4] = ss;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) total += smem[i];
+    float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
     float4 ww0 = w4[i0], ww1 = w4[i1];
     __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
     __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -2812,27 +3073,31 @@ inline void k_gdn_unpack_out_fp16(sycl::queue& _q, dim3 _grid, dim3 _block, cons
     });
 }
 
-// Fused GDN RMSNorm + Sigmoid Gate + optional Q8_1 quantization of output -> deletes 30 kernels!
+// Fused GDN RMSNorm + Sigmoid Gate + optional Q8_1 quantization (Native SIMD16, Block=64, 1 barrier!)
 inline void k_gdn_norm_gate_q8(sycl::queue& _q, dim3 _grid, dim3 _block, 
     float*  out_all, block_q8_1_act*  out_q8,
     const float*  qkvz, const float*  w_norm, float eps) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int hv = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
-    int wave = i >> 5, lane = i & 31;
-    float* y = out_all + size_t(t) * 4096 + hv * 128;
-    float v = y[i];
-    float ss = warp_sum32(v * v);
+    const int hv = blockIdx.x, t = blockIdx.y, i2 = threadIdx.x;
+    const int wave = i2 >> 4, lane = i2 & 15;
+    float2*       y2 = reinterpret_cast<float2*>(out_all + size_t(t) * 4096 + hv * 128);
+    const float2* z2 = reinterpret_cast<const float2*>(qkvz + size_t(t) * 12288 + 8192 + hv * 128);
+    const float2* w2 = reinterpret_cast<const float2*>(w_norm);
+    const float2 v = y2[i2];
+    const float ss = sycl::reduce_over_group(sg, v.x * v.x + v.y * v.y, sycl::plus<float>());
     auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4]>(_it.get_group());
     if (lane == 0) smem[wave] = ss;
     __syncthreads();
-    if (i == 0) smem[0] = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + eps);
-    __syncthreads();
-    float z = qkvz[size_t(t) * 12288 + 8192 + hv * 128 + i];
-    float val = (v * smem[0] * w_norm[i]) / (1.0f + expf(-z));
-    y[i] = val;
-    if (out_q8) store_q8_1_lane(out_q8[size_t(t) * 128 + hv * 4 + wave], val, lane);
+    const float inv = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) * (1.0f / 128.0f) + eps);
+    const float2 zv = z2[i2];
+    const float2 wv = w2[i2];
+    const float val0 = (v.x * inv * wv.x) / (1.0f + expf(-zv.x));
+    const float val1 = (v.y * inv * wv.y) / (1.0f + expf(-zv.y));
+    y2[i2] = make_float2(val0, val1);
+    if (out_q8) store_q8_1_pair_s16(sg, out_q8[size_t(t) * 128 + hv * 4 + wave], val0, val1, lane);
 
     });
 }
@@ -3948,32 +4213,34 @@ inline void k_moe_top8_softmax(sycl::queue& _q, dim3 _grid, dim3 _block,
     });
 }
 
-// Quantize ALL 9 MoE intermediate slots (0..7 routed + 8 shared) -> Q8_1 [T, 9, 16] in 1 launch!
+// Quantize ALL 9 MoE intermediate slots (0..7 routed + 8 shared) -> Q8_1 [T, 9, 16] (Native SIMD16, Block=64!)
 inline void k_quantize_moe_all_q8_1(sycl::queue& _q, dim3 _grid, dim3 _block, const float*  inter_buf, block_q8_1_act*  moe_q8) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int wave = threadIdx.x >> 4, lane = threadIdx.x & 15;
     int b = (blockIdx.x << 2) + wave, slot = blockIdx.y, t = blockIdx.z;
     if (b >= 16) return;
     const float* x = inter_buf + (size_t(t) * 9 + slot) * 512;
-    float v = x[(b << 5) + lane];
-    store_q8_1_lane(moe_q8[(size_t(t) * 9 + slot) * 16 + b], v, lane);
+    float2 v = reinterpret_cast<const float2*>(x + (b << 5))[lane];
+    store_q8_1_pair_s16(sg, moe_q8[(size_t(t) * 9 + slot) * 16 + b], v.x, v.y, lane);
 
     });
 }
 
-// Quantize shared-expert intermediate slot 8 for all T tokens (kept for compatibility)
+// Quantize shared-expert intermediate slot 8 for all T tokens (Native SIMD16, Block=64!)
 inline void k_quantize_moe_sh_q8_1(sycl::queue& _q, dim3 _grid, dim3 _block, const float*  inter_buf, block_q8_1_act*  sh_q8) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
         HALO_SYCL_ITEM_PROLOGUE(_it);
+    auto sg = _it.get_sub_group();
 
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int wave = threadIdx.x >> 4, lane = threadIdx.x & 15;
     int b = (blockIdx.x << 2) + wave, t = blockIdx.y;
     if (b >= 16) return;
     const float* x = inter_buf + (size_t(t) * 9 + 8) * 512;
-    float v = x[(b << 5) + lane];
-    store_q8_1_lane(sh_q8[size_t(t) * 16 + b], v, lane);
+    float2 v = reinterpret_cast<const float2*>(x + (b << 5))[lane];
+    store_q8_1_pair_s16(sg, sh_q8[size_t(t) * 16 + b], v.x, v.y, lane);
 
     });
 }

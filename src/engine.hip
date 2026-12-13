@@ -1542,23 +1542,38 @@ struct Qwen4Engine {
     }
 
     // Native RDNA 3.5 WMMA FP16xFP16 -> FP16 (F32 compute = 19.6 TFLOPs, 4x faster than FP16->F32!)
-    void gemm_fp16(const __half* W_fp16, const __half* X_fp16, float* Y_f32, int N, int T, int K, float scale = 1.0f) {
+    void gemm_fp16(const __half* W_fp16, const __half* X_fp16, float* Y_f32, int N, int T, int K, float scale = 1.0f, __half* Y_fp16 = nullptr) {
         float alpha = scale, beta = 0.0f;
+        __half* dst_h = (Y_f32 == nullptr && Y_fp16 != nullptr) ? Y_fp16 : d_y_fp16;
         ROCBLAS_CHECK(rocblas_gemm_ex(
             blas, rocblas_operation_transpose, rocblas_operation_none,
             N, T, K, &alpha,
             W_fp16, rocblas_datatype_f16_r, K,
             X_fp16, rocblas_datatype_f16_r, K,
             &beta,
-            d_y_fp16, rocblas_datatype_f16_r, N,
-            d_y_fp16, rocblas_datatype_f16_r, N,
+            dst_h, rocblas_datatype_f16_r, N,
+            dst_h, rocblas_datatype_f16_r, N,
             rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
-        size_t ny = size_t(N) * size_t(T);
-        k_fp16_to_f32<<<((ny + 3) / 4 + 255) / 256, 256, 0, stream>>>(d_y_fp16, Y_f32, ny);
+        if (Y_f32) {
+            size_t ny = size_t(N) * size_t(T);
+            k_fp16_to_f32<<<((ny + 3) / 4 + 255) / 256, 256, 0, stream>>>(dst_h, Y_f32, ny);
+        }
+    }
+
+    bool can_linear_fp16(const WeightRef& W, int T) const {
+        if (T <= MAX_VERIFY || active_lora_idx >= 0) return false;
+        if (size_t(W.K) * size_t(W.N) > size_t(64) * 1024 * 2048) return false;
+        if (ggml_is_halo_q4(W.type) && (W.K % 32 == 0)) {
+            int gs = (W.type == GGML_HALO_Q4_1_64 || W.type == GGML_HALO_Q4_0_64) ? 64 : 32;
+            size_t tile_b = (gs == 64) ? 1152 : 640;
+            size_t q8_bytes = size_t((T + 15) >> 4) * size_t(W.K / gs) * tile_b;
+            return (W.N >= 512 && T >= 64 && (W.K % 64 == 0) && q8_bytes <= (32ULL << 20));
+        }
+        return true;
     }
 
     // Dispatches multi-token register-reused GEMV (T <= 5) or native WMMA FP16->FP16 GEMM (T > 5)!
-    void linear(const WeightRef& W, const float* X, float* Y, int T, float scale = 1.0f, const block_q8_1_act* Xq_override = nullptr) {
+    void linear(const WeightRef& W, const float* X, float* Y, int T, float scale = 1.0f, const block_q8_1_act* Xq_override = nullptr, __half* Y_fp16 = nullptr) {
         if (T <= MAX_VERIFY || size_t(W.K) * size_t(W.N) > size_t(64) * 1024 * 2048) {
             const block_q8_1_act* xq = Xq_override;
             bool use_q6k_q8 = (W.type == GGML_Q6_K && W.N >= 16384);
@@ -1624,9 +1639,10 @@ struct Qwen4Engine {
                     auto launch_w4a8 = [&](auto qm_tag) {
                         constexpr int QM = decltype(qm_tag)::value;
                         if (Y == nullptr) {
+                            __half* dst_h = Y_fp16 ? Y_fp16 : d_y_fp16;
                             k_gemm_halo_q4_w4a8_128x128<QM, true><<<grid, 256, 0, stream>>>(
                                 W.ptr, W.row_bytes, reinterpret_cast<const uint8_t*>(d_w_fp16),
-                                nullptr, d_y_fp16, N_tot, T, K_tot, scale);
+                                nullptr, dst_h, N_tot, T, K_tot, scale);
                         } else {
                             k_gemm_halo_q4_w4a8_128x128<QM, false><<<grid, 256, 0, stream>>>(
                                 W.ptr, W.row_bytes, reinterpret_cast<const uint8_t*>(d_w_fp16),
@@ -1662,11 +1678,12 @@ struct Qwen4Engine {
             size_t full_bytes = size_t(N_tot) * size_t(K_tot) * 2;
             if (full_bytes <= (16ULL << 20)) {
                 k_dequant_to_fp16<<<dim3((N_tot + 3) / 4), 128, 0, stream>>>(W.ptr, W.type, W.row_bytes, d_w_fp16, K_tot, N_tot);
-                gemm_fp16(d_w_fp16, d_x_fp16, Y, N_tot, T, K_tot, scale);
+                gemm_fp16(d_w_fp16, d_x_fp16, Y, N_tot, T, K_tot, scale, Y_fp16);
             } else {
                 // MALL-cache tiled dequant + GEMM (keeps FP16 weight tile <= 16 MB inside Strix Halo's 32 MB MALL!)
                 int tile_N = std::max(256, int((16ULL << 20) / (size_t(K_tot) * 2)) & ~255);
                 float alpha = scale, beta = 0.0f;
+                __half* dst_h = (Y == nullptr && Y_fp16 != nullptr) ? Y_fp16 : d_y_fp16;
                 for (int r0 = 0; r0 < N_tot; r0 += tile_N) {
                     int nr = std::min(tile_N, N_tot - r0);
                     k_dequant_to_fp16<<<dim3((nr + 3) / 4), 128, 0, stream>>>(
@@ -1677,12 +1694,14 @@ struct Qwen4Engine {
                         d_w_fp16, rocblas_datatype_f16_r, K_tot,
                         d_x_fp16, rocblas_datatype_f16_r, K_tot,
                         &beta,
-                        d_y_fp16 + r0, rocblas_datatype_f16_r, N_tot,
-                        d_y_fp16 + r0, rocblas_datatype_f16_r, N_tot,
+                        dst_h + r0, rocblas_datatype_f16_r, N_tot,
+                        dst_h + r0, rocblas_datatype_f16_r, N_tot,
                         rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
                 }
-                size_t ny = size_t(N_tot) * size_t(T);
-                k_fp16_to_f32<<<((ny + 3) / 4 + 255) / 256, 256, 0, stream>>>(d_y_fp16, Y, ny);
+                if (Y) {
+                    size_t ny = size_t(N_tot) * size_t(T);
+                    k_fp16_to_f32<<<((ny + 3) / 4 + 255) / 256, 256, 0, stream>>>(dst_h, Y, ny);
+                }
             }
         }
         if (active_lora_idx >= 0) apply_lora_if_active(W, X, Y, T, scale);
@@ -1813,13 +1832,14 @@ struct Qwen4Engine {
     // Fused combine(prev_out) + norm(next) + hc_mix: ONLY 3 kernels instead of 6!
     void hc_combine_and_mix(float* res_hc, const float* prev_out, const float* w_norm,
                             const WeightRef& w_down_inj, const WeightRef& w_up,
-                            float* mixed_out, bool has_inj, int T, bool defer_res = false, bool write_f32 = true)
+                            float* mixed_out, bool has_inj, int T, bool defer_res = false, bool write_f32 = true, bool prev_out_fp16 = false)
     {
         bool want_q8 = (T <= MAX_VERIFY && ggml_uses_q8_1(w_down_inj.type));
         bool want_fp16 = (T > MAX_VERIFY);
         if (want_fp16 && n_embd == 2048) {
             if (defer_res && hc == 4) {
-                k_hc_combine_defer_norm_fp16<<<T, 256, 0, stream>>>(res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
+                if (prev_out_fp16) k_hc_combine_defer_norm_fp16<true><<<T, 256, 0, stream>>>(res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
+                else               k_hc_combine_defer_norm_fp16<false><<<T, 256, 0, stream>>>(res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, d_inj, hc_lr, eps);
             } else {
                 k_hc_combine_and_norm_fp16<<<dim3(hc, T), 256, 0, stream>>>(res_hc, prev_out, d_lo_inj, w_norm, d_xn_fp16, hc, hc_lr, eps);
             }
@@ -1927,7 +1947,7 @@ struct Qwen4Engine {
     }
 
     // Zero-Sync Grouped Fused HALO_Q4 WMMA MoE Prefill (fallback to hipBLASLt for non-HALO_Q4 or Mode 3 offload!)
-    void run_moe_prefill_hipblaslt(const LayerWeights& L, int T, std::chrono::steady_clock::time_point& tp, int il = -1, bool skip_unpermute = false) {
+    void run_moe_prefill_hipblaslt(const LayerWeights& L, int T, std::chrono::steady_clock::time_point& tp, int il = -1, bool skip_unpermute = false, bool sh_out_fp16 = false) {
         bool offload_layer = (moe_offload_enabled && il >= 0 && il < n_layer);
         if (!offload_layer && ggml_is_halo_q4(L.ffn_gate_exps.type) &&
             L.ffn_up_exps.type == L.ffn_gate_exps.type && L.ffn_down_exps.type == L.ffn_gate_exps.type)
@@ -1966,7 +1986,8 @@ struct Qwen4Engine {
             else if (L.ffn_down_exps.type == GGML_HALO_Q4_1)    launch_dn(std::integral_constant<int, 1>{});
             else                                                launch_dn(std::integral_constant<int, 0>{});
             invalidate_q8();
-            linear(L.ffn_down_shexp, d_sh_g, d_sh_out, T);
+            linear(L.ffn_down_shexp, d_sh_g, sh_out_fp16 ? nullptr : d_sh_out, T, 1.0f, nullptr,
+                   sh_out_fp16 ? reinterpret_cast<__half*>(d_sh_out) : nullptr);
             if (!skip_unpermute) {
                 k_moe_unpermute_reduce_fp16<<<dim3(2048 / 256, T), 256, 0, stream>>>(
                     d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_block_out, T);
@@ -2094,7 +2115,8 @@ struct Qwen4Engine {
             run_batched(d_A_ptrs_dn, d_B_ptrs_dn, d_C_ptrs_dn, 2048,  16, 512, sp.t16_beg,  sp.t16_cnt);
         }
         invalidate_q8();
-        linear(L.ffn_down_shexp, d_sh_g, d_sh_out, T);
+        linear(L.ffn_down_shexp, d_sh_g, sh_out_fp16 ? nullptr : d_sh_out, T, 1.0f, nullptr,
+               sh_out_fp16 ? reinterpret_cast<__half*>(d_sh_out) : nullptr);
         if (!skip_unpermute) {
             k_moe_unpermute_reduce_fp16<<<dim3(2048 / 256, T), 256, 0, stream>>>(
                 d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_block_out, T);
@@ -2452,6 +2474,8 @@ struct Qwen4Engine {
             }
             prof_hc += sync_ms(tp);
 
+            bool defer_hc = (T > MAX_VERIFY && n_embd == 2048 && hc == 4);
+            bool attn_out_fp16 = (defer_hc && can_linear_fp16(L.is_recr ? L.ssm_out : L.wo, T));
             if (L.is_recr) {
                 int gi = gdn_slot_idx[il];
                 bool qkvz_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wqkv_z.type) && (L.wqkv_z.K % 64 == 0));
@@ -2470,7 +2494,8 @@ struct Qwen4Engine {
                     prof_gdn_rec += sync_ms(tp);
                     last_q8_src = nullptr; last_q8t_src = nullptr;
                     last_fp16_src = d_gdn_out; last_fp16_K = 4096; last_fp16_T = T;
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 } else if (!save_snaps && T >= 64) {
                     linear(L.wqkv_z, d_cur, d_qkvz, T);
@@ -2485,7 +2510,8 @@ struct Qwen4Engine {
                     prof_gdn_rec += sync_ms(tp);
                     last_q8_src = nullptr; last_q8t_src = nullptr;
                     last_fp16_src = d_gdn_out; last_fp16_K = 4096; last_fp16_T = T;
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 } else {
                     linear(L.wqkv_z, d_cur, d_qkvz, T);
@@ -2505,7 +2531,8 @@ struct Qwen4Engine {
                     prof_gdn_rec += sync_ms(tp);
                     if (out_q8) { last_q8_src = d_gdn_out; last_q8_K = 4096; last_q8_T = T; }
                     else invalidate_q8();
-                    linear(L.ssm_out, d_gdn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
+                    linear(L.ssm_out, d_gdn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr,
+                           attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                     prof_gdn_proj += sync_ms(tp);
                 }
             } else {
@@ -2599,20 +2626,20 @@ struct Qwen4Engine {
                     last_fp16_src = d_attn_out; last_fp16_K = 4096; last_fp16_T = T;
                 } else if (out_q8) { last_q8_src = d_attn_out; last_q8_K = 4096; last_q8_T = T; }
                 else invalidate_q8();
-                linear(L.wo, d_attn_out, d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr);
+                linear(L.wo, d_attn_out, attn_out_fp16 ? nullptr : d_block_out, T, 1.0f, out_q8 ? d_x_q8 : nullptr,
+                       attn_out_fp16 ? reinterpret_cast<__half*>(d_block_out) : nullptr);
                 prof_qsa_proj += sync_ms(tp);
             }
 
             // Fused combine(attn_out) + ffn_hc_norm + ffn_hc_mix
             // In prefill (T > MAX_VERIFY), defer res_hc writeback and fuse MoE unpermute+reduce into the FFN combine!
-            bool defer_hc = (T > MAX_VERIFY && n_embd == 2048 && hc == 4);
             bool ffn_x_fp16_only = (T > MAX_VERIFY && active_lora_idx < 0 && !moe_offload_enabled &&
                                     n_embd == 2048 && hc == 4 && hc_lr == 256 &&
                                     (L.hc_ffn_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(L.hc_ffn_up.type)) &&
                                     ggml_is_halo_q4(L.ffn_gate_exps.type) &&
                                     L.ffn_up_exps.type == L.ffn_gate_exps.type &&
                                     L.ffn_down_exps.type == L.ffn_gate_exps.type);
-            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc, !ffn_x_fp16_only);
+            hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T, defer_hc, !ffn_x_fp16_only, attn_out_fp16);
             prof_hc += sync_ms(tp);
 
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, T);
@@ -2623,22 +2650,28 @@ struct Qwen4Engine {
             }
             prof_moe_rtr += sync_ms(tp);
 
+            bool sh_out_fp16 = (defer_hc && can_linear_fp16(L.ffn_down_shexp, T));
             if (T <= MAX_VERIFY) run_moe_decode(L, T, tp, il);
-            else run_moe_prefill_hipblaslt(L, T, tp, il, defer_hc);
+            else run_moe_prefill_hipblaslt(L, T, tp, il, defer_hc, sh_out_fp16);
 
             // Fuse combine(moe_out) + next layer's hc_attn_norm whenever next layer is not PLE!
             if (defer_hc) {
+                auto launch_combine_moe = [&](auto wn_tag) {
+                    constexpr bool WN = decltype(wn_tag)::value;
+                    const float* nw = WN ? layers[il + 1].hc_attn_norm : nullptr;
+                    __half*      ny = WN ? d_xn_fp16 : nullptr;
+                    if (attn_out_fp16 && sh_out_fp16)       k_hc_combine_moe_and_norm_fp16<WN, true,  true ><<<T, 256, 0, stream>>>(d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else if (attn_out_fp16 && !sh_out_fp16) k_hc_combine_moe_and_norm_fp16<WN, true,  false><<<T, 256, 0, stream>>>(d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else if (!attn_out_fp16 && sh_out_fp16) k_hc_combine_moe_and_norm_fp16<WN, false, true ><<<T, 256, 0, stream>>>(d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                    else                                    k_hc_combine_moe_and_norm_fp16<WN, false, false><<<T, 256, 0, stream>>>(d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w, d_sh_out, d_sh_gate, d_lo_inj, nw, ny, hc_lr, eps);
+                };
                 if (il + 1 < n_layer && !layers[il + 1].is_ple) {
-                    k_hc_combine_moe_and_norm_fp16<true><<<T, 256, 0, stream>>>(
-                        d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w,
-                        d_sh_out, d_sh_gate, d_lo_inj, layers[il + 1].hc_attn_norm, d_xn_fp16, hc_lr, eps);
+                    launch_combine_moe(std::true_type{});
                     last_q8_src = nullptr;
                     last_fp16_src = nullptr; last_q8t_src = nullptr;
                     xn_preloaded = true;
                 } else {
-                    k_hc_combine_moe_and_norm_fp16<false><<<T, 256, 0, stream>>>(
-                        d_res_hc, d_block_out, d_inj, d_down_pad_fp16, d_pair_to_pad, d_top_w,
-                        d_sh_out, d_sh_gate, d_lo_inj, nullptr, nullptr, hc_lr, eps);
+                    launch_combine_moe(std::false_type{});
                 }
             } else if (il + 1 < n_layer && !layers[il + 1].is_ple) {
                 bool nq8 = (T <= MAX_VERIFY && ggml_uses_q8_1(layers[il + 1].hc_attn_down_inject.type));

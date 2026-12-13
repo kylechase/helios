@@ -1272,9 +1272,9 @@ inline void k_hc_up_gated_mean_xmx(
             sycl::group_barrier(it.get_group());
         }
 
-        // Coalesced 2-pass epilogue (32 tokens/pass): 32 consecutive threads = 64B cacheline!
-        const int t_l = tid >> 5; // 0..7
-        const int h   = tid & 31; // 0..31
+        // Coalesced 2-pass __half2 epilogue (16 tokens/pass): 16 lanes x 4B = 64B FULL CACHELINE per SIMD16 sg!
+        const int t_l = tid >> 4;        // 0..15 (16 tokens in parallel!)
+        const int h0  = (tid & 15) * 2;  // 0, 2, ..., 30 (2 adjacent dims/thread)
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
             if (mi > 0) sycl::group_barrier(it.get_group());
@@ -1283,20 +1283,31 @@ inline void k_hc_up_gated_mean_xmx(
             sycl::group_barrier(it.get_group());
 
             #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int row32 = t_l + p * 8;
+            for (int p = 0; p < 2; ++p) {
+                const int row32 = t_l + p * 16;
                 const int tok = bt + (row32 >> 3) * 16 + mi * 8 + (row32 & 7);
                 if (tok < T) {
-                    const float* g4 = &sh.sG[row32][h * 4];
-                    float sum = 0.0f;
+                    const float* gA = &sh.sG[row32][h0 * 4];
+                    const float* gB = gA + 4;
+                    float sum0 = 0.0f, sum1 = 0.0f;
                     #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        float x = __half2float(xn_fp16[(size_t(tok) * 4 + s) * D + bd + h]);
-                        sum += x / (1.0f + expf(-g4[s]));
+                        uint32_t u = *reinterpret_cast<const uint32_t*>(xn_fp16 + (size_t(tok) * 4 + s) * D + bd + h0);
+                        __half2 hx; std::memcpy(&hx, &u, 4);
+                        float2 fx = __half22float2(hx);
+                        sum0 += fx.x / (1.0f + expf(-gA[s]));
+                        sum1 += fx.y / (1.0f + expf(-gB[s]));
                     }
-                    float out = sum * 0.25f;
-                    if (mixed_f32)  mixed_f32[size_t(tok) * D + bd + h]  = out;
-                    if (mixed_fp16) mixed_fp16[size_t(tok) * D + bd + h] = __float2half(out);
+                    const float out0 = sum0 * 0.25f;
+                    const float out1 = sum1 * 0.25f;
+                    if (mixed_f32) {
+                        *reinterpret_cast<float2*>(mixed_f32 + size_t(tok) * D + bd + h0) = make_float2(out0, out1);
+                    }
+                    if (mixed_fp16) {
+                        __half2 ho = __floats2half2_rn(out0, out1);
+                        uint32_t uo; std::memcpy(&uo, &ho, 4);
+                        *reinterpret_cast<uint32_t*>(mixed_fp16 + size_t(tok) * D + bd + h0) = uo;
+                    }
                 }
             }
         }
