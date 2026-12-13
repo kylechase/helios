@@ -783,14 +783,12 @@ struct Qwen4Engine {
         d_x_fp16  = alloc_h(size_t(8192) * B);
         d_xn_fp16 = alloc_h(size_t(8192) * B);
         d_y_fp16  = alloc_h(size_t(12288) * B);
-        if (std::getenv("HELIOS_XMX_I8") != nullptr) {
-            sycl_alloc_dev(d_x_i8_64,     size_t(2048) * B, q);
-            d_x_d64     = alloc_f(size_t(32) * B);
-            d_x_s64     = alloc_f(size_t(32) * B);
-            sycl_alloc_dev(d_inter_i8_64, size_t(512) * 8 * B, q);
-            d_inter_d64 = alloc_f(size_t(8) * 8 * B);
-            d_inter_s64 = alloc_f(size_t(8) * 8 * B);
-        }
+        sycl_alloc_dev(d_x_i8_64,     size_t(2048) * B, q);
+        d_x_d64     = alloc_f(size_t(32) * B);
+        d_x_s64     = alloc_f(size_t(32) * B);
+        sycl_alloc_dev(d_inter_i8_64, size_t(512) * 8 * B, q);
+        d_inter_d64 = alloc_f(size_t(8) * 8 * B);
+        d_inter_s64 = alloc_f(size_t(8) * 8 * B);
 
         d_logits = alloc_f(size_t(n_vocab) * MAX_VERIFY);
         sycl_alloc_dev(d_argmax_i, MAX_VERIFY * sizeof(int32_t), q);
@@ -1877,13 +1875,25 @@ struct Qwen4Engine {
             }
             sycl_gemm_f16(q, true, false, N_pad, T, hc_dim, inv_hc, d_w_fp16, hc_dim, d_xn_fp16, hc_dim, 0.0f, d_y_fp16, N_pad);
             if (up_xmx_ok) {
-                k_hc_split_silu_fp16_in(q, dim3(T), dim3(128), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0, N_pad);
+                static const bool no_hc_up_i8 = (std::getenv("HELIOS_NO_HC_UP_I8") != nullptr);
                 dim3 ug(n_embd / 32, (T + 63) / 64);
-                if (w_up.type == GGML_HALO_Q8_0)         k_hc_up_gated_mean_xmx<8>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                else if (w_up.type == GGML_HALO_Q4_0_64) k_hc_up_gated_mean_xmx<3>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                else if (w_up.type == GGML_HALO_Q4_1_64) k_hc_up_gated_mean_xmx<2>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                else if (w_up.type == GGML_HALO_Q4_1)    k_hc_up_gated_mean_xmx<1>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                else                                     k_hc_up_gated_mean_xmx<0>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                if (!no_hc_up_i8 && T >= 64) {
+                    bool need_sum = (w_up.type == GGML_HALO_Q4_1 || w_up.type == GGML_HALO_Q4_1_64);
+                    k_hc_split_silu_i8_32(q, dim3(T), dim3(128), d_y_fp16, has_inj ? d_lo_inj : nullptr,
+                        d_x_i8_64, d_x_d64, d_x_s64, hc_lr, has_inj ? hc : 0, N_pad, need_sum);
+                    if (w_up.type == GGML_HALO_Q8_0)         k_hc_up_gated_mean_xmx_i8<8>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_x_i8_64, d_x_d64, d_x_s64, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_0_64) k_hc_up_gated_mean_xmx_i8<3>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_x_i8_64, d_x_d64, d_x_s64, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_1_64) k_hc_up_gated_mean_xmx_i8<2>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_x_i8_64, d_x_d64, d_x_s64, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_1)    k_hc_up_gated_mean_xmx_i8<1>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_x_i8_64, d_x_d64, d_x_s64, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else                                     k_hc_up_gated_mean_xmx_i8<0>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_x_i8_64, d_x_d64, d_x_s64, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                } else {
+                    k_hc_split_silu_fp16_in(q, dim3(T), dim3(128), d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0, N_pad);
+                    if (w_up.type == GGML_HALO_Q8_0)         k_hc_up_gated_mean_xmx<8>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_0_64) k_hc_up_gated_mean_xmx<3>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_1_64) k_hc_up_gated_mean_xmx<2>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else if (w_up.type == GGML_HALO_Q4_1)    k_hc_up_gated_mean_xmx<1>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    else                                     k_hc_up_gated_mean_xmx<0>(q, ug, dim3(256), w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                }
                 last_q8_src = nullptr; last_q8t_src = nullptr;
                 last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
                 return;
@@ -2038,7 +2048,9 @@ struct Qwen4Engine {
             L.ffn_up_exps.type == L.ffn_gate_exps.type &&
             L.ffn_down_exps.type == L.ffn_gate_exps.type)
         {
-            static const bool use_xmx_i8 = (std::getenv("HELIOS_XMX_I8") != nullptr);
+            static const bool no_moe_w4a8 = (std::getenv("HELIOS_NO_MOE_W4A8") != nullptr);
+            bool use_xmx_i8 = (!no_moe_w4a8 && d_x_i8_64 != nullptr && T >= 64 &&
+                               (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64 || L.ffn_gate_exps.type == GGML_HALO_Q4_1_64));
             int total_pairs = 8 * T;
             int max_tasks = std::min(2048, 256 + (total_pairs + 127) / 128);
             ensure_x_fp16(d_cur, 2048, T);
@@ -2046,52 +2058,61 @@ struct Qwen4Engine {
             k_moe_prefix_and_tasks_xmx(q, dim3(1), dim3(32), d_exp_offsets, d_exp_offsets + 256, d_moe_tasks, d_n_tasks);
             k_moe_scatter_pairs_xmx(q, dim3((total_pairs + 255) / 256), dim3(256),
                 d_top_idx, d_exp_offsets + 256, d_pad_to_pair, d_pair_to_pad, total_pairs);
-            auto launch_gu = [&](auto qm_tag) {
-                constexpr int QM = decltype(qm_tag)::value;
-                if constexpr (QM == 2) {
-                    if (use_xmx_i8) {
-                        k_quantize_rows_i8_64<float>(q, dim3(2048 / 64, T), dim3(16),
-                            d_cur, d_x_i8_64, d_x_d64, d_x_s64, 2048, T);
-                        k_moe_gu_pair_xmx_i8(q, dim3(512 / 64, max_tasks), dim3(256),
-                            L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
-                            d_x_i8_64, d_x_d64, d_x_s64, d_pad_to_pair, d_moe_tasks, d_n_tasks, d_inter_pad_fp16);
-                        return;
-                    }
+            if (use_xmx_i8) {
+                bool is_q4_1 = (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64);
+                k_quantize_rows_i8_64<__half>(q, dim3(2048 / 512, T), dim3(128),
+                    d_x_fp16, d_x_i8_64, d_x_d64, d_x_s64, 2048, T, is_q4_1);
+                if (is_q4_1) {
+                    k_moe_gu_pair_xmx_i8<2>(q, dim3(512 / 64, max_tasks), dim3(256),
+                        L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
+                        d_x_i8_64, d_x_d64, d_x_s64, d_pad_to_pair, d_moe_tasks, d_n_tasks,
+                        d_inter_i8_64, d_inter_d64, d_inter_s64);
+                } else {
+                    k_moe_gu_pair_xmx_i8<3>(q, dim3(512 / 64, max_tasks), dim3(256),
+                        L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
+                        d_x_i8_64, d_x_d64, d_x_s64, d_pad_to_pair, d_moe_tasks, d_n_tasks,
+                        d_inter_i8_64, d_inter_d64, d_inter_s64);
                 }
-                k_moe_gu_pair_xmx<QM>(q, dim3(512 / 64, max_tasks), dim3(256),
-                    L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
-                    d_x_fp16, d_pad_to_pair, d_moe_tasks, d_n_tasks, d_inter_pad_fp16);
-            };
-            if (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64)      launch_gu(std::integral_constant<int, 3>{});
-            else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64) launch_gu(std::integral_constant<int, 2>{});
-            else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1)    launch_gu(std::integral_constant<int, 1>{});
-            else                                                launch_gu(std::integral_constant<int, 0>{});
+            } else {
+                auto launch_gu = [&](auto qm_tag) {
+                    constexpr int QM = decltype(qm_tag)::value;
+                    k_moe_gu_pair_xmx<QM>(q, dim3(512 / 64, max_tasks), dim3(256),
+                        L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
+                        d_x_fp16, d_pad_to_pair, d_moe_tasks, d_n_tasks, d_inter_pad_fp16);
+                };
+                if (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64)      launch_gu(std::integral_constant<int, 3>{});
+                else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64) launch_gu(std::integral_constant<int, 2>{});
+                else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1)    launch_gu(std::integral_constant<int, 1>{});
+                else                                                launch_gu(std::integral_constant<int, 0>{});
+            }
             last_q8t_src = nullptr;
             linear(L.ffn_gate_shexp, d_cur, d_sh_g, T);
             linear(L.ffn_up_shexp,   d_cur, d_sh_u, T);
             k_silu_mul_inplace(q, dim3((size_t(512) * T + 255) / 256), dim3(256), d_sh_g, d_sh_u, size_t(512) * T);
             prof_moe_gu += sync_ms(tp);
 
-            auto launch_dn = [&](auto qm_tag) {
-                constexpr int QM = decltype(qm_tag)::value;
-                if constexpr (QM == 2) {
-                    if (use_xmx_i8) {
-                        k_quantize_rows_i8_64<__half>(q, dim3(512 / 64, total_pairs), dim3(16),
-                            d_inter_pad_fp16, d_inter_i8_64, d_inter_d64, d_inter_s64, 512, total_pairs);
-                        k_moe_dn_xmx_i8(q, dim3(2048 / 64, max_tasks), dim3(256),
-                            L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
-                            d_inter_i8_64, d_inter_d64, d_inter_s64, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
-                        return;
-                    }
+            if (use_xmx_i8) {
+                if (L.ffn_down_exps.type == GGML_HALO_Q4_1_64) {
+                    k_moe_dn_xmx_i8<2>(q, dim3(2048 / 128, max_tasks), dim3(256),
+                        L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
+                        d_inter_i8_64, d_inter_d64, d_inter_s64, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
+                } else {
+                    k_moe_dn_xmx_i8<3>(q, dim3(2048 / 128, max_tasks), dim3(256),
+                        L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
+                        d_inter_i8_64, d_inter_d64, d_inter_s64, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
                 }
-                k_moe_dn_xmx<QM>(q, dim3(2048 / 128, max_tasks), dim3(256),
-                    L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
-                    d_inter_pad_fp16, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
-            };
-            if (L.ffn_down_exps.type == GGML_HALO_Q4_0_64)      launch_dn(std::integral_constant<int, 3>{});
-            else if (L.ffn_down_exps.type == GGML_HALO_Q4_1_64) launch_dn(std::integral_constant<int, 2>{});
-            else if (L.ffn_down_exps.type == GGML_HALO_Q4_1)    launch_dn(std::integral_constant<int, 1>{});
-            else                                                launch_dn(std::integral_constant<int, 0>{});
+            } else {
+                auto launch_dn = [&](auto qm_tag) {
+                    constexpr int QM = decltype(qm_tag)::value;
+                    k_moe_dn_xmx<QM>(q, dim3(2048 / 128, max_tasks), dim3(256),
+                        L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
+                        d_inter_pad_fp16, d_moe_tasks, d_n_tasks, d_down_pad_fp16);
+                };
+                if (L.ffn_down_exps.type == GGML_HALO_Q4_0_64)      launch_dn(std::integral_constant<int, 3>{});
+                else if (L.ffn_down_exps.type == GGML_HALO_Q4_1_64) launch_dn(std::integral_constant<int, 2>{});
+                else if (L.ffn_down_exps.type == GGML_HALO_Q4_1)    launch_dn(std::integral_constant<int, 1>{});
+                else                                                launch_dn(std::integral_constant<int, 0>{});
+            }
             invalidate_q8();
             linear(L.ffn_down_shexp, d_sh_g, sh_out_fp16 ? nullptr : d_sh_out, T, 1.0f, nullptr,
                    sh_out_fp16 ? reinterpret_cast<__half*>(d_sh_out) : nullptr);
@@ -2461,12 +2482,12 @@ struct Qwen4Engine {
             int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_qk_norm_rope_store_q8<QT>(q, dim3(18, T), dim3(256),
+            k_qsa_qk_norm_rope_store_q8<QT>(q, dim3(18, T), dim3(128),
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kq, ks, vq, vs, dp, pos0_imm, freq_base, eps);
         } else {
             __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_qk_norm_rope_store<QT>(q, dim3(18, T), dim3(256),
+            k_qsa_qk_norm_rope_store<QT>(q, dim3(18, T), dim3(128),
                 q_full, k_in, v_in, w_qn, w_kn, q_out, gate_out, kc, vc, dp, pos0_imm, freq_base, eps);
         }
     }
@@ -2479,12 +2500,12 @@ struct Qwen4Engine {
             const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_sparse_gqa8_split_q8<NS>(q, dim3(2, NS, T), dim3(256),
+            k_qsa_sparse_gqa8_split_q8<NS>(q, dim3(2, NS, T), dim3(128),
                 q_in, kq, ks, vq, vs, top_pools, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
         } else {
             const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_sparse_gqa8_split<NS>(q, dim3(2, NS, T), dim3(256),
+            k_qsa_sparse_gqa8_split<NS>(q, dim3(2, NS, T), dim3(128),
                 q_in, kc, vc, top_pools, d_qsa_part_o, d_qsa_part_ml, dp, pos0_imm, use_sparse);
         }
     }
@@ -2497,12 +2518,12 @@ struct Qwen4Engine {
             const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
             const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
             const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-            k_qsa_sparse_gqa8_q8(q, dim3(2, T), dim3(256),
+            k_qsa_sparse_gqa8_q8(q, dim3(2, T), dim3(128),
                 q_in, gate_in, kq, ks, vq, vs, top_pools, out_buf, out_q8, dp, pos0_imm, use_sparse);
         } else {
             const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
             const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-            k_qsa_sparse_gqa8(q, dim3(2, T), dim3(256),
+            k_qsa_sparse_gqa8(q, dim3(2, T), dim3(128),
                 q_in, gate_in, kc, vc, top_pools, out_buf, out_q8, dp, pos0_imm, use_sparse);
         }
     }
@@ -2712,11 +2733,11 @@ struct Qwen4Engine {
                     // Split-KV Flash-Decoding GQA-8 (kv >= 512): NS=16 for T=1, NS=8 for T>=2 -> saturates all CUs!
                     if (T == 1) {
                         qsa_attend_gqa8_split<16>(il, sid, d_q, use_sparse ? d_top_pools : nullptr, dp, pos0_imm, use_sparse, 1);
-                        k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                        k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128),
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, out_q8 ? d_x_q8 : nullptr);
                     } else {
                         qsa_attend_gqa8_split<8>(il, sid, d_q, use_sparse ? d_top_pools : nullptr, dp, pos0_imm, use_sparse, T);
-                        k_qsa_gqa8_reduce<8>(q, dim3(16, T), dim3(256),
+                        k_qsa_gqa8_reduce<8>(q, dim3(16, T), dim3(128),
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, out_q8 ? d_x_q8 : nullptr);
                     }
                 } else {
@@ -3009,7 +3030,7 @@ struct Qwen4Engine {
                             d_q + size_t(off) * 4096,
                             sp ? (d_top_pools + size_t(off) * 512) : nullptr,
                             d_p, 0, sp, Ts);
-                        k_qsa_gqa8_reduce<16>(q, dim3(16, Ts), dim3(256), 
+                        k_qsa_gqa8_reduce<16>(q, dim3(16, Ts), dim3(128), 
                             d_qsa_part_o, d_qsa_part_ml, d_attn_gate + size_t(off) * 4096,
                             d_attn_out + size_t(off) * 4096,
                             out_q8 ? (d_x_q8 + size_t(off) * 128) : nullptr);
@@ -3193,12 +3214,12 @@ struct Qwen4Engine {
             qsa_store_kv(n_layer, 0, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
                          d_q, d_attn_gate, d_mtp_slot, 0, 1);
             qsa_attend_gqa8_split<16>(n_layer, 0, d_q, nullptr, d_mtp_slot, 0, false, 1);
-            k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
+            k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128), 
                 d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
             qsa_store_kv(n_layer, 1, d_q_full + 8192, d_k + 512, d_v + 512, L.attn_q_norm, L.attn_k_norm,
                          d_q + 4096, d_attn_gate + 4096, d_mtp_slot1, 0, 1);
             qsa_attend_gqa8_split<16>(n_layer, 1, d_q + 4096, nullptr, d_mtp_slot1, 0, false, 1);
-            k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
+            k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128), 
                 d_qsa_part_o, d_qsa_part_ml, d_attn_gate + 4096, d_attn_out + 4096, nullptr);
             invalidate_q8();
             linear(L.wo, d_attn_out, d_block_out, 2);
@@ -3281,12 +3302,12 @@ struct Qwen4Engine {
                 qsa_store_kv(n_layer, 0, d_q_full, d_k, d_v, L.attn_q_norm, L.attn_k_norm,
                              d_q, d_attn_gate, p_sl0, 0, 1);
                 qsa_attend_gqa8_split<16>(n_layer, 0, d_q, nullptr, p_sl0, 0, false, 1);
-                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128),
                     d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
                 qsa_store_kv(n_layer, 1, d_q_full + 8192, d_k + 512, d_v + 512, L.attn_q_norm, L.attn_k_norm,
                              d_q + 4096, d_attn_gate + 4096, p_sl1, 0, 1);
                 qsa_attend_gqa8_split<16>(n_layer, 1, d_q + 4096, nullptr, p_sl1, 0, false, 1);
-                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128),
                     d_qsa_part_o, d_qsa_part_ml, d_attn_gate + 4096, d_attn_out + 4096, nullptr);
                 invalidate_q8();
                 linear(L.wo, d_attn_out, d_block_out, 2);
@@ -3834,7 +3855,7 @@ struct Qwen4Engine {
                          d_q, d_attn_gate, d_sl, 0, 1);
             if (sp_m) {
                 qsa_attend_gqa8_split<16>(n_layer, sid, d_q, nullptr, d_sl, 0, false, 1);
-                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256), 
+                k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128), 
                     d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
             } else {
                 qsa_attend_gqa8(n_layer, sid, d_q, d_attn_gate, nullptr, d_attn_out, nullptr, d_sl, 0, false, 1);
@@ -3930,7 +3951,7 @@ struct Qwen4Engine {
                              d_q, d_attn_gate, d_sl, 0, 1);
                 if (sp_m) {
                     qsa_attend_gqa8_split<16>(n_layer, sid, d_q, nullptr, d_sl, 0, false, 1);
-                    k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(256),
+                    k_qsa_gqa8_reduce<16>(q, dim3(16, 1), dim3(128),
                         d_qsa_part_o, d_qsa_part_ml, d_attn_gate, d_attn_out, nullptr);
                 } else {
                     qsa_attend_gqa8(n_layer, sid, d_q, d_attn_gate, nullptr, d_attn_out, nullptr, d_sl, 0, false, 1);

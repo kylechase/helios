@@ -1478,6 +1478,7 @@ __global__ void k_fp16_to_f32(const __half* __restrict__ src, float* __restrict_
 // ============================================================================
 
 // Fused grouped RMSNorm + optional Q8_1 (decode) OR direct FP16 (prefill) output!
+// Register-caches X for D=2048 (0 re-reads) + single __syncthreads()!
 __global__ void k_grouped_rmsnorm_q8(
     const float* __restrict__ X, const float* __restrict__ W,
     float* __restrict__ Y, block_q8_1_act* __restrict__ Yq,
@@ -1489,22 +1490,45 @@ __global__ void k_grouped_rmsnorm_q8(
     float*       y = Y ? (Y + (size_t(t) * G + g) * D) : nullptr;
     __half*    y16 = Y16 ? (Y16 + (size_t(t) * G + g) * D) : nullptr;
 
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = x[i]; ss += v * v; }
-    ss = warp_sum32(ss);
-    __shared__ float smem[8];
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total / float(D) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
-
     int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int nb_g = D >> 5;
     block_q8_1_act* yq_g = Yq ? (Yq + (size_t(t) * G + g) * nb_g) : nullptr;
+    __shared__ float smem[8];
+
+    if (D == 2048) {
+        float v_reg[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int idx = ((k * 8 + wave) << 5) + lane;
+            float v = x[idx];
+            v_reg[k] = v;
+            ss += v * v;
+        }
+        ss = warp_sum32(ss);
+        if (lane == 0) smem[wave] = ss;
+        __syncthreads();
+        float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+        float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int b = k * 8 + wave;
+            int idx = (b << 5) + lane;
+            float val = v_reg[k] * inv * w[idx];
+            if (y) y[idx] = val;
+            if (y16) y16[idx] = __float2half(val);
+            if (yq_g) store_q8_1_lane(yq_g[b], val, lane);
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) { float v = x[i]; ss += v * v; }
+    ss = warp_sum32(ss);
+    if (lane == 0) smem[wave] = ss;
+    __syncthreads();
+    float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+    float inv = rsqrtf(total / float(D) + eps);
     for (int b = wave; b < nb_g; b += 8) {
         int idx = (b << 5) + lane;
         float val = x[idx] * inv * w[idx];
@@ -1549,6 +1573,7 @@ __global__ void k_hc_gated_mean_fp16(
 }
 
 // Fused HC combine + next grouped RMSNorm + optional Q8_1 (decode) OR direct FP16 (prefill)!
+// Register-caches res_hc for D=2048 (0 re-reads) + single __syncthreads()!
 __global__ void k_hc_combine_and_norm_q8(
     float* __restrict__ res_hc, const float* __restrict__ out,
     const float* __restrict__ lo_inj, const float* __restrict__ w_norm,
@@ -1564,6 +1589,39 @@ __global__ void k_hc_combine_and_norm_q8(
     float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
     float scale = 2.0f / (1.0f + expf(-inj));
 
+    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int nb_g = D >> 5;
+    block_q8_1_act* yq_g = Yq ? (Yq + (size_t(t) * G + g) * nb_g) : nullptr;
+    __shared__ float smem[8];
+
+    if (D == 2048) {
+        float v_reg[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int idx = ((k * 8 + wave) << 5) + lane;
+            float v = x[idx] + o[idx] * scale;
+            x[idx] = v;
+            v_reg[k] = v;
+            ss += v * v;
+        }
+        ss = warp_sum32(ss);
+        if (lane == 0) smem[wave] = ss;
+        __syncthreads();
+        float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+        float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int b = k * 8 + wave;
+            int idx = (b << 5) + lane;
+            float val = v_reg[k] * inv * w[idx];
+            if (y) y[idx] = val;
+            if (y16) y16[idx] = __float2half(val);
+            if (yq_g) store_q8_1_lane(yq_g[b], val, lane);
+        }
+        return;
+    }
+
     float ss = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float v = x[i] + o[i] * scale;
@@ -1571,19 +1629,10 @@ __global__ void k_hc_combine_and_norm_q8(
         ss += v * v;
     }
     ss = warp_sum32(ss);
-    __shared__ float smem[8];
-    if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+    if (lane == 0) smem[wave] = ss;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total / float(D) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
-
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int nb_g = D >> 5;
-    block_q8_1_act* yq_g = Yq ? (Yq + (size_t(t) * G + g) * nb_g) : nullptr;
+    float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+    float inv = rsqrtf(total / float(D) + eps);
     for (int b = wave; b < nb_g; b += 8) {
         int idx = (b << 5) + lane;
         float val = x[idx] * inv * w[idx];
@@ -1593,7 +1642,7 @@ __global__ void k_hc_combine_and_norm_q8(
     }
 }
 
-// Separate lean Prefill-only float4+register-cached HC combine+norm (keeps decode k_hc_combine_and_norm_q8 at 19 VGPRs!)
+// Separate lean Prefill-only float4+register-cached HC combine+norm (1 barrier!)
 __global__ void k_hc_combine_and_norm_fp16(
     float* __restrict__ res_hc, const float* __restrict__ out,
     const float* __restrict__ lo_inj, const float* __restrict__ w_norm,
@@ -1618,12 +1667,8 @@ __global__ void k_hc_combine_and_norm_fp16(
     __shared__ float smem[8];
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
+    float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+    float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
     float4 ww0 = w4[i0], ww1 = w4[i1];
     __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
     __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -1662,12 +1707,12 @@ __global__ void k_hc_combine_defer_norm_fp16(
         const float4* o4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(out_raw) + size_t(t) * 2048);
         b0 = o4[i0]; b1 = o4[i1];
     }
-    __shared__ float smem[8];
+    __shared__ float smem[4][8];
 
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         float inj = lo_inj[size_t(t) * (lr + 4) + lr + g];
-        float scale = 2.0f / (1.0f + __expf(-inj));
+        float scale = 2.0f / (1.0f + expf(-inj));
         if (threadIdx.x == 0) attn_scale_out[size_t(t) * 4 + g] = scale;
 
         const float4* x4 = reinterpret_cast<const float4*>(res_hc + (size_t(t) * 4 + g) * 2048);
@@ -1681,14 +1726,11 @@ __global__ void k_hc_combine_defer_norm_fp16(
         float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                  + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
         ss = warp_sum32(ss);
-        if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+        if ((threadIdx.x & 31) == 0) smem[g][threadIdx.x >> 5] = ss;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
-            smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-        }
-        __syncthreads();
-        float inv = smem[0];
+        float total = smem[g][0] + smem[g][1] + smem[g][2] + smem[g][3]
+                    + smem[g][4] + smem[g][5] + smem[g][6] + smem[g][7];
+        float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
         float4 ww0 = w4[i0], ww1 = w4[i1];
         __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
         __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -1698,7 +1740,6 @@ __global__ void k_hc_combine_defer_norm_fp16(
         memcpy(&u0.x, &h00, 4); memcpy(&u0.y, &h01, 4);
         memcpy(&u1.x, &h10, 4); memcpy(&u1.y, &h11, 4);
         y16u[i0] = u0; y16u[i1] = u1;
-        if (g < 3) __syncthreads();
     }
 }
 
@@ -1724,7 +1765,7 @@ __global__ void k_hc_combine_moe_and_norm_fp16(
 
     __shared__ int32_t s_pad[8];
     __shared__ float   s_tw[8];
-    __shared__ float   smem[8];
+    __shared__ float   smem[4][8];
     if (threadIdx.x < 8) {
         int pair = t * 8 + threadIdx.x;
         s_pad[threadIdx.x] = pair_to_pad[pair];
@@ -1803,14 +1844,11 @@ __global__ void k_hc_combine_moe_and_norm_fp16(
             float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                      + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
             ss = warp_sum32(ss);
-            if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
+            if ((threadIdx.x & 31) == 0) smem[g][threadIdx.x >> 5] = ss;
             __syncthreads();
-            if (threadIdx.x == 0) {
-                float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
-                smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-            }
-            __syncthreads();
-            float inv = smem[0];
+            float total = smem[g][0] + smem[g][1] + smem[g][2] + smem[g][3]
+                        + smem[g][4] + smem[g][5] + smem[g][6] + smem[g][7];
+            float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
             const float4* w4 = reinterpret_cast<const float4*>(w_norm + size_t(g) * 2048);
             uint2*      y16u = reinterpret_cast<uint2*>(Y16 + (size_t(t) * 4 + g) * 2048);
             float4 ww0 = w4[i0], ww1 = w4[i1];
@@ -1822,7 +1860,6 @@ __global__ void k_hc_combine_moe_and_norm_fp16(
             memcpy(&u0.x, &h00, 4); memcpy(&u0.y, &h01, 4);
             memcpy(&u1.x, &h10, 4); memcpy(&u1.y, &h11, 4);
             y16u[i0] = u0; y16u[i1] = u1;
-            if (g < 3) __syncthreads();
         }
     }
 }
@@ -1843,12 +1880,8 @@ __global__ void k_grouped_rmsnorm_fp16(
     __shared__ float smem[8];
     if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = ss;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f; for (int i = 0; i < 8; ++i) total += smem[i];
-        smem[0] = rsqrtf(total * (1.0f / 2048.0f) + eps);
-    }
-    __syncthreads();
-    float inv = smem[0];
+    float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+    float inv = rsqrtf(total * (1.0f / 2048.0f) + eps);
     float4 ww0 = w4[i0], ww1 = w4[i1];
     __half2 h00 = __floats2half2_rn(a0.x * inv * ww0.x, a0.y * inv * ww0.y);
     __half2 h01 = __floats2half2_rn(a0.z * inv * ww0.z, a0.w * inv * ww0.w);
@@ -2699,7 +2732,7 @@ __global__ void k_gdn_unpack_out_fp16(const __half* __restrict__ O_chunks, float
     out_all[size_t(t) * 4096 + hv * 128 + i] = __half2float(O_chunks[((size_t(c) * 32 + hv) * 64 + r) * 128 + i]);
 }
 
-// Fused GDN RMSNorm + Sigmoid Gate + optional Q8_1 quantization of output -> deletes 30 kernels!
+// Fused GDN RMSNorm + Sigmoid Gate + optional Q8_1 quantization of output (single barrier!)
 __global__ void k_gdn_norm_gate_q8(
     float* __restrict__ out_all, block_q8_1_act* __restrict__ out_q8,
     const float* __restrict__ qkvz, const float* __restrict__ w_norm, float eps)
@@ -2712,10 +2745,9 @@ __global__ void k_gdn_norm_gate_q8(
     __shared__ float smem[4];
     if (lane == 0) smem[wave] = ss;
     __syncthreads();
-    if (i == 0) smem[0] = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + eps);
-    __syncthreads();
+    float inv = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) * (1.0f / 128.0f) + eps);
     float z = qkvz[size_t(t) * 12288 + 8192 + hv * 128 + i];
-    float val = (v * smem[0] * w_norm[i]) / (1.0f + expf(-z));
+    float val = (v * inv * w_norm[i]) / (1.0f + expf(-z));
     y[i] = val;
     if (out_q8) store_q8_1_lane(out_q8[size_t(t) * 128 + hv * 4 + wave], val, lane);
 }
