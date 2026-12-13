@@ -1766,7 +1766,7 @@ struct Qwen4Engine {
             };
             bool up_wmma_ok = (w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) && hc == 4 && hc_lr == 256;
             if (w_down_inj.type == GGML_HALO_Q8_0 && up_wmma_ok && hc_dim == 8192 && T >= 64) {
-                // Single-pass FUSED W8A8 INT8-WMMA HC down_inject + SiLU (2x matrix-core rate, reads X once!)
+                // Single-pass FUSED W8A8 INT8-WMMA HC down_inject + SiLU (r-outer, 2x matrix-core rate!)
                 k_hc_down_inj_w8a8_256x32<<<(T + 31) / 32, 256, 0, stream>>>(
                     w_down_inj.ptr, w_down_inj.row_bytes, d_xn_fp16, d_w_fp16,
                     has_inj ? d_lo_inj : nullptr, T, hc_dim, inv_hc, has_inj);

@@ -593,29 +593,44 @@ inline void k_moe_gu_pair_xmx_i8(
         float*  swm_dst      = is_up ? sh.st.sWum : sh.st.sWgm;
         constexpr size_t SC_OFF = 64 * 16; // 1024 B
 
-        for (int k64 = 0; k64 < 32; ++k64) {
-            int8_t* dx = &sh.st.sX[xr][xh << 5];
+        uint4 rx0{0, 0, 0, 0}, rx1{0, 0, 0, 0}, rw{0, 0, 0, 0};
+        float rxd = 0.0f, rxs = 0.0f, rwd = 0.0f, rwm = 0.0f;
+
+        auto fetch_k64 = [&](int k64) {
             if (x_base) {
                 const int8_t* sx = x_base + (k64 << 6) + (xh << 5);
-                *reinterpret_cast<uint4*>(dx + 0)  = *reinterpret_cast<const uint4*>(sx + 0);
-                *reinterpret_cast<uint4*>(dx + 16) = *reinterpret_cast<const uint4*>(sx + 16);
+                rx0 = *reinterpret_cast<const uint4*>(sx + 0);
+                rx1 = *reinterpret_cast<const uint4*>(sx + 16);
                 if (xh == 0) {
-                    sh.st.sXd[xr] = xd_base[k64];
-                    if constexpr (HAS_M) sh.st.sXs[xr] = xs_base[k64];
-                }
-            } else {
-                *reinterpret_cast<uint4*>(dx + 0)  = uint4{0, 0, 0, 0};
-                *reinterpret_cast<uint4*>(dx + 16) = uint4{0, 0, 0, 0};
-                if (xh == 0) {
-                    sh.st.sXd[xr] = 0.0f;
-                    if constexpr (HAS_M) sh.st.sXs[xr] = 0.0f;
+                    rxd = xd_base[k64];
+                    if constexpr (HAS_M) rxs = xs_base[k64];
                 }
             }
-
             const int boff = ((k64 << 1) + w_k32) << 4;
-            uint4 q = *reinterpret_cast<const uint4*>(w_row + boff);
-            uint32_t l0 = q.x & 0x0F0F0F0Fu, l1 = q.y & 0x0F0F0F0Fu, l2 = q.z & 0x0F0F0F0Fu, l3 = q.w & 0x0F0F0F0Fu;
-            uint32_t h0 = (q.x >> 4) & 0x0F0F0F0Fu, h1 = (q.y >> 4) & 0x0F0F0F0Fu, h2 = (q.z >> 4) & 0x0F0F0F0Fu, h3 = (q.w >> 4) & 0x0F0F0F0Fu;
+            rw = *reinterpret_cast<const uint4*>(w_row + boff);
+            if (w_k32 == 0) {
+                if constexpr (HAS_M) {
+                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + SC_OFF)[k64]);
+                    rwd = dm.x;
+                    rwm = dm.y;
+                } else {
+                    rwd = __half2float(reinterpret_cast<const __half*>(w_row + SC_OFF)[k64]);
+                }
+            }
+        };
+
+        auto commit_k64 = [&](int k64) {
+            if (x_base || k64 == 0) {
+                int8_t* dx = &sh.st.sX[xr][xh << 5];
+                *reinterpret_cast<uint4*>(dx + 0)  = rx0;
+                *reinterpret_cast<uint4*>(dx + 16) = rx1;
+                if (xh == 0) {
+                    sh.st.sXd[xr] = rxd;
+                    if constexpr (HAS_M) sh.st.sXs[xr] = rxs;
+                }
+            }
+            uint32_t l0 = rw.x & 0x0F0F0F0Fu, l1 = rw.y & 0x0F0F0F0Fu, l2 = rw.z & 0x0F0F0F0Fu, l3 = rw.w & 0x0F0F0F0Fu;
+            uint32_t h0 = (rw.x >> 4) & 0x0F0F0F0Fu, h1 = (rw.y >> 4) & 0x0F0F0F0Fu, h2 = (rw.z >> 4) & 0x0F0F0F0Fu, h3 = (rw.w >> 4) & 0x0F0F0F0Fu;
             uint4 ulo, uhi;
             if constexpr (HAS_M) {
                 ulo = uint4{l0, l1, l2, l3};
@@ -627,15 +642,19 @@ inline void k_moe_gu_pair_xmx_i8(
             *reinterpret_cast<uint4*>(sw_dst_row + (w_k32 << 5) + 0)  = ulo;
             *reinterpret_cast<uint4*>(sw_dst_row + (w_k32 << 5) + 16) = uhi;
             if (w_k32 == 0) {
-                if constexpr (HAS_M) {
-                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + SC_OFF)[k64]);
-                    swd_dst[ld_row] = dm.x;
-                    swm_dst[ld_row] = dm.y;
-                } else {
-                    swd_dst[ld_row] = __half2float(reinterpret_cast<const __half*>(w_row + SC_OFF)[k64]);
-                }
+                swd_dst[ld_row] = rwd;
+                if constexpr (HAS_M) swm_dst[ld_row] = rwm;
             }
+        };
+
+        const int c_col = int(std::get<1>(sycl::ext::oneapi::detail::get_wi_data(sg, ag[0])[0].get_coord()));
+        const int cc_sg = sg_n * 16 + c_col;
+
+        fetch_k64(0);
+        for (int k64 = 0; k64 < 32; ++k64) {
+            commit_k64(k64);
             sycl::group_barrier(it.get_group());
+            if (k64 + 1 < 32) fetch_k64(k64 + 1);
 
             if (active_m) {
                 sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::b, 32, 16, sycl_m::layout::col_major> mBg0, mBu0, mBg1, mBu1;
@@ -644,20 +663,28 @@ inline void k_moe_gu_pair_xmx_i8(
                 sycl_m::joint_matrix_load(sg, mBg1, xmx_local_ptr(&sh.st.sWg[sg_n * 16][32]), LD_I8);
                 sycl_m::joint_matrix_load(sg, mBu1, xmx_local_ptr(&sh.st.sWu[sg_n * 16][32]), LD_I8);
 
+                const float wgd = sh.st.sWgd[cc_sg];
+                const float wud = sh.st.sWud[cc_sg];
+                float wgm = 0.0f, wum = 0.0f;
+                if constexpr (HAS_M) {
+                    wgm = sh.st.sWgm[cc_sg];
+                    wum = sh.st.sWum[cc_sg];
+                }
+
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
                     const int r_base = m_base + mi * 8;
                     if (r_base >= cnt) break;
-                    sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::a, 8, 32, sycl_m::layout::row_major> mA0, mA1;
+                    sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::a, 8, 32, sycl_m::layout::row_major> mA;
                     sycl_m::joint_matrix<sycl::sub_group, int32_t, sycl_m::use::accumulator, 8, 16> cg, cu;
                     sycl_m::joint_matrix_fill(sg, cg, 0);
                     sycl_m::joint_matrix_fill(sg, cu, 0);
-                    sycl_m::joint_matrix_load(sg, mA0, xmx_local_ptr(&sh.st.sX[r_base][0]),  LD_I8);
-                    sycl_m::joint_matrix_load(sg, mA1, xmx_local_ptr(&sh.st.sX[r_base][32]), LD_I8);
-                    sycl_m::joint_matrix_mad(sg, cg, mA0, mBg0, cg);
-                    sycl_m::joint_matrix_mad(sg, cu, mA0, mBu0, cu);
-                    sycl_m::joint_matrix_mad(sg, cg, mA1, mBg1, cg);
-                    sycl_m::joint_matrix_mad(sg, cu, mA1, mBu1, cu);
+                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sh.st.sX[r_base][0]), LD_I8);
+                    sycl_m::joint_matrix_mad(sg, cg, mA, mBg0, cg);
+                    sycl_m::joint_matrix_mad(sg, cu, mA, mBu0, cu);
+                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sh.st.sX[r_base][32]), LD_I8);
+                    sycl_m::joint_matrix_mad(sg, cg, mA, mBg1, cg);
+                    sycl_m::joint_matrix_mad(sg, cu, mA, mBu1, cu);
 
                     auto wig = sycl::ext::oneapi::detail::get_wi_data(sg, ag[mi]);
                     auto wiu = sycl::ext::oneapi::detail::get_wi_data(sg, au[mi]);
@@ -667,17 +694,16 @@ inline void k_moe_gu_pair_xmx_i8(
                     for (int i = 0; i < int(wig.length()); ++i) {
                         auto [r, c] = wig[i].get_coord();
                         const int rr = r_base + int(r);
-                        const int cc = sg_n * 16 + int(c);
                         const float xd = sh.st.sXd[rr];
                         float fg = wig[i];
                         float fu = wiu[i];
                         if constexpr (HAS_M) {
                             const float xs = sh.st.sXs[rr];
-                            fg += sh.st.sWgd[cc] * xd * float(int32_t(wcg[i])) + sh.st.sWgm[cc] * xs;
-                            fu += sh.st.sWud[cc] * xd * float(int32_t(wcu[i])) + sh.st.sWum[cc] * xs;
+                            fg += wgd * xd * float(int32_t(wcg[i])) + wgm * xs;
+                            fu += wud * xd * float(int32_t(wcu[i])) + wum * xs;
                         } else {
-                            fg += sh.st.sWgd[cc] * xd * float(int32_t(wcg[i]));
-                            fu += sh.st.sWud[cc] * xd * float(int32_t(wcu[i]));
+                            fg += wgd * xd * float(int32_t(wcg[i]));
+                            fu += wud * xd * float(int32_t(wcu[i]));
                         }
                         wig[i] = fg;
                         wiu[i] = fu;
@@ -702,7 +728,7 @@ inline void k_moe_gu_pair_xmx_i8(
                     xmx_apply_coord2(sg, ag[mi], au[mi], [&](float& g, float& u, size_t r, size_t c) {
                         if (r_base + int(r) < cnt) {
                             sh.sOut[local_m_base + mi * 8 + int(r)][sg_n * 16 + int(c)] =
-                                (g / (1.0f + expf(-g))) * u;
+                                (g / (1.0f + sycl::native::exp(-g))) * u;
                         }
                     });
                 }
@@ -807,29 +833,44 @@ inline void k_moe_dn_xmx_i8(
         const uint8_t* w_row_ptr = W_down_exps + size_t(e) * exp_stride_dn + size_t(n0 + ld_row) * rb_dn;
         constexpr size_t SC_OFF = 16 * 16; // 256 B
 
-        for (int k64 = 0; k64 < 8; ++k64) {
-            int8_t* dx = &sh.st.sX[xr][xh << 5];
+        uint4 rx0{0, 0, 0, 0}, rx1{0, 0, 0, 0}, rw{0, 0, 0, 0};
+        float rxd = 0.0f, rxs = 0.0f, rwd = 0.0f, rwm = 0.0f;
+
+        auto fetch_k64 = [&](int k64) {
             if (x_base) {
                 const int8_t* sx = x_base + (k64 << 6) + (xh << 5);
-                *reinterpret_cast<uint4*>(dx + 0)  = *reinterpret_cast<const uint4*>(sx + 0);
-                *reinterpret_cast<uint4*>(dx + 16) = *reinterpret_cast<const uint4*>(sx + 16);
+                rx0 = *reinterpret_cast<const uint4*>(sx + 0);
+                rx1 = *reinterpret_cast<const uint4*>(sx + 16);
                 if (xh == 0) {
-                    sh.st.sXd[xr] = xd_base[k64];
-                    if constexpr (HAS_M) sh.st.sXs[xr] = xs_base[k64];
-                }
-            } else {
-                *reinterpret_cast<uint4*>(dx + 0)  = uint4{0, 0, 0, 0};
-                *reinterpret_cast<uint4*>(dx + 16) = uint4{0, 0, 0, 0};
-                if (xh == 0) {
-                    sh.st.sXd[xr] = 0.0f;
-                    if constexpr (HAS_M) sh.st.sXs[xr] = 0.0f;
+                    rxd = xd_base[k64];
+                    if constexpr (HAS_M) rxs = xs_base[k64];
                 }
             }
-
             const int boff = ((k64 << 1) + w_k32) << 4;
-            uint4 qw = *reinterpret_cast<const uint4*>(w_row_ptr + boff);
-            uint32_t l0 = qw.x & 0x0F0F0F0Fu, l1 = qw.y & 0x0F0F0F0Fu, l2 = qw.z & 0x0F0F0F0Fu, l3 = qw.w & 0x0F0F0F0Fu;
-            uint32_t h0 = (qw.x >> 4) & 0x0F0F0F0Fu, h1 = (qw.y >> 4) & 0x0F0F0F0Fu, h2 = (qw.z >> 4) & 0x0F0F0F0Fu, h3 = (qw.w >> 4) & 0x0F0F0F0Fu;
+            rw = *reinterpret_cast<const uint4*>(w_row_ptr + boff);
+            if (w_k32 == 0) {
+                if constexpr (HAS_M) {
+                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row_ptr + SC_OFF)[k64]);
+                    rwd = dm.x;
+                    rwm = dm.y;
+                } else {
+                    rwd = __half2float(reinterpret_cast<const __half*>(w_row_ptr + SC_OFF)[k64]);
+                }
+            }
+        };
+
+        auto commit_k64 = [&](int k64) {
+            if (x_base || k64 == 0) {
+                int8_t* dx = &sh.st.sX[xr][xh << 5];
+                *reinterpret_cast<uint4*>(dx + 0)  = rx0;
+                *reinterpret_cast<uint4*>(dx + 16) = rx1;
+                if (xh == 0) {
+                    sh.st.sXd[xr] = rxd;
+                    if constexpr (HAS_M) sh.st.sXs[xr] = rxs;
+                }
+            }
+            uint32_t l0 = rw.x & 0x0F0F0F0Fu, l1 = rw.y & 0x0F0F0F0Fu, l2 = rw.z & 0x0F0F0F0Fu, l3 = rw.w & 0x0F0F0F0Fu;
+            uint32_t h0 = (rw.x >> 4) & 0x0F0F0F0Fu, h1 = (rw.y >> 4) & 0x0F0F0F0Fu, h2 = (rw.z >> 4) & 0x0F0F0F0Fu, h3 = (rw.w >> 4) & 0x0F0F0F0Fu;
             uint4 ulo, uhi;
             if constexpr (HAS_M) {
                 ulo = uint4{l0, l1, l2, l3};
@@ -841,15 +882,20 @@ inline void k_moe_dn_xmx_i8(
             *reinterpret_cast<uint4*>(&sh.st.sW[ld_row][(w_k32 << 5) + 0])  = ulo;
             *reinterpret_cast<uint4*>(&sh.st.sW[ld_row][(w_k32 << 5) + 16]) = uhi;
             if (w_k32 == 0) {
-                if constexpr (HAS_M) {
-                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row_ptr + SC_OFF)[k64]);
-                    sh.st.sWd[ld_row] = dm.x;
-                    sh.st.sWm[ld_row] = dm.y;
-                } else {
-                    sh.st.sWd[ld_row] = __half2float(reinterpret_cast<const __half*>(w_row_ptr + SC_OFF)[k64]);
-                }
+                sh.st.sWd[ld_row] = rwd;
+                if constexpr (HAS_M) sh.st.sWm[ld_row] = rwm;
             }
+        };
+
+        const int c_col = int(std::get<1>(sycl::ext::oneapi::detail::get_wi_data(sg, acc0[0])[0].get_coord()));
+        const int cc0_sg = sg_n * 32 + c_col;
+        const int cc1_sg = cc0_sg + 16;
+
+        fetch_k64(0);
+        for (int k64 = 0; k64 < 8; ++k64) {
+            commit_k64(k64);
             sycl::group_barrier(it.get_group());
+            if (k64 + 1 < 8) fetch_k64(k64 + 1);
 
             if (active_m) {
                 sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::b, 32, 16, sycl_m::layout::col_major> mB00, mB01, mB10, mB11;
@@ -858,20 +904,28 @@ inline void k_moe_dn_xmx_i8(
                 sycl_m::joint_matrix_load(sg, mB10, xmx_local_ptr(&sh.st.sW[sg_n * 32 + 16][0]),  LD_I8);
                 sycl_m::joint_matrix_load(sg, mB11, xmx_local_ptr(&sh.st.sW[sg_n * 32 + 16][32]), LD_I8);
 
+                const float wd0 = sh.st.sWd[cc0_sg];
+                const float wd1 = sh.st.sWd[cc1_sg];
+                float wm0 = 0.0f, wm1 = 0.0f;
+                if constexpr (HAS_M) {
+                    wm0 = sh.st.sWm[cc0_sg];
+                    wm1 = sh.st.sWm[cc1_sg];
+                }
+
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
                     const int r_base = m_base + mi * 8;
                     if (r_base >= cnt) break;
-                    sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::a, 8, 32, sycl_m::layout::row_major> mA0, mA1;
+                    sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::a, 8, 32, sycl_m::layout::row_major> mA;
                     sycl_m::joint_matrix<sycl::sub_group, int32_t, sycl_m::use::accumulator, 8, 16> c0, c1;
                     sycl_m::joint_matrix_fill(sg, c0, 0);
                     sycl_m::joint_matrix_fill(sg, c1, 0);
-                    sycl_m::joint_matrix_load(sg, mA0, xmx_local_ptr(&sh.st.sX[r_base][0]),  LD_I8);
-                    sycl_m::joint_matrix_load(sg, mA1, xmx_local_ptr(&sh.st.sX[r_base][32]), LD_I8);
-                    sycl_m::joint_matrix_mad(sg, c0, mA0, mB00, c0);
-                    sycl_m::joint_matrix_mad(sg, c1, mA0, mB10, c1);
-                    sycl_m::joint_matrix_mad(sg, c0, mA1, mB01, c0);
-                    sycl_m::joint_matrix_mad(sg, c1, mA1, mB11, c1);
+                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sh.st.sX[r_base][0]), LD_I8);
+                    sycl_m::joint_matrix_mad(sg, c0, mA, mB00, c0);
+                    sycl_m::joint_matrix_mad(sg, c1, mA, mB10, c1);
+                    sycl_m::joint_matrix_load(sg, mA, xmx_local_ptr(&sh.st.sX[r_base][32]), LD_I8);
+                    sycl_m::joint_matrix_mad(sg, c0, mA, mB01, c0);
+                    sycl_m::joint_matrix_mad(sg, c1, mA, mB11, c1);
 
                     auto w0 = sycl::ext::oneapi::detail::get_wi_data(sg, acc0[mi]);
                     auto w1 = sycl::ext::oneapi::detail::get_wi_data(sg, acc1[mi]);
@@ -881,18 +935,16 @@ inline void k_moe_dn_xmx_i8(
                     for (int i = 0; i < int(w0.length()); ++i) {
                         auto [r, c] = w0[i].get_coord();
                         const int rr = r_base + int(r);
-                        const int cc0 = sg_n * 32 + int(c);
-                        const int cc1 = cc0 + 16;
                         const float xd = sh.st.sXd[rr];
                         float f0 = w0[i];
                         float f1 = w1[i];
                         if constexpr (HAS_M) {
                             const float xs = sh.st.sXs[rr];
-                            f0 += sh.st.sWd[cc0] * xd * float(int32_t(wc0[i])) + sh.st.sWm[cc0] * xs;
-                            f1 += sh.st.sWd[cc1] * xd * float(int32_t(wc1[i])) + sh.st.sWm[cc1] * xs;
+                            f0 += wd0 * xd * float(int32_t(wc0[i])) + wm0 * xs;
+                            f1 += wd1 * xd * float(int32_t(wc1[i])) + wm1 * xs;
                         } else {
-                            f0 += sh.st.sWd[cc0] * xd * float(int32_t(wc0[i]));
-                            f1 += sh.st.sWd[cc1] * xd * float(int32_t(wc1[i]));
+                            f0 += wd0 * xd * float(int32_t(wc0[i]));
+                            f1 += wd1 * xd * float(int32_t(wc1[i]));
                         }
                         w0[i] = f0;
                         w1[i] = f1;
@@ -1700,33 +1752,52 @@ inline void k_hc_up_gated_mean_xmx_i8(
         const int w_k32 = tid & 1;  // 0..1
         const uint8_t* w_row = W_up + size_t((w_r & 3) * D + bd + (w_r >> 2)) * w_rb;
 
-        for (int k64 = 0; k64 < 4; ++k64) { // K = 256 = 4 * 64!
+        uint4 rx{0, 0, 0, 0}, rw0{0, 0, 0, 0}, rw1{0, 0, 0, 0};
+        float rxd = 0.0f, rxs = 0.0f, rwd = 0.0f, rwm = 0.0f;
+
+        auto fetch_k64 = [&](int k64) {
             if (x_base) {
-                *reinterpret_cast<uint4*>(&sh.m.sX[x_t][x_q << 4]) =
-                    *reinterpret_cast<const uint4*>(x_base + (k64 << 6) + (x_q << 4));
+                rx = *reinterpret_cast<const uint4*>(x_base + (k64 << 6) + (x_q << 4));
                 if (x_q < 2) {
-                    sh.m.sXd[x_q][x_t] = xd_base[(k64 << 1) + x_q];
-                    if constexpr (HAS_M) sh.m.sXs[x_q][x_t] = xs_base[(k64 << 1) + x_q];
-                }
-            } else {
-                *reinterpret_cast<uint4*>(&sh.m.sX[x_t][x_q << 4]) = uint4{0, 0, 0, 0};
-                if (x_q < 2) {
-                    sh.m.sXd[x_q][x_t] = 0.0f;
-                    if constexpr (HAS_M) sh.m.sXs[x_q][x_t] = 0.0f;
+                    rxd = xd_base[(k64 << 1) + x_q];
+                    if constexpr (HAS_M) rxs = xs_base[(k64 << 1) + x_q];
                 }
             }
-
             const int k_blk = (k64 << 1) + w_k32;
             if constexpr (QMODE == 8) {
                 const int off = k_blk << 5;
-                *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 0])  = *reinterpret_cast<const uint4*>(w_row + off + 0);
-                *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 16]) = *reinterpret_cast<const uint4*>(w_row + off + 16);
-                sh.m.sWd[w_k32][w_r] = __half2float(reinterpret_cast<const __half*>(w_row + 256)[k_blk]);
+                rw0 = *reinterpret_cast<const uint4*>(w_row + off + 0);
+                rw1 = *reinterpret_cast<const uint4*>(w_row + off + 16);
+                rwd = __half2float(reinterpret_cast<const __half*>(w_row + 256)[k_blk]);
             } else {
                 const int off = k_blk << 4;
-                uint4 qw = *reinterpret_cast<const uint4*>(w_row + off);
-                uint32_t l0 = qw.x & 0x0F0F0F0Fu, l1 = qw.y & 0x0F0F0F0Fu, l2 = qw.z & 0x0F0F0F0Fu, l3 = qw.w & 0x0F0F0F0Fu;
-                uint32_t h0 = (qw.x >> 4) & 0x0F0F0F0Fu, h1 = (qw.y >> 4) & 0x0F0F0F0Fu, h2 = (qw.z >> 4) & 0x0F0F0F0Fu, h3 = (qw.w >> 4) & 0x0F0F0F0Fu;
+                rw0 = *reinterpret_cast<const uint4*>(w_row + off);
+                const int sb = IS_GS64 ? k64 : k_blk;
+                if constexpr (HAS_M) {
+                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + 128)[sb]);
+                    rwd = dm.x;
+                    rwm = dm.y;
+                } else {
+                    rwd = __half2float(reinterpret_cast<const __half*>(w_row + 128)[sb]);
+                }
+            }
+        };
+
+        auto commit_k64 = [&](int k64) {
+            if (x_base || k64 == 0) {
+                *reinterpret_cast<uint4*>(&sh.m.sX[x_t][x_q << 4]) = rx;
+                if (x_q < 2) {
+                    sh.m.sXd[x_q][x_t] = rxd;
+                    if constexpr (HAS_M) sh.m.sXs[x_q][x_t] = rxs;
+                }
+            }
+            if constexpr (QMODE == 8) {
+                *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 0])  = rw0;
+                *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 16]) = rw1;
+                sh.m.sWd[w_k32][w_r] = rwd;
+            } else {
+                uint32_t l0 = rw0.x & 0x0F0F0F0Fu, l1 = rw0.y & 0x0F0F0F0Fu, l2 = rw0.z & 0x0F0F0F0Fu, l3 = rw0.w & 0x0F0F0F0Fu;
+                uint32_t h0 = (rw0.x >> 4) & 0x0F0F0F0Fu, h1 = (rw0.y >> 4) & 0x0F0F0F0Fu, h2 = (rw0.z >> 4) & 0x0F0F0F0Fu, h3 = (rw0.w >> 4) & 0x0F0F0F0Fu;
                 uint4 ulo, uhi;
                 if constexpr (HAS_M) {
                     ulo = uint4{l0, l1, l2, l3};
@@ -1737,16 +1808,20 @@ inline void k_hc_up_gated_mean_xmx_i8(
                 }
                 *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 0])  = ulo;
                 *reinterpret_cast<uint4*>(&sh.m.sW[w_r][(w_k32 << 5) + 16]) = uhi;
-                const int sb = IS_GS64 ? k64 : k_blk;
-                if constexpr (HAS_M) {
-                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + 128)[sb]);
-                    sh.m.sWd[w_k32][w_r] = dm.x;
-                    sh.m.sWm[w_k32][w_r] = dm.y;
-                } else {
-                    sh.m.sWd[w_k32][w_r] = __half2float(reinterpret_cast<const __half*>(w_row + 128)[sb]);
-                }
+                sh.m.sWd[w_k32][w_r] = rwd;
+                if constexpr (HAS_M) sh.m.sWm[w_k32][w_r] = rwm;
             }
+        };
+
+        const int c_col = int(std::get<1>(sycl::ext::oneapi::detail::get_wi_data(sg, acc00)[0].get_coord()));
+        const int cc0_sg = sg_n * 32 + c_col;
+        const int cc1_sg = cc0_sg + 16;
+
+        fetch_k64(0);
+        for (int k64 = 0; k64 < 4; ++k64) { // K = 256 = 4 * 64!
+            commit_k64(k64);
             sycl::group_barrier(it.get_group());
+            if (k64 + 1 < 4) fetch_k64(k64 + 1);
 
             #pragma unroll
             for (int g = 0; g < 2; ++g) {
@@ -1767,6 +1842,14 @@ inline void k_hc_up_gated_mean_xmx_i8(
                 sycl_m::joint_matrix_mad(sg, c10, mA1, mB0, c10);
                 sycl_m::joint_matrix_mad(sg, c11, mA1, mB1, c11);
 
+                const float wd0 = sh.m.sWd[g][cc0_sg];
+                const float wd1 = sh.m.sWd[g][cc1_sg];
+                float wm0 = 0.0f, wm1 = 0.0f;
+                if constexpr (HAS_M) {
+                    wm0 = sh.m.sWm[g][cc0_sg];
+                    wm1 = sh.m.sWm[g][cc1_sg];
+                }
+
                 {
                     auto w0 = sycl::ext::oneapi::detail::get_wi_data(sg, acc00);
                     auto w1 = sycl::ext::oneapi::detail::get_wi_data(sg, acc01);
@@ -1776,17 +1859,15 @@ inline void k_hc_up_gated_mean_xmx_i8(
                     for (int i = 0; i < int(w0.length()); ++i) {
                         auto [r, c] = w0[i].get_coord();
                         const int rr = sg_m * 16 + int(r);
-                        const int cc0 = sg_n * 32 + int(c);
-                        const int cc1 = cc0 + 16;
                         const float xd = sh.m.sXd[g][rr];
                         float f0 = w0[i], f1 = w1[i];
                         if constexpr (HAS_M) {
                             const float xs = sh.m.sXs[g][rr];
-                            f0 += sh.m.sWd[g][cc0] * xd * float(int32_t(u0[i])) + sh.m.sWm[g][cc0] * xs;
-                            f1 += sh.m.sWd[g][cc1] * xd * float(int32_t(u1[i])) + sh.m.sWm[g][cc1] * xs;
+                            f0 += wd0 * xd * float(int32_t(u0[i])) + wm0 * xs;
+                            f1 += wd1 * xd * float(int32_t(u1[i])) + wm1 * xs;
                         } else {
-                            f0 += sh.m.sWd[g][cc0] * xd * float(int32_t(u0[i]));
-                            f1 += sh.m.sWd[g][cc1] * xd * float(int32_t(u1[i]));
+                            f0 += wd0 * xd * float(int32_t(u0[i]));
+                            f1 += wd1 * xd * float(int32_t(u1[i]));
                         }
                         w0[i] = f0;
                         w1[i] = f1;
@@ -1801,17 +1882,15 @@ inline void k_hc_up_gated_mean_xmx_i8(
                     for (int i = 0; i < int(w0.length()); ++i) {
                         auto [r, c] = w0[i].get_coord();
                         const int rr = sg_m * 16 + 8 + int(r);
-                        const int cc0 = sg_n * 32 + int(c);
-                        const int cc1 = cc0 + 16;
                         const float xd = sh.m.sXd[g][rr];
                         float f0 = w0[i], f1 = w1[i];
                         if constexpr (HAS_M) {
                             const float xs = sh.m.sXs[g][rr];
-                            f0 += sh.m.sWd[g][cc0] * xd * float(int32_t(u0[i])) + sh.m.sWm[g][cc0] * xs;
-                            f1 += sh.m.sWd[g][cc1] * xd * float(int32_t(u1[i])) + sh.m.sWm[g][cc1] * xs;
+                            f0 += wd0 * xd * float(int32_t(u0[i])) + wm0 * xs;
+                            f1 += wd1 * xd * float(int32_t(u1[i])) + wm1 * xs;
                         } else {
-                            f0 += sh.m.sWd[g][cc0] * xd * float(int32_t(u0[i]));
-                            f1 += sh.m.sWd[g][cc1] * xd * float(int32_t(u1[i]));
+                            f0 += wd0 * xd * float(int32_t(u0[i]));
+                            f1 += wd1 * xd * float(int32_t(u1[i]));
                         }
                         w0[i] = f0;
                         w1[i] = f1;
@@ -1849,8 +1928,8 @@ inline void k_hc_up_gated_mean_xmx_i8(
                         uint32_t u = *reinterpret_cast<const uint32_t*>(xn_fp16 + (size_t(tok) * 4 + s) * D + bd + h0);
                         __half2 hx; std::memcpy(&hx, &u, 4);
                         float2 fx = __half22float2(hx);
-                        sum0 += fx.x / (1.0f + expf(-gA[s]));
-                        sum1 += fx.y / (1.0f + expf(-gB[s]));
+                        sum0 += fx.x / (1.0f + sycl::native::exp(-gA[s]));
+                        sum1 += fx.y / (1.0f + sycl::native::exp(-gB[s]));
                     }
                     const float out0 = sum0 * 0.25f;
                     const float out1 = sum1 * 0.25f;

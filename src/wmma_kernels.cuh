@@ -572,8 +572,8 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
 
 // ============================================================================
 // 0c. Single-Pass FUSED W8A8 INT8-WMMA HC down_inject + SiLU (HALO_Q8_0, N=256+4, K=8192)
-//     LDS-staged weights + on-the-fly 2-cycle DPP Q8 activation quantization (~120 VGPRs,
-//     0 spills, 2 blocks/CU, reads X ONCE, 2x INT8 WMMA throughput!).
+//     LDS-staged prefetched weights + on-the-fly 2-cycle DPP Q8 activation quantization,
+//     r-outer inner loop (halves s_a/s_dw LDS reads!), 0 spills, 2 blocks/CU!
 // ============================================================================
 __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
     const uint8_t* __restrict__ W, size_t w_rb,
@@ -604,10 +604,9 @@ __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
         __half s_out[EPI_HALFS];
     } sh;
 
-    // Weight loader: 256 threads cover 128 rows x 2 K32-blocks per pass (2 passes = 256 rows!)
-    int w_rr0    = tid >> 1; // 0..127
-    int w_k32    = tid & 1;  // 0..1
-    int w_rs0    = w_rr0 >> 4; // 0..7
+    int w_rr0    = tid >> 1;
+    int w_k32    = tid & 1;
+    int w_rs0    = w_rr0 >> 4;
     int w_rl     = w_rr0 & 15;
     int w_sc_idx = ((w_rl & 1) << 3) | (w_rl >> 1);
     const uint8_t* w_p0 = W + size_t(w_rr0) * w_rb;
@@ -617,7 +616,6 @@ __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
         sh.st.s_dw_inj[tid >> 4][tid & 15] = 0.0f;
     }
 
-    // Activation loader: 256 threads = 32 tokens x 2 K32-blocks x 4 threads/(tok, k32)
     int x_t   = tid >> 3;
     int x_kb  = (tid >> 2) & 1;
     int x_q   = tid & 3;
@@ -679,7 +677,7 @@ __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
         if (x_q == 0) sh.st.s_dx[x_kb][x_tt][x_tl] = dx;
     };
 
-    float acc[2][2][8]; // [row_tile 0..1][tok_tile 0..1][l 0..7]
+    float acc[2][2][8];
     float acci[2][2];
     #pragma unroll
     for (int r = 0; r < 2; ++r)
@@ -696,23 +694,24 @@ __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
         if (kb0 + BK < nb) fetch_stage(kb0 + BK);
         __builtin_amdgcn_sched_barrier(0);
 
+        // r-outer loop: reads s_a & s_dw ONCE per row-tile and reuses across BOTH token tiles j=0,1!
         #pragma unroll 1
         for (int kb = 0; kb < BK; ++kb) {
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                int32x4_t b0 = sh.st.s_b[kb][j][0][sub_lane];
-                int32x4_t b1 = sh.st.s_b[kb][j][1][sub_lane];
-                float dx = sh.st.s_dx[kb][j][sub_lane];
+            for (int r = 0; r < 2; ++r) {
+                int rs = wave * 2 + r;
+                int32x4_t a0 = sh.st.s_a[kb][rs][0][sub_lane];
+                int32x4_t a1 = sh.st.s_a[kb][rs][1][sub_lane];
+                float4 d_lo = *reinterpret_cast<const float4*>(&sh.st.s_dw[kb][rs][half_id * 8]);
+                float4 d_hi = *reinterpret_cast<const float4*>(&sh.st.s_dw[kb][rs][half_id * 8 + 4]);
                 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    int rs = wave * 2 + r;
-                    int32x4_t a0 = sh.st.s_a[kb][rs][0][sub_lane];
-                    int32x4_t a1 = sh.st.s_a[kb][rs][1][sub_lane];
+                for (int j = 0; j < 2; ++j) {
+                    int32x4_t b0 = sh.st.s_b[kb][j][0][sub_lane];
+                    int32x4_t b1 = sh.st.s_b[kb][j][1][sub_lane];
+                    float dx = sh.st.s_dx[kb][j][sub_lane];
                     int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, c, false);
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, c, false);
-                    float4 d_lo = *reinterpret_cast<const float4*>(&sh.st.s_dw[kb][rs][half_id * 8]);
-                    float4 d_hi = *reinterpret_cast<const float4*>(&sh.st.s_dw[kb][rs][half_id * 8 + 4]);
                     acc[r][j][0] = fmaf(d_lo.x * dx, float(c[0]), acc[r][j][0]);
                     acc[r][j][1] = fmaf(d_lo.y * dx, float(c[1]), acc[r][j][1]);
                     acc[r][j][2] = fmaf(d_lo.z * dx, float(c[2]), acc[r][j][2]);
@@ -722,16 +721,24 @@ __global__ void __launch_bounds__(256) k_hc_down_inj_w8a8_256x32(
                     acc[r][j][6] = fmaf(d_hi.z * dx, float(c[6]), acc[r][j][6]);
                     acc[r][j][7] = fmaf(d_hi.w * dx, float(c[7]), acc[r][j][7]);
                 }
-                if (has_inj && wave == 0) {
-                    int32x4_t ai0 = sh.st.s_a_inj[kb][0][sub_lane];
-                    int32x4_t ai1 = sh.st.s_a_inj[kb][1][sub_lane];
+                __builtin_amdgcn_sched_barrier(0);
+            }
+            if (has_inj && wave == 0) {
+                int32x4_t ai0 = sh.st.s_a_inj[kb][0][sub_lane];
+                int32x4_t ai1 = sh.st.s_a_inj[kb][1][sub_lane];
+                float di0 = sh.st.s_dw_inj[kb][half_id * 8 + 0];
+                float di1 = sh.st.s_dw_inj[kb][half_id * 8 + 1];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int32x4_t b0 = sh.st.s_b[kb][j][0][sub_lane];
+                    int32x4_t b1 = sh.st.s_b[kb][j][1][sub_lane];
+                    float dx = sh.st.s_dx[kb][j][sub_lane];
                     int32x8_t ci = {0, 0, 0, 0, 0, 0, 0, 0};
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ai0, true, b0, ci, false);
                     ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ai1, true, b1, ci, false);
-                    acci[j][0] = fmaf(sh.st.s_dw_inj[kb][half_id * 8 + 0] * dx, float(ci[0]), acci[j][0]);
-                    acci[j][1] = fmaf(sh.st.s_dw_inj[kb][half_id * 8 + 1] * dx, float(ci[1]), acci[j][1]);
+                    acci[j][0] = fmaf(di0 * dx, float(ci[0]), acci[j][0]);
+                    acci[j][1] = fmaf(di1 * dx, float(ci[1]), acci[j][1]);
                 }
-                __builtin_amdgcn_sched_barrier(0);
             }
         }
         __syncthreads();
@@ -1188,7 +1195,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q8_tiled(
     int live_tok_tiles = min(4, (T - bt + 15) >> 4);
 
     __shared__ __attribute__((aligned(16))) union {
-        uint4 s_act[ACT_U4];
+        uint4 s_act[2][ACT_U4]; // Double-buffered 16,640 B (same footprint as s_g -> 0 extra LDS, 5 barriers vs 8!)
         float s_g[16 * G_STRIDE];
     } sh;
 
@@ -1244,7 +1251,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q8_tiled(
             for (int j = 0; j < 4; ++j) {
                 asm volatile("" ::: "memory");
                 if (j >= live_tok_tiles) continue;
-                const uint4* frag = sh.s_act + (kb * 4) * ACT_STRIDE + j * 16 + sub_lane;
+                const uint4* frag = sh.s_act[S] + (kb * 4) * ACT_STRIDE + j * 16 + sub_lane;
                 uint4 bv[4];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) bv[q] = frag[q * ACT_STRIDE];
@@ -1260,13 +1267,12 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q8_tiled(
     };
 
     auto run_stage = [&]<int S>(int kb0) {
-        sh.s_act[a_slot[0]] = a_data[0];
-        sh.s_act[a_slot[1]] = a_data[1];
+        sh.s_act[S][a_slot[0]] = a_data[0];
+        sh.s_act[S][a_slot[1]] = a_data[1];
         __syncthreads();
         if (kb0 + BK < 8) fetch_stage.template operator()<1 - S>(kb0 + BK);
         __builtin_amdgcn_sched_barrier(0);
         compute_stage.template operator()<S>();
-        __syncthreads();
     };
 
     fetch_stage.template operator()<0>(0);
@@ -1274,6 +1280,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q8_tiled(
     run_stage.template operator()<1>(2);
     run_stage.template operator()<0>(4);
     run_stage.template operator()<1>(6);
+    __syncthreads();
 
     // Vectorized epilogue: 4 token tiles of 16 tokens -> 256 threads = 16 tokens x 16 float4-cols!
     int tok_l = tid >> 4;
@@ -1342,7 +1349,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
     int live_tok_tiles = min(4, (T - bt + 15) >> 4);
 
     __shared__ __attribute__((aligned(16))) union {
-        uint4 s_act[ACT_U4];
+        uint4 s_act[2][ACT_U4]; // Double-buffered 16,640 B (same footprint as s_g -> 0 extra LDS, 5 barriers vs 8!)
         float s_g[16 * G_STRIDE];
     } sh;
 
@@ -1406,7 +1413,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
             for (int j = 0; j < 4; ++j) {
                 asm volatile("" ::: "memory");
                 if (j >= live_tok_tiles) continue;
-                const uint4* frag = sh.s_act + (kb * 4) * ACT_STRIDE + j * 16 + sub_lane;
+                const uint4* frag = sh.s_act[S] + (kb * 4) * ACT_STRIDE + j * 16 + sub_lane;
                 uint4 bv[4];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) bv[q] = frag[q * ACT_STRIDE];
@@ -1422,13 +1429,12 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
     };
 
     auto run_stage = [&]<int S>(int kb0) {
-        sh.s_act[a_slot[0]] = a_data[0];
-        sh.s_act[a_slot[1]] = a_data[1];
+        sh.s_act[S][a_slot[0]] = a_data[0];
+        sh.s_act[S][a_slot[1]] = a_data[1];
         __syncthreads();
         if (kb0 + BK < 8) fetch_stage.template operator()<1 - S>(kb0 + BK);
         __builtin_amdgcn_sched_barrier(0);
         compute_stage.template operator()<S>();
-        __syncthreads();
     };
 
     fetch_stage.template operator()<0>(0);
@@ -1436,6 +1442,7 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
     run_stage.template operator()<1>(2);
     run_stage.template operator()<0>(4);
     run_stage.template operator()<1>(6);
+    __syncthreads();
 
     int tok_l = tid >> 4;
     int h4 = (tid & 15) * 4;

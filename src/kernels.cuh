@@ -1645,7 +1645,7 @@ __global__ void k_hc_combine_and_norm_q8(
     float*       y = Y ? (Y + (size_t(t) * G + g) * D) : nullptr;
     __half*    y16 = Y16 ? (Y16 + (size_t(t) * G + g) * D) : nullptr;
     float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
-    float scale = 2.0f / (1.0f + expf(-inj));
+    float scale = 2.0f / (1.0f + __expf(-inj));
 
     int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int nb_g = D >> 5;
@@ -1712,7 +1712,7 @@ __global__ void k_hc_combine_and_norm_fp16(
     const float4* w4 = reinterpret_cast<const float4*>(w_norm + size_t(g) * 2048);
     uint2*      y16u = reinterpret_cast<uint2*>(Y16 + (size_t(t) * G + g) * 2048);
     float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
-    float scale = 2.0f / (1.0f + expf(-inj));
+    float scale = 2.0f / (1.0f + __expf(-inj));
     int i0 = threadIdx.x, i1 = threadIdx.x + 256;
     float4 a0 = x4[i0], b0 = o4[i0];
     float4 a1 = x4[i1], b1 = o4[i1];
@@ -1951,8 +1951,8 @@ __global__ void k_grouped_rmsnorm_fp16(
     y16u[i0] = u0; y16u[i1] = u1;
 }
 
-// Fused SiLU + Q8_1 quantize of lo_buf[0..255] + HC Up + Sigmoid + Gated Mean!
-// Deletes 81 serial 1-block k_hc_lo_silu_q8 launches + 81 GPU barriers per decode step!
+// Fused SiLU + Q8_1 quantize of lo_buf[0..255] + 16-lane half-wave HC Up + Sigmoid + Gated Mean!
+// Grid = D/8 = 256 WGs (1024 waves -> 25.6 waves/CU), __expf hardware fast-exp!
 template<int MT>
 __global__ void k_hc_up_from_lo_inj_mt(
     const uint8_t* __restrict__ W_up, uint32_t type_up, size_t rb_up,
@@ -1968,13 +1968,13 @@ __global__ void k_hc_up_from_lo_inj_mt(
     for (int m = 0; m < MT; ++m) if (m < T) {
         const float* src = lo_buf + size_t(m) * lo_stride;
         float v0 = src[(wave << 5) + lane];
-        store_q8_1_lane(s_lo_q8[m][wave], v0 / (1.0f + expf(-v0)), lane);
+        store_q8_1_lane(s_lo_q8[m][wave], v0 / (1.0f + __expf(-v0)), lane);
         float v1 = src[((wave + 4) << 5) + lane];
-        store_q8_1_lane(s_lo_q8[m][wave + 4], v1 / (1.0f + expf(-v1)), lane);
+        store_q8_1_lane(s_lo_q8[m][wave + 4], v1 / (1.0f + __expf(-v1)), lane);
     }
     __syncthreads();
 
-    int half_w = threadIdx.x >> 4; // 0..7 -> 8 hidden dims/WG (grid = D/8 = 256 WGs -> 2x fewer WGs & SiLU+Q8 quantizations!)
+    int half_w = threadIdx.x >> 4; // 0..7 -> 8 hidden dims/WG (grid = D/8 = 256 WGs -> 1024 waves!)
     int sub_l  = threadIdx.x & 15; // 0..15 -> 2 lanes/block x 8 blocks = K=256 in 1 shot!
     int d = (blockIdx.x << 3) + half_w;
     if (d >= D) return;
@@ -1987,7 +1987,7 @@ __global__ void k_hc_up_from_lo_inj_mt(
         return v;
     };
     if (type_up == GGML_HALO_Q8_0) {
-        int sub_i = (sub_l & 1) << 4; // 0 or 16 -> 128-bit int4 load (2x wider than int2!)
+        int sub_i = (sub_l & 1) << 4;
         const uint8_t* r0 = W_up + size_t(0 * D + d) * rb_up;
         const uint8_t* r1 = W_up + size_t(1 * D + d) * rb_up;
         const uint8_t* r2 = W_up + size_t(2 * D + d) * rb_up;
@@ -2019,15 +2019,15 @@ __global__ void k_hc_up_from_lo_inj_mt(
             float a3 = warp_sum16_sub(d3 * dx * float(dot16_q8(w3, x16)));
             if (sub_l == 0) {
                 size_t base = size_t(m) * 4 * D + d;
-                float s = xn[base + 0 * D] / (1.0f + expf(-a0))
-                        + xn[base + 1 * D] / (1.0f + expf(-a1))
-                        + xn[base + 2 * D] / (1.0f + expf(-a2))
-                        + xn[base + 3 * D] / (1.0f + expf(-a3));
+                float s = xn[base + 0 * D] / (1.0f + __expf(-a0))
+                        + xn[base + 1 * D] / (1.0f + __expf(-a1))
+                        + xn[base + 2 * D] / (1.0f + __expf(-a2))
+                        + xn[base + 3 * D] / (1.0f + __expf(-a3));
                 mixed[size_t(m) * D + d] = s * 0.25f;
             }
         }
     } else {
-        int sub_i = (sub_l & 1) << 3; // 0 or 8 -> 64-bit uint2 load (2x wider than uint32_t!)
+        int sub_i = (sub_l & 1) << 3;
         const uint8_t* r0 = W_up + size_t(0 * D + d) * rb_up;
         const uint8_t* r1 = W_up + size_t(1 * D + d) * rb_up;
         const uint8_t* r2 = W_up + size_t(2 * D + d) * rb_up;
@@ -2071,17 +2071,17 @@ __global__ void k_hc_up_from_lo_inj_mt(
             float a3 = warp_sum16_sub(d3 * dx * float(dot16_q4(q3, xlo, xhi)) + mq3 * xs);
             if (sub_l == 0) {
                 size_t base = size_t(m) * 4 * D + d;
-                float s = xn[base + 0 * D] / (1.0f + expf(-a0))
-                        + xn[base + 1 * D] / (1.0f + expf(-a1))
-                        + xn[base + 2 * D] / (1.0f + expf(-a2))
-                        + xn[base + 3 * D] / (1.0f + expf(-a3));
+                float s = xn[base + 0 * D] / (1.0f + __expf(-a0))
+                        + xn[base + 1 * D] / (1.0f + __expf(-a1))
+                        + xn[base + 2 * D] / (1.0f + __expf(-a2))
+                        + xn[base + 3 * D] / (1.0f + __expf(-a3));
                 mixed[size_t(m) * D + d] = s * 0.25f;
             }
         }
     }
 }
 
-// Tiny 1-block-per-token SiLU + Q8_1 quantizer for HC low-rank [256] (eliminates 512x redundant expf() + 6KB LDS!)
+// Tiny 1-block-per-token SiLU + Q8_1 quantizer for HC low-rank [256] (eliminates redundant expf() + LDS!)
 __global__ void k_hc_lo_silu_q8(
     const float* __restrict__ lo_inj, int lo_stride,
     float* __restrict__ lo_f32, block_q8_1_act* __restrict__ lo_q8, int lr)
@@ -2090,8 +2090,8 @@ __global__ void k_hc_lo_silu_q8(
     int idx = (wave << 5) + lane;
     if (idx >= lr) return;
     float v = lo_inj[size_t(t) * lo_stride + idx];
-    float sv = v / (1.0f + expf(-v));
-    lo_f32[size_t(t) * lr + idx] = sv;
+    float sv = v / (1.0f + __expf(-v));
+    if (lo_f32) lo_f32[size_t(t) * lr + idx] = sv;
     store_q8_1_lane(lo_q8[size_t(t) * (lr >> 5) + wave], sv, lane);
 }
 
@@ -2425,7 +2425,7 @@ __global__ void k_gdn_conv_l2_gates(
     for (int t = 0; t < T; ++t) {
         float x = qkvz[size_t(t) * 12288 + c];
         float v = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
-        float sv = v / (1.0f + expf(-v));
+        float sv = v / (1.0f + __expf(-v));
         h0 = h1; h1 = h2; h2 = x;
         if (save_snaps) {
             float* dst = slot->snap[t] + c * 3;
@@ -2534,7 +2534,7 @@ __global__ void k_gdn_conv_l2_gates_prefill(
     for (int t = t0; t < t1; ++t) {
         float x = qkvz[size_t(t) * 12288 + c];
         float v = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
-        float sv = v / (1.0f + expf(-v));
+        float sv = v / (1.0f + __expf(-v));
         h0 = h1; h1 = h2; h2 = x;
         if (h < 32) {
             float ss = warp_sum32(sv * sv);
@@ -2825,7 +2825,7 @@ __global__ void k_gdn_norm_gate_q8(
     __syncthreads();
     float inv = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) * (1.0f / 128.0f) + eps);
     float z = qkvz[size_t(t) * 12288 + 8192 + hv * 128 + i];
-    float val = (v * inv * w_norm[i]) / (1.0f + expf(-z));
+    float val = (v * inv * w_norm[i]) / (1.0f + __expf(-z));
     y[i] = val;
     if (out_q8) store_q8_1_lane(out_q8[size_t(t) * 128 + hv * 4 + wave], val, lane);
 }
