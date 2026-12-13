@@ -280,7 +280,7 @@ __global__ void k_quantize_fp16_to_q8_tile(
 //     Supports direct FP16 output (OUT_FP16=true) to eliminate FP32 roundtrips.
 // ============================================================================
 template<int QMODE, bool OUT_FP16>
-__global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
+__global__ void __launch_bounds__(256, 2) k_gemm_halo_q4_w4a8_128x128(
     const uint8_t* __restrict__ W, size_t w_rb,
     const uint8_t* __restrict__ X_q8,
     float* __restrict__ Y_f32,
@@ -288,6 +288,7 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
     int N, int T, int K, float scale)
 {
     constexpr bool IS_GS64 = (QMODE == 2 || QMODE == 3);
+    constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int  N_GRP   = IS_GS64 ? 1 : 2;
     constexpr int  WM = 4, WN = 2; // 8 waves: 2 row-tiles x 4 tok-tiles per wave
 
@@ -315,14 +316,15 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
     int nb64 = K >> 6;
     size_t sc_off = size_t(nb32) * 16;
 
+    // Packed Q4 s_a (4,096 B) + __half2 s_dm (1,024/512 B) -> total LDS = 15,360 B (N_GRP=2) / 13,824 B (N_GRP=1)
+    // <= 16,384 B -> 4 full blocks/WGP (2 blocks/CU) on RDNA3 + 50% less s_a LDS bandwidth!
     __shared__ __attribute__((aligned(16))) union {
         struct {
-            int32x4_t s_a[8][4][16];
-            int32x4_t s_b[8][4][16];
-            float     s_dw[N_GRP][8][16];
-            float     s_mw[N_GRP][8][16];
-            float     s_dx[N_GRP][8][16];
-            float     s_sx[N_GRP][8][16];
+            uint4     s_a[8][2][16];          // 4,096 B (packed 32 nibbles per uint4!)
+            int32x4_t s_b[8][4][16];          // 8,192 B
+            __half2   s_dm[N_GRP][8][16];     // 1,024 B (N_GRP=2) / 512 B (N_GRP=1)
+            float     s_dx[N_GRP][8][16];     // 1,024 B / 512 B
+            float     s_sx[N_GRP][8][16];     // 1,024 B / 512 B
         } st;
         float s_out[8][256];
     } sh;
@@ -335,7 +337,7 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
     int w_sc_idx = ((w_rl & 1) << 3) | (w_rl >> 1);
     int r_abs     = bn + w_rr;
     int r_clamped = (r_abs < N) ? r_abs : (N - 1);
-    float r_live  = (r_abs < N) ? 1.0f : 0.0f;
+    bool r_live_b = (r_abs < N);
     const uint8_t* w_q_base = W + size_t(r_clamped) * w_rb + size_t(w_k32) * 16;
     const uint8_t* w_s_base = W + size_t(r_clamped) * w_rb + sc_off;
 
@@ -394,30 +396,12 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
     };
 
     auto commit_stage = [&]() {
-        int32x4_t qa = { int(r_q.x & 0x0F0F0F0Fu), int(r_q.y & 0x0F0F0F0Fu),
-                         int(r_q.z & 0x0F0F0F0Fu), int(r_q.w & 0x0F0F0F0Fu) };
-        int32x4_t qb = { int((r_q.x >> 4) & 0x0F0F0F0Fu), int((r_q.y >> 4) & 0x0F0F0F0Fu),
-                         int((r_q.z >> 4) & 0x0F0F0F0Fu), int((r_q.w >> 4) & 0x0F0F0F0Fu) };
-        sh.st.s_a[w_rs][w_k32 * 2 + 0][w_rl] = qa;
-        sh.st.s_a[w_rs][w_k32 * 2 + 1][w_rl] = qb;
-        if constexpr (QMODE == 2) {
-            if (w_k32 == 0) {
-                sh.st.s_dw[0][w_rs][w_sc_idx] = __low2float(r_dm)  * r_live;
-                sh.st.s_mw[0][w_rs][w_sc_idx] = __high2float(r_dm) * r_live;
-            }
-        } else if constexpr (QMODE == 3) {
-            if (w_k32 == 0) {
-                float d = __low2float(r_dm) * r_live;
-                sh.st.s_dw[0][w_rs][w_sc_idx] = d;
-                sh.st.s_mw[0][w_rs][w_sc_idx] = -8.0f * d;
-            }
-        } else if constexpr (QMODE == 1) {
-            sh.st.s_dw[w_k32][w_rs][w_sc_idx] = __low2float(r_dm)  * r_live;
-            sh.st.s_mw[w_k32][w_rs][w_sc_idx] = __high2float(r_dm) * r_live;
+        sh.st.s_a[w_rs][w_k32][w_rl] = r_q;
+        __half2 dm_live = r_live_b ? r_dm : __floats2half2_rn(0.0f, 0.0f);
+        if constexpr (IS_GS64) {
+            if (w_k32 == 0) sh.st.s_dm[0][w_rs][w_sc_idx] = dm_live;
         } else {
-            float d = __low2float(r_dm) * r_live;
-            sh.st.s_dw[w_k32][w_rs][w_sc_idx] = d;
-            sh.st.s_mw[w_k32][w_rs][w_sc_idx] = -8.0f * d;
+            sh.st.s_dm[w_k32][w_rs][w_sc_idx] = dm_live;
         }
         sh.st.s_b[b_tile][half_id][sub_lane]     = r_b0;
         sh.st.s_b[b_tile][2 + half_id][sub_lane] = r_b1;
@@ -448,20 +432,30 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
         __builtin_amdgcn_sched_barrier(0);
 
         if constexpr (IS_GS64) {
-            // Outer loop over i=0..1 keeps only ONE row-tile's a/dw/mw live (~40 fewer VGPRs -> 2 blocks/CU!)
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 int rs = wave_row * 2 + i;
-                int32x4_t a0 = sh.st.s_a[rs][0][sub_lane];
-                int32x4_t a1 = sh.st.s_a[rs][1][sub_lane];
-                int32x4_t a2 = sh.st.s_a[rs][2][sub_lane];
-                int32x4_t a3 = sh.st.s_a[rs][3][sub_lane];
-                float4 d_lo = *reinterpret_cast<const float4*>(&sh.st.s_dw[0][rs][half_id * 8]);
-                float4 d_hi = *reinterpret_cast<const float4*>(&sh.st.s_dw[0][rs][half_id * 8 + 4]);
-                float4 m_lo = *reinterpret_cast<const float4*>(&sh.st.s_mw[0][rs][half_id * 8]);
-                float4 m_hi = *reinterpret_cast<const float4*>(&sh.st.s_mw[0][rs][half_id * 8 + 4]);
-                float dw[8] = {d_lo.x, d_lo.y, d_lo.z, d_lo.w, d_hi.x, d_hi.y, d_hi.z, d_hi.w};
-                float mw[8] = {m_lo.x, m_lo.y, m_lo.z, m_lo.w, m_hi.x, m_hi.y, m_hi.z, m_hi.w};
+                uint4 q0 = sh.st.s_a[rs][0][sub_lane];
+                uint4 q1 = sh.st.s_a[rs][1][sub_lane];
+                int32x4_t a0 = { int(q0.x & 0x0F0F0F0Fu), int(q0.y & 0x0F0F0F0Fu), int(q0.z & 0x0F0F0F0Fu), int(q0.w & 0x0F0F0F0Fu) };
+                int32x4_t a1 = { int((q0.x >> 4) & 0x0F0F0F0Fu), int((q0.y >> 4) & 0x0F0F0F0Fu), int((q0.z >> 4) & 0x0F0F0F0Fu), int((q0.w >> 4) & 0x0F0F0F0Fu) };
+                int32x4_t a2 = { int(q1.x & 0x0F0F0F0Fu), int(q1.y & 0x0F0F0F0Fu), int(q1.z & 0x0F0F0F0Fu), int(q1.w & 0x0F0F0F0Fu) };
+                int32x4_t a3 = { int((q1.x >> 4) & 0x0F0F0F0Fu), int((q1.y >> 4) & 0x0F0F0F0Fu), int((q1.z >> 4) & 0x0F0F0F0Fu), int((q1.w >> 4) & 0x0F0F0F0Fu) };
+                uint4 dm_lo = *reinterpret_cast<const uint4*>(&sh.st.s_dm[0][rs][half_id * 8]);
+                uint4 dm_hi = *reinterpret_cast<const uint4*>(&sh.st.s_dm[0][rs][half_id * 8 + 4]);
+                __half2 dm_h[8];
+                memcpy(&dm_h[0], &dm_lo, 16);
+                memcpy(&dm_h[4], &dm_hi, 16);
+                float dw[8], mw[8];
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    if constexpr (IS_Q4_1) {
+                        float2 p = __half22float2(dm_h[l]);
+                        dw[l] = p.x; mw[l] = p.y;
+                    } else {
+                        dw[l] = __low2float(dm_h[l]);
+                    }
+                }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     int ts = wave_tok * 4 + j;
@@ -476,9 +470,17 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a3, true, b3, c, false);
                     float dx = sh.st.s_dx[0][ts][sub_lane];
                     float sx = sh.st.s_sx[0][ts][sub_lane];
-                    #pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        acc[i][j][l] = fmaf(dw[l] * dx, float(c[l]), fmaf(mw[l], sx, acc[i][j][l]));
+                    if constexpr (IS_Q4_1) {
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            acc[i][j][l] = fmaf(dw[l] * dx, float(c[l]), fmaf(mw[l], sx, acc[i][j][l]));
+                        }
+                    } else {
+                        float neg8_sx = -8.0f * sx;
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            acc[i][j][l] = fmaf(dw[l], fmaf(dx, float(c[l]), neg8_sx), acc[i][j][l]);
+                        }
                     }
                 }
                 __builtin_amdgcn_sched_barrier(0);
@@ -489,14 +491,24 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     int rs = wave_row * 2 + i;
-                    int32x4_t a0 = sh.st.s_a[rs][g * 2 + 0][sub_lane];
-                    int32x4_t a1 = sh.st.s_a[rs][g * 2 + 1][sub_lane];
-                    float4 d_lo = *reinterpret_cast<const float4*>(&sh.st.s_dw[g][rs][half_id * 8]);
-                    float4 d_hi = *reinterpret_cast<const float4*>(&sh.st.s_dw[g][rs][half_id * 8 + 4]);
-                    float4 m_lo = *reinterpret_cast<const float4*>(&sh.st.s_mw[g][rs][half_id * 8]);
-                    float4 m_hi = *reinterpret_cast<const float4*>(&sh.st.s_mw[g][rs][half_id * 8 + 4]);
-                    float dw[8] = {d_lo.x, d_lo.y, d_lo.z, d_lo.w, d_hi.x, d_hi.y, d_hi.z, d_hi.w};
-                    float mw[8] = {m_lo.x, m_lo.y, m_lo.z, m_lo.w, m_hi.x, m_hi.y, m_hi.z, m_hi.w};
+                    uint4 qg = sh.st.s_a[rs][g][sub_lane];
+                    int32x4_t a0 = { int(qg.x & 0x0F0F0F0Fu), int(qg.y & 0x0F0F0F0Fu), int(qg.z & 0x0F0F0F0Fu), int(qg.w & 0x0F0F0F0Fu) };
+                    int32x4_t a1 = { int((qg.x >> 4) & 0x0F0F0F0Fu), int((qg.y >> 4) & 0x0F0F0F0Fu), int((qg.z >> 4) & 0x0F0F0F0Fu), int((qg.w >> 4) & 0x0F0F0F0Fu) };
+                    uint4 dm_lo = *reinterpret_cast<const uint4*>(&sh.st.s_dm[g][rs][half_id * 8]);
+                    uint4 dm_hi = *reinterpret_cast<const uint4*>(&sh.st.s_dm[g][rs][half_id * 8 + 4]);
+                    __half2 dm_h[8];
+                    memcpy(&dm_h[0], &dm_lo, 16);
+                    memcpy(&dm_h[4], &dm_hi, 16);
+                    float dw[8], mw[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        if constexpr (IS_Q4_1) {
+                            float2 p = __half22float2(dm_h[l]);
+                            dw[l] = p.x; mw[l] = p.y;
+                        } else {
+                            dw[l] = __low2float(dm_h[l]);
+                        }
+                    }
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         int ts = wave_tok * 4 + j;
@@ -507,9 +519,17 @@ __global__ void __launch_bounds__(256) k_gemm_halo_q4_w4a8_128x128(
                         int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
                         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a0, true, b0, c, false);
                         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a1, true, b1, c, false);
-                        #pragma unroll
-                        for (int l = 0; l < 8; ++l) {
-                            acc[i][j][l] = fmaf(dw[l] * dx, float(c[l]), fmaf(mw[l], sx, acc[i][j][l]));
+                        if constexpr (IS_Q4_1) {
+                            #pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                acc[i][j][l] = fmaf(dw[l] * dx, float(c[l]), fmaf(mw[l], sx, acc[i][j][l]));
+                            }
+                        } else {
+                            float neg8_sx = -8.0f * sx;
+                            #pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                acc[i][j][l] = fmaf(dw[l], fmaf(dx, float(c[l]), neg8_sx), acc[i][j][l]);
+                            }
                         }
                     }
                     __builtin_amdgcn_sched_barrier(0);
