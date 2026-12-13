@@ -2524,7 +2524,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
             __half sKV[32][136];      //  8,704 B (for K load, 128 dims at a time)
             float  sS[32][32];        //  4,096 B (scores for softmax)
         } qk;                         // 12,800 B total
-        __half sVT[128][40];          // 10,240 B (for V transposed load, 128 dims at a time!)
+        __half sVT[256][24];          // 12,288 B (ALL 256 D-dims x 16 KV tokens -> 4/4 waves active!)
     } sh;
     __shared__ __half sP[32][40];     //  2,560 B (FP16 softmax probs, padded to 40 for ds_read_b128!)
     __shared__ float  s_m[32], s_l[32], s_alpha[32]; // 384 B -> grand total 32,640 B <= 32,768 B (2 blocks/CU!)
@@ -2555,75 +2555,162 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     for (int j = 0; j < 8; ++j) O_acc[j] = {};
 
     int max_kv = min(pos0 + T, pos0 + q0 + 32);
-    // 128 threads load 32 rows x 128 halfs -> 4 threads/row, each loads 32 halfs = 4 uint4!
+    // K load: 128 threads load 32 rows x 128 halfs -> 4 threads/row x 4 uint4
     int kr = tid >> 2, kc_off = (tid & 3) * 32;
+    // V load: 128 threads load 16 KV rows x 256 halfs -> 8 half-waves x 16 lanes x 4 uint4 (DPP-transposed!)
+    int v_key = lane & 15;
+    int v_slice = (tid >> 4) * 32;
+    bool v_odd = (v_key & 1) != 0;
+
+    auto load_k_half = [&](int kv0, int d0, uint4 (&kd)[4]) {
+        if (kv0 + kr < max_kv) {
+            size_t hidx = size_t(kv0 + kr) * 2 + hk;
+            if constexpr (KV_Q8) {
+                const int8_t* ks8 = k_q8 + hidx * 256 + d0 + kc_off;
+                float sc = __half2float(k_scales[hidx * 8 + ((d0 + kc_off) >> 5)]);
+                kd[0] = wmma_dequant_kv_q8_8(ks8 + 0,  sc);
+                kd[1] = wmma_dequant_kv_q8_8(ks8 + 8,  sc);
+                kd[2] = wmma_dequant_kv_q8_8(ks8 + 16, sc);
+                kd[3] = wmma_dequant_kv_q8_8(ks8 + 24, sc);
+            } else {
+                const uint4* ks = reinterpret_cast<const uint4*>(k_cache + hidx * 256 + d0 + kc_off);
+                kd[0] = ks[0]; kd[1] = ks[1]; kd[2] = ks[2]; kd[3] = ks[3];
+            }
+        } else {
+            kd[0] = {0,0,0,0}; kd[1] = {0,0,0,0}; kd[2] = {0,0,0,0}; kd[3] = {0,0,0,0};
+        }
+    };
+
+    auto load_v_16 = [&](int kv_base, uint4 (&vr)[4]) {
+        if (kv_base + v_key < max_kv) {
+            size_t hidx = size_t(kv_base + v_key) * 2 + hk;
+            if constexpr (KV_Q8) {
+                const int8_t* vs8 = v_q8 + hidx * 256 + v_slice;
+                float sc = __half2float(v_scales[hidx * 8 + (v_slice >> 5)]);
+                vr[0] = wmma_dequant_kv_q8_8(vs8 + 0,  sc);
+                vr[1] = wmma_dequant_kv_q8_8(vs8 + 8,  sc);
+                vr[2] = wmma_dequant_kv_q8_8(vs8 + 16, sc);
+                vr[3] = wmma_dequant_kv_q8_8(vs8 + 24, sc);
+            } else {
+                const uint4* vs = reinterpret_cast<const uint4*>(v_cache + hidx * 256 + v_slice);
+                vr[0] = vs[0]; vr[1] = vs[1]; vr[2] = vs[2]; vr[3] = vs[3];
+            }
+        } else {
+            vr[0] = {0,0,0,0}; vr[1] = {0,0,0,0}; vr[2] = {0,0,0,0}; vr[3] = {0,0,0,0};
+        }
+    };
+
+    auto stage_v_16 = [&](const uint4 (&vr)[4]) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t words[4] = {vr[j].x, vr[j].y, vr[j].z, vr[j].w};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint32_t own = words[w];
+                uint32_t partner = static_cast<uint32_t>(
+                    __builtin_amdgcn_mov_dpp(static_cast<int>(own), 0xB1, 0xF, 0xF, false));
+                uint32_t pair = v_odd ? __builtin_amdgcn_perm(partner, own, 0x03020706u)
+                                      : __builtin_amdgcn_perm(partner, own, 0x05040100u);
+                int dim = v_slice + j * 8 + w * 2 + (v_odd ? 1 : 0);
+                *reinterpret_cast<uint32_t*>(&sh.sVT[dim][v_key & ~1]) = pair;
+            }
+        }
+    };
 
     for (int kv0 = 0; kv0 < max_kv; kv0 += 32) {
-        // --- A. S[32, 32] = Q[32, 256] @ K[32, 256]^T in 2 passes of D=128 ---
-        int col_off = (wave & 1) * 16; // 0 for wave 0,2; 16 for wave 1,3
+        // --- A. S[32, 32] = Q[32, 256] @ K[32, 256]^T (prefetched d_half=1 behind d_half=0 WMMAs!) ---
+        int col_off = (wave & 1) * 16;
         f32x8 sc = {};
-        #pragma unroll
-        for (int d_half = 0; d_half < 2; ++d_half) {
-            int d0 = d_half * 128;
-            if (kv0 + kr < max_kv) {
-                uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
-                size_t hidx = size_t(kv0 + kr) * 2 + hk;
-                if constexpr (KV_Q8) {
-                    const int8_t* ks8 = k_q8 + hidx * 256 + d0 + kc_off;
-                    float sc = __half2float(k_scales[hidx * 8 + ((d0 + kc_off) >> 5)]);
-                    kd[0] = wmma_dequant_kv_q8_8(ks8 + 0,  sc);
-                    kd[1] = wmma_dequant_kv_q8_8(ks8 + 8,  sc);
-                    kd[2] = wmma_dequant_kv_q8_8(ks8 + 16, sc);
-                    kd[3] = wmma_dequant_kv_q8_8(ks8 + 24, sc);
-                } else {
-                    const uint4* ks = reinterpret_cast<const uint4*>(k_cache + hidx * 256 + d0 + kc_off);
-                    kd[0] = ks[0]; kd[1] = ks[1]; kd[2] = ks[2]; kd[3] = ks[3];
-                }
-            } else {
-                uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
-                kd[0] = {0,0,0,0}; kd[1] = {0,0,0,0}; kd[2] = {0,0,0,0}; kd[3] = {0,0,0,0};
-            }
-            __syncthreads();
-            #pragma unroll
-            for (int dk = 0; dk < 128; dk += 16) {
-                f16x16 qa = lds_load_f16x16(&sQ[w_q + ln15][d0 + dk]);
-                f16x16 kb = lds_load_f16x16(&sh.qk.sKV[col_off + ln15][dk]);
-                sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc);
-            }
-            __syncthreads();
+        uint4 k_reg[4];
+        load_k_half(kv0, 0, k_reg);
+        {
+            uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
+            kd[0] = k_reg[0]; kd[1] = k_reg[1]; kd[2] = k_reg[2]; kd[3] = k_reg[3];
         }
-        // Write 16x16 score tile into sh.qk.sS[32][32]
+        __syncthreads();
+        load_k_half(kv0, 128, k_reg);
+        __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int dk = 0; dk < 128; dk += 16) {
+            f16x16 qa = lds_load_f16x16(&sQ[w_q + ln15][dk]);
+            f16x16 kb = lds_load_f16x16(&sh.qk.sKV[col_off + ln15][dk]);
+            sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc);
+        }
+        __syncthreads();
+        {
+            uint4* kd = reinterpret_cast<uint4*>(&sh.qk.sKV[kr][kc_off]);
+            kd[0] = k_reg[0]; kd[1] = k_reg[1]; kd[2] = k_reg[2]; kd[3] = k_reg[3];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int dk = 0; dk < 128; dk += 16) {
+            f16x16 qa = lds_load_f16x16(&sQ[w_q + ln15][128 + dk]);
+            f16x16 kb = lds_load_f16x16(&sh.qk.sKV[col_off + ln15][dk]);
+            sc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, sc);
+        }
+        // Write 16x16 score tile into sh.qk.sS[32][32] (does not alias sKV -> no barrier before!)
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             sh.qk.sS[w_q + i * 2 + hi][col_off + ln15] = sc[i];
         }
         __syncthreads();
 
-        // --- B. Online causal softmax (1 thread per Q row r = 0..31 -> zero cross-lane sync!) ---
-        if (tid < 32) {
-            int r = tid;
-            int q_pos = pos0 + q0 + r;
-            float m_old = s_m[r], m_cur = m_old;
-            float vals[32];
-            #pragma unroll
-            for (int c = 0; c < 32; ++c) {
-                int kv_pos = kv0 + c;
-                float v = (kv_pos <= q_pos && kv_pos < max_kv) ? sh.qk.sS[r][c] : -1e30f;
-                vals[c] = v;
-                m_cur = fmaxf(m_cur, v);
+        // --- B. 4-Wave Parallel Online Causal Softmax (128 threads = 32 rows x 4 lanes x 8 cols, __expf!) ---
+        {
+            int r = tid >> 2;
+            int seg = tid & 3;
+            int c0 = seg * 8;
+            bool full_causal = (kv0 + 31 <= pos0 + q0) && (kv0 + 31 < max_kv);
+            float4 s_lo = *reinterpret_cast<const float4*>(&sh.qk.sS[r][c0]);
+            float4 s_hi = *reinterpret_cast<const float4*>(&sh.qk.sS[r][c0 + 4]);
+            float vals[8] = {s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+            float m_loc;
+            if (full_causal) {
+                m_loc = fmaxf(fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3])),
+                              fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7])));
+            } else {
+                int q_pos = pos0 + q0 + r;
+                m_loc = -1e30f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    int kv_pos = kv0 + c0 + i;
+                    if (kv_pos > q_pos || kv_pos >= max_kv) vals[i] = -1e30f;
+                    m_loc = fmaxf(m_loc, vals[i]);
+                }
             }
-            float alpha = (m_old > -1e29f) ? expf(m_old - m_cur) : 0.0f;
-            float l_add = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < 32; ++c) {
-                float p = (vals[c] > -1e29f) ? expf(vals[c] - m_cur) : 0.0f;
-                l_add += p;
-                sP[r][c] = __float2half(p);
+            m_loc = fmaxf(m_loc, wmma_xor_lane_f(m_loc, 1));
+            m_loc = fmaxf(m_loc, wmma_xor_lane_f(m_loc, 2));
+            float m_old = s_m[r];
+            float m_cur = fmaxf(m_old, m_loc);
+            float p[8];
+            float l_loc = 0.0f;
+            if (full_causal) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) { p[i] = __expf(vals[i] - m_cur); l_loc += p[i]; }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) { p[i] = (vals[i] > -1e29f) ? __expf(vals[i] - m_cur) : 0.0f; l_loc += p[i]; }
             }
-            s_m[r] = m_cur;
-            s_l[r] = s_l[r] * alpha + l_add;
-            s_alpha[r] = alpha;
+            __half2 ph[4];
+            ph[0] = __floats2half2_rn(p[0], p[1]);
+            ph[1] = __floats2half2_rn(p[2], p[3]);
+            ph[2] = __floats2half2_rn(p[4], p[5]);
+            ph[3] = __floats2half2_rn(p[6], p[7]);
+            uint4 pu;
+            memcpy(&pu, ph, 16);
+            *reinterpret_cast<uint4*>(&sP[r][c0]) = pu;
+            l_loc += wmma_xor_lane_f(l_loc, 1);
+            l_loc += wmma_xor_lane_f(l_loc, 2);
+            if (seg == 0) {
+                float alpha = (m_old > -1e29f) ? __expf(m_old - m_cur) : 0.0f;
+                s_m[r] = m_cur;
+                s_l[r] = s_l[r] * alpha + l_loc;
+                s_alpha[r] = alpha;
+            }
         }
+        // Prefetch first 16 V rows while softmax sync completes!
+        uint4 v_cur[4], v_nxt[4];
+        load_v_16(kv0, v_cur);
         __syncthreads();
 
         // Rescale O_acc by s_alpha[r]
@@ -2634,50 +2721,31 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
             for (int j = 0; j < 8; ++j) O_acc[j][i] *= a;
         }
 
-        // --- C. O_acc += P[32, 32] @ V[32, 256] in 2 passes of D=128 (transposed into sh.sVT[128][40]!) ---
-        #pragma unroll
-        for (int d_half = 0; d_half < 2; ++d_half) {
-            int d0 = d_half * 128;
-            // 128 threads load V[kv0..kv0+31, d0..d0+127]: 4 threads/kv row x 32 halfs (4 uint4 coalesced!)
-            if (kv0 + kr < max_kv) {
-                size_t hidx = size_t(kv0 + kr) * 2 + hk;
-                uint4 v0, v1, v2, v3;
-                if constexpr (KV_Q8) {
-                    const int8_t* vs8 = v_q8 + hidx * 256 + d0 + kc_off;
-                    float sc = __half2float(v_scales[hidx * 8 + ((d0 + kc_off) >> 5)]);
-                    v0 = wmma_dequant_kv_q8_8(vs8 + 0,  sc);
-                    v1 = wmma_dequant_kv_q8_8(vs8 + 8,  sc);
-                    v2 = wmma_dequant_kv_q8_8(vs8 + 16, sc);
-                    v3 = wmma_dequant_kv_q8_8(vs8 + 24, sc);
-                } else {
-                    const uint4* vs = reinterpret_cast<const uint4*>(v_cache + hidx * 256 + d0 + kc_off);
-                    v0 = vs[0]; v1 = vs[1]; v2 = vs[2]; v3 = vs[3];
-                }
-                __half buf[32];
-                *reinterpret_cast<uint4*>(buf + 0)  = v0;
-                *reinterpret_cast<uint4*>(buf + 8)  = v1;
-                *reinterpret_cast<uint4*>(buf + 16) = v2;
-                *reinterpret_cast<uint4*>(buf + 24) = v3;
-                #pragma unroll
-                for (int i = 0; i < 32; ++i) sh.sVT[kc_off + i][kr] = buf[i];
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 32; ++i) sh.sVT[kc_off + i][kr] = __float2half(0.0f);
+        // --- C. ALL-4-WAVES Parallel O_acc += P[32, 32] @ V[32, 256] (2 passes of KV=16, ALL 256 D-dims!) ---
+        stage_v_16(v_cur);
+        __syncthreads();
+        if (kv0 + 16 < max_kv) load_v_16(kv0 + 16, v_nxt);
+        __builtin_amdgcn_sched_barrier(0);
+        {
+            f16x16 pa = lds_load_f16x16(&sP[w_q + ln15][0]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                f16x16 vb = lds_load_f16x16(&sh.sVT[w_d + j * 16 + ln15][0]);
+                O_acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, O_acc[j]);
             }
-            __syncthreads();
-            if (d_half == (wave & 1)) {
-                #pragma unroll
-                for (int rk = 0; rk < 32; rk += 16) {
-                    f16x16 pa = lds_load_f16x16(&sP[w_q + ln15][rk]);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        f16x16 vb = lds_load_f16x16(&sh.sVT[j * 16 + ln15][rk]);
-                        O_acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, O_acc[j]);
-                    }
-                }
-            }
-            __syncthreads();
         }
+        if (kv0 + 16 < max_kv) {
+            __syncthreads();
+            stage_v_16(v_nxt);
+            __syncthreads();
+            f16x16 pa = lds_load_f16x16(&sP[w_q + ln15][16]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                f16x16 vb = lds_load_f16x16(&sh.sVT[w_d + j * 16 + ln15][0]);
+                O_acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, O_acc[j]);
+            }
+        }
+        __syncthreads();
     }
 
     // 3. Finalize: O_acc / s_l[r] * sigmoid(gate) -> direct write to attn_out[q, hq, d]!
@@ -2694,7 +2762,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
             for (int j = 0; j < 8; ++j) {
                 int d = j * 16 + ln15;
                 float g = grh ? __half2float(grh[d]) : gr[d];
-                float v = (O_acc[j][i] * inv_l) / (1.0f + expf(-g));
+                float v = (O_acc[j][i] * inv_l) / (1.0f + __expf(-g));
                 if constexpr (std::is_same_v<OT, __half>) out_r[d] = __float2half_rn(v);
                 else                                      out_r[d] = v;
             }

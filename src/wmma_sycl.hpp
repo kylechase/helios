@@ -996,9 +996,7 @@ inline void k_moe_dn_xmx_i8(
 // 2. 100%-Register-Resident Causal Xe3 XMX FlashAttention-2 (Dense QSA Prefill)
 //    - Grid: dim3((T + 31) / 32, 16), Block: 128 (8 subgroups of 16 = 4 Q-groups x 2 D-halves!)
 //    - Each subgroup holds ONLY 8 joint_matrix<8,16> accumulators (128 dims!) 100% in registers!
-inline uint4 xmx_dequant_kv_q8_8(const int8_t* src8, float sc) {
-    uint2 q;
-    std::memcpy(&q, src8, 8);
+inline uint4 xmx_dequant_kv_q8_8_u2(uint2 q, float sc) {
     __half2 h[4];
     h[0] = __floats2half2_rn(float(int8_t(q.x & 0xFFu)) * sc,         float(int8_t((q.x >> 8)  & 0xFFu)) * sc);
     h[1] = __floats2half2_rn(float(int8_t((q.x >> 16) & 0xFFu)) * sc, float(int8_t((q.x >> 24) & 0xFFu)) * sc);
@@ -1007,6 +1005,12 @@ inline uint4 xmx_dequant_kv_q8_8(const int8_t* src8, float sc) {
     uint4 out;
     std::memcpy(&out, h, 16);
     return out;
+}
+
+inline uint4 xmx_dequant_kv_q8_8(const int8_t* src8, float sc) {
+    uint2 q;
+    std::memcpy(&q, src8, 8);
+    return xmx_dequant_kv_q8_8_u2(q, sc);
 }
 
 inline float xmx_sg16_max(sycl::sub_group sg, float v) {
@@ -1108,27 +1112,66 @@ inline void k_qsa_flash2_xmx(
         const int dk_beg    = dk_half * 128;
         constexpr float ATTN_SCALE = 0.0625f;
 
-        for (int kv0 = 0; kv0 < kv_limit; kv0 += 32) {
-            // 1. Cooperative load K[32, 256] into sKV (256 threads x 4 uint4 = 32*256 halfs!)
+        // Single raw-load prefetch buffer (10 regs for KV_Q8, 16 regs for FP16 -> 0 spills!)
+        // Pure global loads in fetch_kv_raw() (zero ALU/scoreboard stalls) overlap with XMX DPAS;
+        // dequant + SLM commit runs in commit_kv_tile() right before the barrier.
+        uint2  pf_q8[4];
+        __half pf_sc[4];
+        uint4  pf_f16[4];
+
+        auto fetch_kv_raw = [&](int kv_base, bool is_v) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int idx = tid + i * 256;
                 const int kr = idx >> 5;
                 const int d8 = (idx & 31) << 3;
-                const int kp = kv0 + kr;
+                const int kp = kv_base + kr;
                 if (kp < kv_limit) {
                     const size_t hidx = size_t(kp) * 2 + hkv;
                     const size_t off  = hidx * 256 + d8;
                     if constexpr (KV_Q8) {
-                        *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = xmx_dequant_kv_q8_8(K_q8 + off, __half2float(K_scales[hidx * 8 + (d8 >> 5)]));
+                        const int8_t* src_q8 = is_v ? V_q8     : K_q8;
+                        const __half* src_sc = is_v ? V_scales : K_scales;
+                        pf_q8[i] = *reinterpret_cast<const uint2*>(src_q8 + off);
+                        pf_sc[i] = src_sc[hidx * 8 + (d8 >> 5)];
                     } else {
-                        *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = *reinterpret_cast<const uint4*>(K_cache + off);
+                        const __half* src_f16 = is_v ? V_cache : K_cache;
+                        pf_f16[i] = *reinterpret_cast<const uint4*>(src_f16 + off);
                     }
                 } else {
-                    *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = uint4{0, 0, 0, 0};
+                    if constexpr (KV_Q8) {
+                        pf_q8[i] = uint2{0, 0};
+                        pf_sc[i] = __half(0.0f);
+                    } else {
+                        pf_f16[i] = uint4{0, 0, 0, 0};
+                    }
                 }
             }
+        };
+
+        auto commit_kv_tile = [&]() {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = tid + i * 256;
+                const int kr = idx >> 5;
+                const int d8 = (idx & 31) << 3;
+                if constexpr (KV_Q8) {
+                    *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = xmx_dequant_kv_q8_8_u2(pf_q8[i], __half2float(pf_sc[i]));
+                } else {
+                    *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = pf_f16[i];
+                }
+            }
+        };
+
+        if (kv_limit > 0) fetch_kv_raw(0, false);
+
+        for (int kv0 = 0; kv0 < kv_limit; kv0 += 32) {
+            // 1. Dequant & commit prefetched K[32, 256] into sKV
+            commit_kv_tile();
             sycl::group_barrier(it.get_group());
+
+            // Issue pure global loads for V[32, 256] behind Q @ K^T XMX DPAS!
+            fetch_kv_raw(kv0, true);
 
             // 2. Cooperative split-K QK^T: 4 subgroups cover 32 KV cols x 256 D in 8 DPAS calls/sg!
             sycl_m::joint_matrix<sycl::sub_group, float, sycl_m::use::accumulator, 8, 16> sc;
@@ -1144,7 +1187,7 @@ inline void k_qsa_flash2_xmx(
             sycl_m::joint_matrix_store(sg, sc, xmx_local_ptr(&sS[dk_half][qr0][kv_col]), 32, sycl_m::layout::row_major);
             sycl::group_barrier(it.get_group());
 
-            // 3. 4-way split online causal softmax (ONLY 2 rows/sg!) + overlapped cooperative load of V!
+            // 3. 4-way split online causal softmax (ONLY 2 rows/sg!) + dequant & commit prefetched V into sKV!
             const bool full_causal = (q0 + 31 < T) && (kv0 + 31 <= pos0 + q0);
             const int k0 = kv0 + lane;
             const int k1 = kv0 + lane + 16;
@@ -1164,14 +1207,14 @@ inline void k_qsa_flash2_xmx(
                 const float rmax  = xmx_sg16_max(sg, fmaxf(v0, v1));
                 const float m_old = m_row[rl];
                 const float m_new = fmaxf(m_old, rmax);
-                const float alpha = (m_old > -1e29f) ? expf(m_old - m_new) : 0.0f;
+                const float alpha = (m_old > -1e29f) ? sycl::native::exp(m_old - m_new) : 0.0f;
                 float p0, p1;
                 if (full_causal) {
-                    p0 = expf(v0 - m_new);
-                    p1 = expf(v1 - m_new);
+                    p0 = sycl::native::exp(v0 - m_new);
+                    p1 = sycl::native::exp(v1 - m_new);
                 } else {
-                    p0 = (qt < T && k0 <= q_pos) ? expf(v0 - m_new) : 0.0f;
-                    p1 = (qt < T && k1 <= q_pos) ? expf(v1 - m_new) : 0.0f;
+                    p0 = (qt < T && k0 <= q_pos) ? sycl::native::exp(v0 - m_new) : 0.0f;
+                    p1 = (qt < T && k1 <= q_pos) ? sycl::native::exp(v1 - m_new) : 0.0f;
                 }
                 const float psum = xmx_sg16_sum(sg, p0 + p1);
                 m_row[rl] = m_new;
@@ -1180,25 +1223,11 @@ inline void k_qsa_flash2_xmx(
                 sP[row][lane + 16] = __float2half(p1);
                 if (lane == 0) sAlpha[row] = alpha;
             }
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int idx = tid + i * 256;
-                const int kr = idx >> 5;
-                const int d8 = (idx & 31) << 3;
-                const int kp = kv0 + kr;
-                if (kp < kv_limit) {
-                    const size_t hidx = size_t(kp) * 2 + hkv;
-                    const size_t off  = hidx * 256 + d8;
-                    if constexpr (KV_Q8) {
-                        *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = xmx_dequant_kv_q8_8(V_q8 + off, __half2float(V_scales[hidx * 8 + (d8 >> 5)]));
-                    } else {
-                        *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = *reinterpret_cast<const uint4*>(V_cache + off);
-                    }
-                } else {
-                    *reinterpret_cast<uint4*>(&sh.qkv.sKV[kr][d8]) = uint4{0, 0, 0, 0};
-                }
-            }
+            commit_kv_tile();
             sycl::group_barrier(it.get_group());
+
+            // Issue pure global loads for next K[kv0 + 32] behind P @ V XMX DPAS!
+            if (kv0 + 32 < kv_limit) fetch_kv_raw(kv0 + 32, false);
 
             // 4. Register-resident O[8, 64] = alpha * O + P[8, 32] @ V[32, 64] (4 di iters/sg!)
             float alpha_row[8];
@@ -1257,14 +1286,14 @@ inline void k_qsa_flash2_xmx(
                     g0 = *reinterpret_cast<const float4*>(attn_gate + goff);
                     g1 = *reinterpret_cast<const float4*>(attn_gate + goff + 4);
                 }
-                const float r0 = o0.x * inv / (1.0f + expf(-g0.x));
-                const float r1 = o0.y * inv / (1.0f + expf(-g0.y));
-                const float r2 = o0.z * inv / (1.0f + expf(-g0.z));
-                const float r3 = o0.w * inv / (1.0f + expf(-g0.w));
-                const float r4 = o1.x * inv / (1.0f + expf(-g1.x));
-                const float r5 = o1.y * inv / (1.0f + expf(-g1.y));
-                const float r6 = o1.z * inv / (1.0f + expf(-g1.z));
-                const float r7 = o1.w * inv / (1.0f + expf(-g1.w));
+                const float r0 = o0.x * inv / (1.0f + sycl::native::exp(-g0.x));
+                const float r1 = o0.y * inv / (1.0f + sycl::native::exp(-g0.y));
+                const float r2 = o0.z * inv / (1.0f + sycl::native::exp(-g0.z));
+                const float r3 = o0.w * inv / (1.0f + sycl::native::exp(-g0.w));
+                const float r4 = o1.x * inv / (1.0f + sycl::native::exp(-g1.x));
+                const float r5 = o1.y * inv / (1.0f + sycl::native::exp(-g1.y));
+                const float r6 = o1.z * inv / (1.0f + sycl::native::exp(-g1.z));
+                const float r7 = o1.w * inv / (1.0f + sycl::native::exp(-g1.w));
                 const size_t off = (size_t(qt) * 16 + h) * 256 + d8;
                 if constexpr (std::is_same_v<OT, __half>) {
                     __half2 oh[4] = {

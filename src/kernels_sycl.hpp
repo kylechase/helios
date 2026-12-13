@@ -1733,8 +1733,8 @@ inline void k_hc_split_silu_i8_32(sycl::queue& _q, dim3 _grid, dim3 _block,
     const uint32_t u = *reinterpret_cast<const uint32_t*>(src_row + tid * 2);
     __half2 h; memcpy(&h, &u, 4);
     const float2 v = __half22float2(h);
-    const float s0 = v.x / (1.0f + expf(-v.x));
-    const float s1 = v.y / (1.0f + expf(-v.y));
+    const float s0 = v.x / (1.0f + sycl::native::exp(-v.x));
+    const float s1 = v.y / (1.0f + sycl::native::exp(-v.y));
 
     float amax = fmaxf(fabsf(s0), fabsf(s1));
     amax = fmaxf(amax, sycl::permute_group_by_xor(sg, amax, 8));
@@ -1906,7 +1906,7 @@ inline void k_hc_combine_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     const float4* w4 = reinterpret_cast<const float4*>(w_norm + size_t(g) * 2048);
     uint2*      y16u = reinterpret_cast<uint2*>(Y16 + (size_t(t) * G + g) * 2048);
     float inj = lo_inj[size_t(t) * (lr + G) + lr + g];
-    float scale = 2.0f / (1.0f + expf(-inj));
+    float scale = 2.0f / (1.0f + sycl::native::exp(-inj));
     int i0 = threadIdx.x, i1 = threadIdx.x + 256;
     float4 a0 = x4[i0], b0 = o4[i0];
     float4 a1 = x4[i1], b1 = o4[i1];
@@ -1974,7 +1974,7 @@ inline void k_hc_combine_defer_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bloc
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         float inj = lo_inj[size_t(t) * (lr + 4) + lr + g];
-        float scale = 2.0f / (1.0f + expf(-inj));
+        float scale = 2.0f / (1.0f + sycl::native::exp(-inj));
         if (threadIdx.x == 0) attn_scale_out[size_t(t) * 4 + g] = scale;
 
         const float4* x4 = reinterpret_cast<const float4*>(res_hc + (size_t(t) * 4 + g) * 2048);
@@ -2097,7 +2097,7 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         float sa = attn_scale_in[size_t(t) * 4 + g];
-        float sf = 2.0f / (1.0f + expf(-lo_inj[size_t(t) * (lr + 4) + lr + g]));
+        float sf = 2.0f / (1.0f + sycl::native::exp(-lo_inj[size_t(t) * (lr + 4) + lr + g]));
 
         float4* x4 = reinterpret_cast<float4*>(res_hc + (size_t(t) * 4 + g) * 2048);
         float4 a0 = x4[i0], a1 = x4[i1];
@@ -2736,7 +2736,7 @@ inline void k_gdn_conv_silu_prefill_fp16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         float x = __half2float(qkvz_fp16[size_t(t) * 12288 + c]);
         float v = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         h0 = h1; h1 = h2; h2 = x;
-        qkv_conv[size_t(t) * 8192 + c] = v / (1.0f + expf(-v));
+        qkv_conv[size_t(t) * 8192 + c] = v / (1.0f + sycl::native::exp(-v));
     }
 
     });
@@ -2777,7 +2777,7 @@ inline void k_gdn_conv_silu_prefill(sycl::queue& _q, dim3 _grid, dim3 _block,
         float x = qkvz[size_t(t) * 12288 + c];
         float v = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
         h0 = h1; h1 = h2; h2 = x;
-        qkv_conv[size_t(t) * 8192 + c] = v / (1.0f + expf(-v));
+        qkv_conv[size_t(t) * 8192 + c] = v / (1.0f + sycl::native::exp(-v));
     }
 
     });
@@ -7089,13 +7089,19 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                 }
                 if (lane == 0) {
                     const float ar = r.gate + dt_h;
-                    const float sp = (ar > 20.0f) ? ar : log1pf(expf(ar));
-                    s_misc[lds][load_tok][3] = expf(sp * a_h);
+                    const float sp = (ar > 20.0f) ? ar : log1pf(sycl::native::exp(ar));
+                    s_misc[lds][load_tok][3] = sycl::native::exp(sp * a_h);
                 } else if (lane == 1) {
-                    s_misc[lds][load_tok][4] = 1.0f / (1.0f + expf(-r.gate));
+                    s_misc[lds][load_tok][4] = 1.0f / (1.0f + sycl::native::exp(-r.gate));
                 }
             }
         };
+
+        float nw[8];
+        if (sg_id >= 16) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) nw[r] = ssm_norm[r * 16 + lane];
+        }
 
         auto run_epilogue = [&](int w, int zslot) {
             const int t = w * K_W + load_tok;
@@ -7116,7 +7122,7 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int idx = r * 16 + lane;
-                const float val = (v[r] * inv * ssm_norm[idx]) / (1.0f + expf(-zv[r]));
+                const float val = (v[r] * inv * nw[r]) / (1.0f + sycl::native::exp(-zv[r]));
                 dst[idx] = __float2half_rn(val);
             }
         };
