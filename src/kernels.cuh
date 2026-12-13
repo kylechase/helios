@@ -2342,7 +2342,7 @@ __global__ void k_gdn_conv_l2_gates(
     float* conv_state = slot->cur;
     float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
     float h0 = conv_state[c * 3 + 0], h1 = conv_state[c * 3 + 1], h2 = conv_state[c * 3 + 2];
-    __shared__ float smem[4];
+    __shared__ float smem[2][4];
 
     for (int t = 0; t < T; ++t) {
         float x = qkvz[size_t(t) * 12288 + c];
@@ -2354,19 +2354,19 @@ __global__ void k_gdn_conv_l2_gates(
             dst[0] = h0; dst[1] = h1; dst[2] = h2;
         }
         if (h < 32) {
+            int sb = t & 1;
             float ss = warp_sum32(sv * sv);
-            if ((i & 31) == 0) smem[i >> 5] = ss;
+            if ((i & 31) == 0) smem[sb][i >> 5] = ss;
             __syncthreads();
+            float inv = rsqrtf(fmaxf(smem[sb][0] + smem[sb][1] + smem[sb][2] + smem[sb][3], eps * eps));
             if (i == 0) {
-                smem[0] = rsqrtf(fmaxf(smem[0] + smem[1] + smem[2] + smem[3], eps * eps));
                 float b_raw = ba[size_t(t) * 64 + h];
                 float a_raw = ba[size_t(t) * 64 + 32 + h] + ssm_dt[h];
                 float sp = (a_raw > 20.0f) ? a_raw : log1pf(expf(a_raw));
                 beta_out[size_t(t) * 32 + h] = 1.0f / (1.0f + expf(-b_raw));
                 gate_out[size_t(t) * 32 + h] = sp * ssm_a[h];
             }
-            __syncthreads();
-            qkv_conv[size_t(t) * 8192 + c] = sv * smem[0];
+            qkv_conv[size_t(t) * 8192 + c] = sv * inv;
         } else {
             qkv_conv[size_t(t) * 8192 + c] = sv;
         }
@@ -2502,15 +2502,16 @@ __global__ void k_gdn_recurrent(
     #pragma unroll
     for (int r = 0; r < 16; ++r) s_reg[r] = S_base[size_t(r) * 128 + i];
 
-    __shared__ float smem_k[16][4], smem_o[16][4];
-    __shared__ float s_v[16];
+    __shared__ float smem_k[2][16][4], smem_o[2][16][4];
+    __shared__ float s_v[2][16];
     const float q_scale = 0.08838834764831845f;
 
     for (int t = 0; t < T; ++t) {
+        int sb = t & 1;
         const float* base = qkv_conv + size_t(t) * 8192;
         float q_i = base[hk * 128 + i];
         float k_i = base[2048 + hk * 128 + i];
-        if (i < 16) s_v[i] = base[4096 + hv * 128 + j0 + i];
+        if (i < 16) s_v[sb][i] = base[4096 + hv * 128 + j0 + i];
         float decay = expf(gate_in[size_t(t) * 32 + hv]);
         float beta  = beta_in[size_t(t) * 32 + hv];
 
@@ -2518,30 +2519,29 @@ __global__ void k_gdn_recurrent(
         for (int r = 0; r < 16; ++r) {
             s_reg[r] *= decay;
             float p = warp_sum32(s_reg[r] * k_i);
-            if (lane == 0) smem_k[r][wave] = p;
+            if (lane == 0) smem_k[sb][r][wave] = p;
         }
         __syncthreads();
 
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            float dot_k = smem_k[r][0] + smem_k[r][1] + smem_k[r][2] + smem_k[r][3];
-            float delta = (s_v[r] - dot_k) * beta;
+            float dot_k = smem_k[sb][r][0] + smem_k[sb][r][1] + smem_k[sb][r][2] + smem_k[sb][r][3];
+            float delta = (s_v[sb][r] - dot_k) * beta;
             s_reg[r] += k_i * delta;
             float po = warp_sum32(s_reg[r] * q_i);
-            if (lane == 0) smem_o[r][wave] = po;
+            if (lane == 0) smem_o[sb][r][wave] = po;
         }
         __syncthreads();
 
         if (i < 16) {
             out_all[size_t(t) * 4096 + hv * 128 + j0 + i] =
-                (smem_o[i][0] + smem_o[i][1] + smem_o[i][2] + smem_o[i][3]) * q_scale;
+                (smem_o[sb][i][0] + smem_o[sb][i][1] + smem_o[sb][i][2] + smem_o[sb][i][3]) * q_scale;
         }
         if (save_snaps && (t == 0 || t == T - 1)) {
             float* snap_base = slot->snap[(t == 0) ? 0 : 1] + size_t(hv * 128 + j0) * 128;
             #pragma unroll
             for (int r = 0; r < 16; ++r) snap_base[size_t(r) * 128 + i] = s_reg[r];
         }
-        if (t + 1 < T) __syncthreads();
     }
     if (!save_snaps) {
         #pragma unroll
@@ -3702,75 +3702,103 @@ __global__ void k_qsa_attn_and_gate(
 // ============================================================================
 // MoE Router + Decode (fast coalesced Q4_K/Q5_K + sudot4 Q8_0!) + Prefill hipBLASLt
 // ============================================================================
-// Parallel warp-reduce Top-8 Softmax Router (256 threads in parallel, ~30x faster than serial lane-0 loop!)
+// Zero-barrier single-wave32 Top-8 Softmax Router (32 lanes x 8 experts/lane, 0 barriers, 0 LDS!)
 template<typename XT = float>
 __global__ void k_moe_top8_softmax(
     const float* __restrict__ logits, const XT* __restrict__ X,
     const float* __restrict__ W_sh_gate, int32_t* __restrict__ top_idx,
     float* __restrict__ top_w, float* __restrict__ sh_gate_out)
 {
-    int t = blockIdx.x, e = threadIdx.x;
-    int wave = e >> 5, lane = e & 31;
-    float logit = logits[size_t(t) * 256 + e];
-    __shared__ float rbuf[8], w_val[8];
-    __shared__ int   w_idx[8], best_e;
+    int t = blockIdx.x, lane = threadIdx.x;
+    const float* lrow = logits + size_t(t) * 256;
+    float lv[8];
+    float lmax = -1e30f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        lv[i] = lrow[i * 32 + lane];
+        lmax = fmaxf(lmax, lv[i]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off, 32));
 
-    float mx = warp_max32(logit);
-    if (lane == 0) rbuf[wave] = mx;
-    __syncthreads();
-    if (e == 0) { float gmax = rbuf[0]; for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, rbuf[w]); rbuf[0] = gmax; }
-    __syncthreads();
-    float ex = expf(logit - rbuf[0]);
-    float sm = warp_sum32(ex);
-    if (lane == 0) rbuf[wave] = sm;
-    __syncthreads();
-    if (e == 0) { float gsum = 0.0f; for (int w = 0; w < 8; ++w) gsum += rbuf[w]; rbuf[0] = 1.0f / gsum; }
-    __syncthreads();
-    float prob = ex * rbuf[0];
+    float p[8];
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[i] = expf(lv[i] - lmax);
+        lsum += p[i];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_xor(lsum, off, 32);
+    float inv_sum = 1.0f / lsum;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] *= inv_sum;
 
-    // Shared expert sigmoid gate dot product in parallel
-    const XT* x = X + size_t(t) * 2048;
+    // Shared expert sigmoid gate dot product in parallel (32 lanes x 16 float4 = 2048)
+    const float4* wg4 = reinterpret_cast<const float4*>(W_sh_gate);
     float sdot = 0.0f;
-    for (int k = e; k < 2048; k += 256) {
-        if constexpr (std::is_same_v<XT, __half>) sdot += W_sh_gate[k] * __half2float(x[k]);
-        else                                      sdot += W_sh_gate[k] * x[k];
+    if constexpr (std::is_same_v<XT, __half>) {
+        const uint2* xh = reinterpret_cast<const uint2*>(X + size_t(t) * 2048);
+        #pragma unroll 4
+        for (int k = lane; k < 512; k += 32) {
+            float4 w = wg4[k];
+            uint2 u = xh[k];
+            __half2 h01, h23;
+            memcpy(&h01, &u.x, 4);
+            memcpy(&h23, &u.y, 4);
+            float2 f01 = __half22float2(h01);
+            float2 f23 = __half22float2(h23);
+            sdot += w.x * f01.x + w.y * f01.y + w.z * f23.x + w.w * f23.y;
+        }
+    } else {
+        const float4* xf = reinterpret_cast<const float4*>(X + size_t(t) * 2048);
+        #pragma unroll 4
+        for (int k = lane; k < 512; k += 32) {
+            float4 w = wg4[k];
+            float4 x = xf[k];
+            sdot += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+        }
     }
     sdot = warp_sum32(sdot);
-    if (lane == 0) rbuf[wave] = sdot;
-    __syncthreads();
-    if (e == 0) {
-        float sh_sum = 0.0f; for (int w = 0; w < 8; ++w) sh_sum += rbuf[w];
-        sh_gate_out[t] = 1.0f / (1.0f + expf(-sh_sum));
-    }
+    if (lane == 0) sh_gate_out[t] = 1.0f / (1.0f + expf(-sdot));
 
-    // Parallel Top-8 selection via 8 warp+block argmax passes!
-    __shared__ float s_topw[8];
-    __shared__ int   s_topi[8];
+    // Zero-barrier Top-8 selection via 8 in-wave butterfly argmax passes!
+    float topw[8];
+    int   topi[8];
+    #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        float bv = prob; int bi = e;
+        float bv = p[0]; int bi = lane;
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            int e = i * 32 + lane;
+            if (p[i] > bv || (p[i] == bv && e < bi)) { bv = p[i]; bi = e; }
+        }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down(bv, off, 32);
-            int   oi = __shfl_down(bi, off, 32);
+            float ov = __shfl_xor(bv, off, 32);
+            int   oi = __shfl_xor(bi, off, 32);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) { w_val[wave] = bv; w_idx[wave] = bi; }
-        __syncthreads();
-        if (e == 0) {
-            float gv = -1.0f; int gi = 0;
-            for (int w = 0; w < 8; ++w) {
-                if (w_val[w] > gv || (w_val[w] == gv && w_idx[w] < gi)) { gv = w_val[w]; gi = w_idx[w]; }
+        topw[r] = bv;
+        topi[r] = bi;
+        if ((bi & 31) == lane) {
+            int slot = bi >> 5;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i == slot) p[i] = -2.0f;
             }
-            s_topi[r] = gi; s_topw[r] = gv; best_e = gi;
         }
-        __syncthreads();
-        if (e == best_e) prob = -2.0f;
     }
-    if (e < 8) {
-        float wsum = s_topw[0]+s_topw[1]+s_topw[2]+s_topw[3]+s_topw[4]+s_topw[5]+s_topw[6]+s_topw[7];
+    if (lane < 8) {
+        float wsum = topw[0] + topw[1] + topw[2] + topw[3] + topw[4] + topw[5] + topw[6] + topw[7];
         float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-        top_idx[t * 8 + e] = s_topi[e];
-        top_w[t * 8 + e]   = s_topw[e] * inv_w;
+        int my_i = 0; float my_w = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r == lane) { my_i = topi[r]; my_w = topw[r]; }
+        }
+        top_idx[t * 8 + lane] = my_i;
+        top_w[t * 8 + lane]   = my_w * inv_w;
     }
 }
 

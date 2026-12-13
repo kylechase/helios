@@ -2277,7 +2277,7 @@ struct Qwen4Engine {
                 dispatch_qmode([&](auto qm_tag) {
                     constexpr int QM = decltype(qm_tag)::value;
                     if (use_moe_s16) {
-                        k_moe_gate_up_silu_t1_halo_q4_s16<QM>(q, dim3(512 / 4, 9), dim3(64),
+                        k_moe_gate_up_silu_t1_halo_q4_s16<QM>(q, dim3(512 / 8, 9), dim3(64),
                             d_x_q8, d_top_idx,
                             L.ffn_gate_exps.ptr, L.ffn_gate_exps.row_bytes, L.ffn_gate_exps.exp_stride,
                             L.ffn_up_exps.ptr,   L.ffn_up_exps.row_bytes,   L.ffn_up_exps.exp_stride,
@@ -2771,9 +2771,9 @@ struct Qwen4Engine {
 
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, T);
             if (ffn_x_fp16_only) {
-                k_moe_top8_softmax<__half>(q, dim3(T), dim3(256), d_rtr_logits, d_x_fp16, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                k_moe_top8_softmax<__half>(q, dim3(T), dim3(16), d_rtr_logits, d_x_fp16, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
             } else {
-                k_moe_top8_softmax<float>(q, dim3(T), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                k_moe_top8_softmax<float>(q, dim3(T), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
             }
             prof_moe_rtr += sync_ms(tp);
 
@@ -3045,7 +3045,7 @@ struct Qwen4Engine {
 
                 hc_combine_and_mix(d_res_hc, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, T);
                 linear(L.ffn_gate_inp, d_cur, d_rtr_logits, T);
-                k_moe_top8_softmax(q, dim3(T), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                k_moe_top8_softmax(q, dim3(T), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
                 run_moe_decode(L, T, tp, il);
 
                 if (il + 1 < n_layer && !layers[il + 1].is_ple) {
@@ -3226,7 +3226,7 @@ struct Qwen4Engine {
 
             hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 2);
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 2);
-            k_moe_top8_softmax(q, dim3(2), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+            k_moe_top8_softmax(q, dim3(2), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
             auto dummy_tp = std::chrono::steady_clock::now();
             run_moe_decode(L, 2, dummy_tp);
             k_hc_combine_from_loinj(q, dim3(n_embd / 32, 2), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 2);
@@ -3314,7 +3314,7 @@ struct Qwen4Engine {
 
                 hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 2);
                 linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 2);
-                k_moe_top8_softmax(q, dim3(2), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                k_moe_top8_softmax(q, dim3(2), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
                 auto dummy_tp = std::chrono::steady_clock::now();
                 run_moe_decode(L, 2, dummy_tp);
                 k_hc_combine_from_loinj(q, dim3(n_embd / 32, 2), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 2);
@@ -3865,7 +3865,7 @@ struct Qwen4Engine {
 
             hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 1);
             linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 1);
-            k_moe_top8_softmax(q, dim3(1), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+            k_moe_top8_softmax(q, dim3(1), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
             auto dummy_tp = std::chrono::steady_clock::now();
             run_moe_decode(L, 1, dummy_tp);
             k_hc_combine_from_loinj(q, dim3(n_embd / 32, 1), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 1);
@@ -3961,7 +3961,7 @@ struct Qwen4Engine {
 
                 hc_combine_and_mix(d_mtp_res, d_block_out, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, d_cur, true, 1);
                 linear(L.ffn_gate_inp, d_cur, d_rtr_logits, 1);
-                k_moe_top8_softmax(q, dim3(1), dim3(256), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
+                k_moe_top8_softmax(q, dim3(1), dim3(16), d_rtr_logits, d_cur, L.ffn_gate_inp_shexp, d_top_idx, d_top_w, d_sh_gate);
                 auto dummy_tp = std::chrono::steady_clock::now();
                 run_moe_decode(L, 1, dummy_tp);
                 k_hc_combine_from_loinj(q, dim3(n_embd / 32, 1), dim3(32), d_mtp_res, d_block_out, d_lo_inj, n_embd, hc, hc_lr, 1);

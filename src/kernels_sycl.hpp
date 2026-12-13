@@ -4395,81 +4395,114 @@ inline void k_qsa_attn_and_gate(sycl::queue& _q, dim3 _grid, dim3 _block,
 // ============================================================================
 // MoE Router + Decode (fast coalesced Q4_K/Q5_K + sudot4 Q8_0!) + Prefill hipBLASLt
 // ============================================================================
-// Parallel warp-reduce Top-8 Softmax Router (256 threads in parallel, ~30x faster than serial lane-0 loop!)
+// Zero-barrier single-subgroup SIMD16 Top-8 Softmax Router (16 lanes x 16 experts/lane, 0 barriers, 0 SLM!)
 template<typename XT = float>
-inline void k_moe_top8_softmax(sycl::queue& _q, dim3 _grid, dim3 _block, 
+inline void k_moe_top8_softmax(sycl::queue& _q, dim3 _grid, dim3 _block,
     const float*  logits, const XT*  X,
     const float*  W_sh_gate, int32_t*  top_idx,
     float*  top_w, float*  sh_gate_out) {
-    sycl_launch_sg32(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
-        HALO_SYCL_ITEM_PROLOGUE(_it);
+    sycl_launch_sg16(_q, _grid, _block, [=](sycl::nd_item<3> _it) {
+        auto sg = _it.get_sub_group();
+        const int t    = int(_it.get_group(2));
+        const int lane = int(sg.get_local_linear_id()); // 0..15
+        const float* lrow = logits + size_t(t) * 256;
 
-    int t = blockIdx.x, e = threadIdx.x;
-    int wave = e >> 5, lane = e & 31;
-    float logit = logits[size_t(t) * 256 + e];
-    auto& rbuf = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    auto& w_val = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    auto& w_idx = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[8]>(_it.get_group());
-    auto& best_e = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(_it.get_group());
-
-    float mx = warp_max32(logit);
-    if (lane == 0) rbuf[wave] = mx;
-    __syncthreads();
-    if (e == 0) { float gmax = rbuf[0]; for (int w = 1; w < 8; ++w) gmax = fmaxf(gmax, rbuf[w]); rbuf[0] = gmax; }
-    __syncthreads();
-    float ex = expf(logit - rbuf[0]);
-    float sm = warp_sum32(ex);
-    if (lane == 0) rbuf[wave] = sm;
-    __syncthreads();
-    if (e == 0) { float gsum = 0.0f; for (int w = 0; w < 8; ++w) gsum += rbuf[w]; rbuf[0] = 1.0f / gsum; }
-    __syncthreads();
-    float prob = ex * rbuf[0];
-
-    // Shared expert sigmoid gate dot product in parallel
-    const XT* x = X + size_t(t) * 2048;
-    float sdot = 0.0f;
-    for (int k = e; k < 2048; k += 256) {
-        if constexpr (std::is_same_v<XT, __half>) sdot += W_sh_gate[k] * __half2float(x[k]);
-        else                                      sdot += W_sh_gate[k] * x[k];
-    }
-    sdot = warp_sum32(sdot);
-    if (lane == 0) rbuf[wave] = sdot;
-    __syncthreads();
-    if (e == 0) {
-        float sh_sum = 0.0f; for (int w = 0; w < 8; ++w) sh_sum += rbuf[w];
-        sh_gate_out[t] = 1.0f / (1.0f + expf(-sh_sum));
-    }
-
-    // Parallel Top-8 selection via 8 warp+block argmax passes!
-    auto& s_topw = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(_it.get_group());
-    auto& s_topi = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[8]>(_it.get_group());
-    for (int r = 0; r < 8; ++r) {
-        float bv = prob; int bi = e;
+        float lv[16];
+        float lmax = -1e30f;
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down(bv, off, 32);
-            int   oi = __shfl_down(bi, off, 32);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        for (int i = 0; i < 16; ++i) {
+            lv[i] = lrow[i * 16 + lane];
+            lmax = fmaxf(lmax, lv[i]);
         }
-        if (lane == 0) { w_val[wave] = bv; w_idx[wave] = bi; }
-        __syncthreads();
-        if (e == 0) {
-            float gv = -1.0f; int gi = 0;
-            for (int w = 0; w < 8; ++w) {
-                if (w_val[w] > gv || (w_val[w] == gv && w_idx[w] < gi)) { gv = w_val[w]; gi = w_idx[w]; }
-            }
-            s_topi[r] = gi; s_topw[r] = gv; best_e = gi;
-        }
-        __syncthreads();
-        if (e == best_e) prob = -2.0f;
-    }
-    if (e < 8) {
-        float wsum = s_topw[0]+s_topw[1]+s_topw[2]+s_topw[3]+s_topw[4]+s_topw[5]+s_topw[6]+s_topw[7];
-        float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
-        top_idx[t * 8 + e] = s_topi[e];
-        top_w[t * 8 + e]   = s_topw[e] * inv_w;
-    }
+        lmax = fmaxf(lmax, sycl::permute_group_by_xor(sg, lmax, 8u));
+        lmax = fmaxf(lmax, sycl::permute_group_by_xor(sg, lmax, 4u));
+        lmax = fmaxf(lmax, sycl::permute_group_by_xor(sg, lmax, 2u));
+        lmax = fmaxf(lmax, sycl::permute_group_by_xor(sg, lmax, 1u));
 
+        float p[16];
+        float lsum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            p[i] = expf(lv[i] - lmax);
+            lsum += p[i];
+        }
+        lsum += sycl::permute_group_by_xor(sg, lsum, 8u);
+        lsum += sycl::permute_group_by_xor(sg, lsum, 4u);
+        lsum += sycl::permute_group_by_xor(sg, lsum, 2u);
+        lsum += sycl::permute_group_by_xor(sg, lsum, 1u);
+        const float inv_sum = 1.0f / lsum;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) p[i] *= inv_sum;
+
+        // Shared expert sigmoid gate dot product in parallel (16 lanes x 32 float4 = 2048)
+        const float4* wg4 = reinterpret_cast<const float4*>(W_sh_gate);
+        float sdot = 0.0f;
+        if constexpr (std::is_same_v<XT, __half>) {
+            const uint2* xh = reinterpret_cast<const uint2*>(X + size_t(t) * 2048);
+            #pragma unroll 4
+            for (int k = lane; k < 512; k += 16) {
+                float4 w = wg4[k];
+                uint2 u = xh[k];
+                __half2 h01, h23;
+                std::memcpy(&h01, &u.x, 4);
+                std::memcpy(&h23, &u.y, 4);
+                float2 f01 = __half22float2(h01);
+                float2 f23 = __half22float2(h23);
+                sdot += w.x * f01.x + w.y * f01.y + w.z * f23.x + w.w * f23.y;
+            }
+        } else {
+            const float4* xf = reinterpret_cast<const float4*>(X + size_t(t) * 2048);
+            #pragma unroll 4
+            for (int k = lane; k < 512; k += 16) {
+                float4 w = wg4[k];
+                float4 x = xf[k];
+                sdot += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+            }
+        }
+        sdot += sycl::permute_group_by_xor(sg, sdot, 8u);
+        sdot += sycl::permute_group_by_xor(sg, sdot, 4u);
+        sdot += sycl::permute_group_by_xor(sg, sdot, 2u);
+        sdot += sycl::permute_group_by_xor(sg, sdot, 1u);
+        if (lane == 0) sh_gate_out[t] = 1.0f / (1.0f + expf(-sdot));
+
+        // Zero-barrier Top-8 selection via 8 in-subgroup XOR butterfly argmax passes!
+        float topw[8];
+        int   topi[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float bv = p[0]; int bi = lane;
+            #pragma unroll
+            for (int i = 1; i < 16; ++i) {
+                int e = i * 16 + lane;
+                if (p[i] > bv || (p[i] == bv && e < bi)) { bv = p[i]; bi = e; }
+            }
+            #pragma unroll
+            for (unsigned off = 8; off > 0; off >>= 1) {
+                float ov = sycl::permute_group_by_xor(sg, bv, off);
+                int   oi = sycl::permute_group_by_xor(sg, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            topw[r] = bv;
+            topi[r] = bi;
+            if ((bi & 15) == lane) {
+                int slot = bi >> 4;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    if (i == slot) p[i] = -2.0f;
+                }
+            }
+        }
+        if (lane < 8) {
+            float wsum = topw[0] + topw[1] + topw[2] + topw[3] + topw[4] + topw[5] + topw[6] + topw[7];
+            float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+            int my_i = 0; float my_w = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r == lane) { my_i = topi[r]; my_w = topw[r]; }
+            }
+            top_idx[t * 8 + lane] = my_i;
+            top_w[t * 8 + lane]   = my_w * inv_w;
+        }
     });
 }
 
@@ -6913,7 +6946,7 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         constexpr int D = 128;
         constexpr int K_VEC = 8;
         constexpr int K_LANES = 4;
-        constexpr int K_W = 4;
+        constexpr int K_W = 8; // 8-token window -> 2x fewer barriers, 2x load/epilogue parallelism!
         constexpr int K_AHEAD = 3;
         constexpr float Q_SCALE = 0.08838834764831845f; // 1/sqrt(128)
 
@@ -6929,11 +6962,11 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         const int last      = T - 1;
         const int n_windows = (T + K_W - 1) / K_W;
 
-        auto& s_qk   = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][2][K_W][D / 4]>(it.get_group()); //  8,192 B
-        auto& s_v    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][K_W][D / 4]>(it.get_group());    //  4,096 B
-        auto& s_misc = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][5]>(it.get_group());         //    160 B
-        auto& s_o    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][D]>(it.get_group());         //  4,096 B
-        auto& s_z    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[3][K_W][D / 4]>(it.get_group());    //  6,144 B -> 22.7 KB
+        auto& s_qk   = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][2][K_W][D / 4]>(it.get_group()); // 16,384 B
+        auto& s_v    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[2][K_W][D / 4]>(it.get_group());    //  8,192 B
+        auto& s_misc = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][5]>(it.get_group());         //    320 B
+        auto& s_o    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][K_W][D]>(it.get_group());         //  8,192 B
+        auto& s_z    = *sycl::ext::oneapi::group_local_memory_for_overwrite<float4[3][K_W][D / 4]>(it.get_group());    // 12,288 B -> 44.3 KB
 
         float* S_gmem = slot->cur + size_t(hv) * (D * D);
         float4 s[K_VEC];
@@ -6943,9 +6976,9 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
             for (int i = 0; i < K_VEC; ++i) s[i] = st4[vec0 + i];
         }
 
-        const bool qk_sg    = (sg_id < 4);
-        const bool vz_sg    = (sg_id >= 4 && sg_id < 8);
-        const int  load_tok = sg_id & 3;
+        const bool qk_sg    = (sg_id < 8);
+        const bool vz_sg    = (sg_id >= 8 && sg_id < 16);
+        const int  load_tok = sg_id & 7;
         const float*  src0    = qkv_conv + (qk_sg ? (hk * D) : (4096 + hv * D)) + lane * 4;
         const float*  k_src   = qkv_conv + 2048 + hk * D + lane * 4;
         const float*  z_f32   = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
@@ -6960,6 +6993,14 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         // uint2 -> float4 unpack from load_win() to commit_win() for pure non-blocking loads!
         struct Win { float4 a0, a1, b0, b1; float gate; };
         Win r0, r1, r2;
+
+        auto sg16_sum = [&](float v) -> float {
+            v += sycl::permute_group_by_xor(sg, v, 8u);
+            v += sycl::permute_group_by_xor(sg, v, 4u);
+            v += sycl::permute_group_by_xor(sg, v, 2u);
+            v += sycl::permute_group_by_xor(sg, v, 1u);
+            return v;
+        };
 
         auto unpack_f4 = [](uint2 zu) -> float4 {
             __half2 h01, h23; memcpy(&h01, &zu.x, 4); memcpy(&h23, &zu.y, 4);
@@ -7001,9 +7042,9 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                          + k1.x*k1.x + k1.y*k1.y + k1.z*k1.z + k1.w*k1.w;
                 float kq = k0.x*q0.x + k0.y*q0.y + k0.z*q0.z + k0.w*q0.w
                          + k1.x*q1.x + k1.y*q1.y + k1.z*q1.z + k1.w*q1.w;
-                qs = sycl::reduce_over_group(sg, qs, sycl::plus<float>());
-                ks = sycl::reduce_over_group(sg, ks, sycl::plus<float>());
-                kq = sycl::reduce_over_group(sg, kq, sycl::plus<float>());
+                qs = sg16_sum(qs);
+                ks = sg16_sum(ks);
+                kq = sg16_sum(kq);
                 if (lane == 0) {
                     s_misc[lds][load_tok][0] = rsqrtf(fmaxf(ks, eps * eps));
                     s_misc[lds][load_tok][1] = rsqrtf(fmaxf(qs, eps * eps)) * Q_SCALE;
@@ -7045,7 +7086,7 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
                 zv[r] = zrow[idx];
                 ss = __builtin_fmaf(v[r], v[r], ss);
             }
-            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            ss = sg16_sum(ss);
             const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
             __half* dst = out_fp16 + size_t(t) * 4096 + hv * 128;
             #pragma unroll
@@ -7062,8 +7103,8 @@ inline void k_gdn_prefill_fused_fp16_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         commit_win(r0, 0, 0);
         sycl::group_barrier(it.get_group());
 
-        const bool is_epi = (sg_id >= 8 && sg_id < 16);
-        const int epi_grp = (sg_id - 8) >> 2; // 0 for sg 8..11, 1 for sg 12..15
+        const bool is_epi = (sg_id >= 16);
+        const int epi_grp = (sg_id - 16) >> 3; // 0 for sg 16..23, 1 for sg 24..31
 
         auto run_window = [&](int w, int k_slot, Win& cur, const Win& nxt) {
             if (w >= n_windows) return;

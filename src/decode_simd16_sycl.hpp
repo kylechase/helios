@@ -239,7 +239,8 @@ inline void k_gemv_halo_q4_2row_mt_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
     });
 }
 
-// 1-row-per-subgroup SIMD16 MoE Gate+Up+SiLU for T=1 (block=64, grid=(512/4, 9))
+// 2-rows-per-subgroup SIMD16 MoE Gate+Up+SiLU for T=1 (block=64 -> 8 rows/WG, grid=(512/8, 9))
+// Halves Xq loads vs 1-row while matching 4-uint4 MLP of k_gemv_halo_q4_4row_t1_s16!
 template<int QMODE>
 inline void k_moe_gate_up_silu_t1_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _block,
     const block_q8_1_act* Xq,
@@ -253,19 +254,22 @@ inline void k_moe_gate_up_silu_t1_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 
         HALO_SYCL_ITEM_PROLOGUE(_it);
 
         int wave = threadIdx.x >> 4, lane = threadIdx.x & 15;
-        int row = (blockIdx.x << 2) + wave, slot = blockIdx.y;
-        if (row >= 512) return;
-        const uint8_t *rg, *ru;
+        int row0 = (blockIdx.x << 3) + (wave << 1), slot = blockIdx.y;
+        int row1 = row0 + 1;
+        if (row0 >= 512) return;
+        const uint8_t *rg0, *ru0;
         if (slot < 8) {
             int e = top_idx[slot];
-            rg = W_gate_exps + size_t(e) * exp_stride_gate + size_t(row) * rb_gate;
-            ru = W_up_exps   + size_t(e) * exp_stride_up   + size_t(row) * rb_up;
+            rg0 = W_gate_exps + size_t(e) * exp_stride_gate + size_t(row0) * rb_gate;
+            ru0 = W_up_exps   + size_t(e) * exp_stride_up   + size_t(row0) * rb_up;
         } else {
-            rg = W_gate_sh + size_t(row) * rb_gsh;
-            ru = W_up_sh   + size_t(row) * rb_ush;
+            rg0 = W_gate_sh + size_t(row0) * rb_gsh;
+            ru0 = W_up_sh   + size_t(row0) * rb_ush;
         }
+        const uint8_t* rg1 = rg0 + ((slot < 8) ? rb_gate : rb_gsh);
+        const uint8_t* ru1 = ru0 + ((slot < 8) ? rb_up   : rb_ush);
         constexpr size_t SC_OFF = 64 * 16;
-        float ag = 0.0f, au = 0.0f;
+        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
         #pragma unroll
         for (int b = lane; b < 64; b += 16) {
             const block_q8_1_act& xb = Xq[b];
@@ -274,26 +278,43 @@ inline void k_moe_gate_up_silu_t1_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 
             memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
             int qoff = b << 4;
-            uint4 qg = *reinterpret_cast<const uint4*>(rg + qoff);
-            uint4 qu = *reinterpret_cast<const uint4*>(ru + qoff);
-            int32_t dg = dot32_q4_u4(qg, xlo, xhi);
-            int32_t du = dot32_q4_u4(qu, xlo, xhi);
+            uint4 qg0 = *reinterpret_cast<const uint4*>(rg0 + qoff);
+            uint4 qu0 = *reinterpret_cast<const uint4*>(ru0 + qoff);
+            uint4 qg1 = *reinterpret_cast<const uint4*>(rg1 + qoff);
+            uint4 qu1 = *reinterpret_cast<const uint4*>(ru1 + qoff);
+            int32_t dg0 = dot32_q4_u4(qg0, xlo, xhi);
+            int32_t du0 = dot32_q4_u4(qu0, xlo, xhi);
+            int32_t dg1 = dot32_q4_u4(qg1, xlo, xhi);
+            int32_t du1 = dot32_q4_u4(qu1, xlo, xhi);
             if constexpr (QMODE == 2 || QMODE == 1) {
                 int sb = (QMODE == 2) ? (b >> 1) : b;
-                float2 sg = __half22float2(reinterpret_cast<const __half2*>(rg + SC_OFF)[sb]);
-                float2 su = __half22float2(reinterpret_cast<const __half2*>(ru + SC_OFF)[sb]);
-                ag += sg.x * dx * float(dg) + sg.y * xs;
-                au += su.x * dx * float(du) + su.y * xs;
+                float2 sg0 = __half22float2(reinterpret_cast<const __half2*>(rg0 + SC_OFF)[sb]);
+                float2 su0 = __half22float2(reinterpret_cast<const __half2*>(ru0 + SC_OFF)[sb]);
+                float2 sg1 = __half22float2(reinterpret_cast<const __half2*>(rg1 + SC_OFF)[sb]);
+                float2 su1 = __half22float2(reinterpret_cast<const __half2*>(ru1 + SC_OFF)[sb]);
+                ag0 += sg0.x * dx * float(dg0) + sg0.y * xs;
+                au0 += su0.x * dx * float(du0) + su0.y * xs;
+                ag1 += sg1.x * dx * float(dg1) + sg1.y * xs;
+                au1 += su1.x * dx * float(du1) + su1.y * xs;
             } else {
                 int sb = (QMODE == 3) ? (b >> 1) : b;
-                float sg = __half2float(reinterpret_cast<const __half*>(rg + SC_OFF)[sb]);
-                float su = __half2float(reinterpret_cast<const __half*>(ru + SC_OFF)[sb]);
-                ag += sg * (dx * float(dg) - 8.0f * xs);
-                au += su * (dx * float(du) - 8.0f * xs);
+                float sg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]);
+                float su0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]);
+                float sg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]);
+                float su1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]);
+                ag0 += sg0 * (dx * float(dg0) - 8.0f * xs);
+                au0 += su0 * (dx * float(du0) - 8.0f * xs);
+                ag1 += sg1 * (dx * float(dg1) - 8.0f * xs);
+                au1 += su1 * (dx * float(du1) - 8.0f * xs);
             }
         }
-        ag = warp_sum16(ag); au = warp_sum16(au);
-        if (lane == 0) inter_buf[size_t(slot) * 512 + row] = (ag / (1.0f + expf(-ag))) * au;
+        ag0 = warp_sum16(ag0); au0 = warp_sum16(au0);
+        ag1 = warp_sum16(ag1); au1 = warp_sum16(au1);
+        if (lane == 0) {
+            size_t base = size_t(slot) * 512;
+            inter_buf[base + row0] = (ag0 / (1.0f + expf(-ag0))) * au0;
+            inter_buf[base + row1] = (ag1 / (1.0f + expf(-ag1))) * au1;
+        }
     });
 }
 
@@ -464,40 +485,70 @@ inline void k_moe_down_dedup_halo_q4_s16(sycl::queue& _q, dim3 _grid, dim3 _bloc
         #pragma unroll
         for (int m = 0; m < MT; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-        for (int u = 0; u < n_uniq; ++u) {
-            int e = uniq_exp[u], cnt = uniq_cnt[u];
-            const int8_t* toks  = uniq_toks  + u * 8;
-            const int8_t* slots = uniq_slots + u * 8;
-            const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
-            const uint8_t* r1 = r0 + rb_down;
-            uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
-            uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
-            float d0, mq0, d1, mq1;
-            if constexpr (QMODE == 2 || QMODE == 1) {
-                int sb = (QMODE == 2) ? (b >> 1) : b;
-                float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
-                float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
-                d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
-            } else {
-                int sb = (QMODE == 3) ? (b >> 1) : b;
-                d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]); mq0 = -8.0f * d0;
-                d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]); mq1 = -8.0f * d1;
-            }
-            for (int k = 0; k < cnt; ++k) {
-                int t = toks[k], sl = slots[k];
-                const block_q8_1_act& xb = moe_q8[(size_t(t) * 9 + sl) * 16 + b];
+        if constexpr (MT == 1) {
+            #pragma unroll 2
+            for (int u = 0; u < n_uniq; ++u) {
+                int e = uniq_exp[u], sl = uniq_slots[u * 8];
+                const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
+                const uint8_t* r1 = r0 + rb_down;
+                uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+                uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+                const block_q8_1_act& xb = moe_q8[size_t(sl) * 16 + b];
                 int4 xlo, xhi;
                 memcpy(&xlo, xb.qs, 16);
                 memcpy(&xhi, xb.qs + 16, 16);
                 float dx = xb.d, xs = xb.s;
-                float w = top_w[t * 8 + sl];
-                float p0 = w * (d0 * dx * float(dot32_q4_u4(q0, xlo, xhi)) + mq0 * xs);
-                float p1 = w * (d1 * dx * float(dot32_q4_u4(q1, xlo, xhi)) + mq1 * xs);
-                #pragma unroll
-                for (int m = 0; m < MT; ++m) {
-                    if (m == t) {
-                        acc0[m] += p0;
-                        acc1[m] += p1;
+                float w = top_w[sl];
+                if constexpr (QMODE == 2 || QMODE == 1) {
+                    int sb = (QMODE == 2) ? (b >> 1) : b;
+                    float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
+                    float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
+                    acc0[0] += w * (s0.x * dx * float(dot32_q4_u4(q0, xlo, xhi)) + s0.y * xs);
+                    acc1[0] += w * (s1.x * dx * float(dot32_q4_u4(q1, xlo, xhi)) + s1.y * xs);
+                } else {
+                    int sb = (QMODE == 3) ? (b >> 1) : b;
+                    float d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]);
+                    float d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]);
+                    acc0[0] += w * d0 * (dx * float(dot32_q4_u4(q0, xlo, xhi)) - 8.0f * xs);
+                    acc1[0] += w * d1 * (dx * float(dot32_q4_u4(q1, xlo, xhi)) - 8.0f * xs);
+                }
+            }
+        } else {
+            for (int u = 0; u < n_uniq; ++u) {
+                int e = uniq_exp[u], cnt = uniq_cnt[u];
+                const int8_t* toks  = uniq_toks  + u * 8;
+                const int8_t* slots = uniq_slots + u * 8;
+                const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
+                const uint8_t* r1 = r0 + rb_down;
+                uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+                uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+                float d0, mq0, d1, mq1;
+                if constexpr (QMODE == 2 || QMODE == 1) {
+                    int sb = (QMODE == 2) ? (b >> 1) : b;
+                    float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
+                    float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
+                    d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
+                } else {
+                    int sb = (QMODE == 3) ? (b >> 1) : b;
+                    d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]); mq0 = -8.0f * d0;
+                    d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]); mq1 = -8.0f * d1;
+                }
+                for (int k = 0; k < cnt; ++k) {
+                    int t = toks[k], sl = slots[k];
+                    const block_q8_1_act& xb = moe_q8[(size_t(t) * 9 + sl) * 16 + b];
+                    int4 xlo, xhi;
+                    memcpy(&xlo, xb.qs, 16);
+                    memcpy(&xhi, xb.qs + 16, 16);
+                    float dx = xb.d, xs = xb.s;
+                    float w = top_w[t * 8 + sl];
+                    float p0 = w * (d0 * dx * float(dot32_q4_u4(q0, xlo, xhi)) + mq0 * xs);
+                    float p1 = w * (d1 * dx * float(dot32_q4_u4(q1, xlo, xhi)) + mq1 * xs);
+                    #pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        if (m == t) {
+                            acc0[m] += p0;
+                            acc1[m] += p1;
+                        }
                     }
                 }
             }
