@@ -1623,7 +1623,10 @@ inline void k_grouped_rmsnorm_q8(sycl::queue& _q, dim3 _grid, dim3 _block,
             a[k] = x2[i2];
             ss += a[k].x * a[k].x + a[k].y * a[k].y;
         }
-        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        ss += sycl::permute_group_by_xor(sg, ss, 8u);
+        ss += sycl::permute_group_by_xor(sg, ss, 4u);
+        ss += sycl::permute_group_by_xor(sg, ss, 2u);
+        ss += sycl::permute_group_by_xor(sg, ss, 1u);
         if (lane == 0) smem[sg_id] = ss;
         __syncthreads();
         float total = 0.0f;
@@ -1651,7 +1654,10 @@ inline void k_grouped_rmsnorm_q8(sycl::queue& _q, dim3 _grid, dim3 _block,
             const float2 xv = x2[(b << 4) + lane];
             ss += xv.x * xv.x + xv.y * xv.y;
         }
-        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        ss += sycl::permute_group_by_xor(sg, ss, 8u);
+        ss += sycl::permute_group_by_xor(sg, ss, 4u);
+        ss += sycl::permute_group_by_xor(sg, ss, 2u);
+        ss += sycl::permute_group_by_xor(sg, ss, 1u);
         if (lane == 0) smem[sg_id] = ss;
         __syncthreads();
         float total = 0.0f;
@@ -1820,7 +1826,10 @@ inline void k_hc_combine_and_norm_q8(sycl::queue& _q, dim3 _grid, dim3 _block,
             a[k] = xv;
             ss += xv.x * xv.x + xv.y * xv.y;
         }
-        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        ss += sycl::permute_group_by_xor(sg, ss, 8u);
+        ss += sycl::permute_group_by_xor(sg, ss, 4u);
+        ss += sycl::permute_group_by_xor(sg, ss, 2u);
+        ss += sycl::permute_group_by_xor(sg, ss, 1u);
         if (lane == 0) smem[sg_id] = ss;
         __syncthreads();
         float total = 0.0f;
@@ -1853,7 +1862,10 @@ inline void k_hc_combine_and_norm_q8(sycl::queue& _q, dim3 _grid, dim3 _block,
             x2[i2] = xv;
             ss += xv.x * xv.x + xv.y * xv.y;
         }
-        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        ss += sycl::permute_group_by_xor(sg, ss, 8u);
+        ss += sycl::permute_group_by_xor(sg, ss, 4u);
+        ss += sycl::permute_group_by_xor(sg, ss, 2u);
+        ss += sycl::permute_group_by_xor(sg, ss, 1u);
         if (lane == 0) smem[sg_id] = ss;
         __syncthreads();
         float total = 0.0f;
@@ -1903,7 +1915,10 @@ inline void k_hc_combine_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     x4[i0] = a0; x4[i1] = a1;
     float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
              + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+    ss += sycl::permute_group_by_xor(sg, ss, 8u);
+    ss += sycl::permute_group_by_xor(sg, ss, 4u);
+    ss += sycl::permute_group_by_xor(sg, ss, 2u);
+    ss += sycl::permute_group_by_xor(sg, ss, 1u);
     auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
     if ((threadIdx.x & 15) == 0) smem[threadIdx.x >> 4] = ss;
     __syncthreads();
@@ -1972,7 +1987,10 @@ inline void k_hc_combine_defer_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bloc
 
         float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                  + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-        ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        ss += sycl::permute_group_by_xor(sg, ss, 8u);
+        ss += sycl::permute_group_by_xor(sg, ss, 4u);
+        ss += sycl::permute_group_by_xor(sg, ss, 2u);
+        ss += sycl::permute_group_by_xor(sg, ss, 1u);
         if ((threadIdx.x & 15) == 0) smem[g][threadIdx.x >> 4] = ss;
         __syncthreads();
         float total = 0.0f;
@@ -2096,7 +2114,10 @@ inline void k_hc_combine_moe_and_norm_fp16(sycl::queue& _q, dim3 _grid, dim3 _bl
         if constexpr (WRITE_NORM) {
             float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
                      + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-            ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+            ss += sycl::permute_group_by_xor(sg, ss, 8u);
+            ss += sycl::permute_group_by_xor(sg, ss, 4u);
+            ss += sycl::permute_group_by_xor(sg, ss, 2u);
+            ss += sycl::permute_group_by_xor(sg, ss, 1u);
             if ((threadIdx.x & 15) == 0) smem[g][threadIdx.x >> 4] = ss;
             __syncthreads();
             float total = 0.0f;
@@ -2135,7 +2156,10 @@ inline void k_grouped_rmsnorm_fp16(sycl::queue& _q, dim3 _grid, dim3 _block,
     float4 a0 = x4[i0], a1 = x4[i1];
     float ss = a0.x*a0.x + a0.y*a0.y + a0.z*a0.z + a0.w*a0.w
              + a1.x*a1.x + a1.y*a1.y + a1.z*a1.z + a1.w*a1.w;
-    ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+    ss += sycl::permute_group_by_xor(sg, ss, 8u);
+    ss += sycl::permute_group_by_xor(sg, ss, 4u);
+    ss += sycl::permute_group_by_xor(sg, ss, 2u);
+    ss += sycl::permute_group_by_xor(sg, ss, 1u);
     auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
     if ((threadIdx.x & 15) == 0) smem[threadIdx.x >> 4] = ss;
     __syncthreads();
@@ -2654,7 +2678,7 @@ inline void k_gdn_conv_l2_gates(sycl::queue& _q, dim3 _grid, dim3 _block,
     float* conv_state = slot->cur;
     float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1], w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
     float h0 = conv_state[c * 3 + 0], h1 = conv_state[c * 3 + 1], h2 = conv_state[c * 3 + 2];
-    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4]>(_it.get_group());
+    auto& smem = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][4]>(_it.get_group());
 
     for (int t = 0; t < T; ++t) {
         float x = qkvz[size_t(t) * 12288 + c];
@@ -2666,19 +2690,19 @@ inline void k_gdn_conv_l2_gates(sycl::queue& _q, dim3 _grid, dim3 _block,
             dst[0] = h0; dst[1] = h1; dst[2] = h2;
         }
         if (h < 32) {
+            int sb = t & 1;
             float ss = warp_sum32(sv * sv);
-            if ((i & 31) == 0) smem[i >> 5] = ss;
+            if ((i & 31) == 0) smem[sb][i >> 5] = ss;
             __syncthreads();
+            float inv = rsqrtf(fmaxf(smem[sb][0] + smem[sb][1] + smem[sb][2] + smem[sb][3], eps * eps));
             if (i == 0) {
-                smem[0] = rsqrtf(fmaxf(smem[0] + smem[1] + smem[2] + smem[3], eps * eps));
                 float b_raw = ba[size_t(t) * 64 + h];
                 float a_raw = ba[size_t(t) * 64 + 32 + h] + ssm_dt[h];
                 float sp = (a_raw > 20.0f) ? a_raw : log1pf(expf(a_raw));
                 beta_out[size_t(t) * 32 + h] = 1.0f / (1.0f + expf(-b_raw));
                 gate_out[size_t(t) * 32 + h] = sp * ssm_a[h];
             }
-            __syncthreads();
-            qkv_conv[size_t(t) * 8192 + c] = sv * smem[0];
+            qkv_conv[size_t(t) * 8192 + c] = sv * inv;
         } else {
             qkv_conv[size_t(t) * 8192 + c] = sv;
         }
@@ -2849,16 +2873,17 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
     #pragma unroll
     for (int r = 0; r < 16; ++r) s_reg[r] = S_base[size_t(r) * 128 + i];
 
-    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][8]>(_it.get_group());
-    auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16][8]>(_it.get_group());
-    auto& s_v = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(_it.get_group());
+    auto& smem_k = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][16][8]>(_it.get_group());
+    auto& smem_o = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][16][8]>(_it.get_group());
+    auto& s_v = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[2][16]>(_it.get_group());
     const float q_scale = 0.08838834764831845f;
 
     for (int t = 0; t < T; ++t) {
+        int sb = t & 1;
         const float* base = qkv_conv + size_t(t) * 8192;
         float q_i = base[hk * 128 + i];
         float k_i = base[2048 + hk * 128 + i];
-        if (i < 16) s_v[i] = base[4096 + hv * 128 + j0 + i];
+        if (i < 16) s_v[sb][i] = base[4096 + hv * 128 + j0 + i];
         float decay = expf(gate_in[size_t(t) * 32 + hv]);
         float beta  = beta_in[size_t(t) * 32 + hv];
 
@@ -2866,24 +2891,24 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
         for (int r = 0; r < 16; ++r) {
             s_reg[r] *= decay;
             float p = sum16(s_reg[r] * k_i);
-            if (lane == 0) smem_k[r][wave] = p;
+            if (lane == 0) smem_k[sb][r][wave] = p;
         }
         __syncthreads();
 
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
-            float dot_k = (smem_k[r][0] + smem_k[r][1]) + (smem_k[r][2] + smem_k[r][3])
-                        + (smem_k[r][4] + smem_k[r][5]) + (smem_k[r][6] + smem_k[r][7]);
-            float delta = (s_v[r] - dot_k) * beta;
+            float dot_k = (smem_k[sb][r][0] + smem_k[sb][r][1]) + (smem_k[sb][r][2] + smem_k[sb][r][3])
+                        + (smem_k[sb][r][4] + smem_k[sb][r][5]) + (smem_k[sb][r][6] + smem_k[sb][r][7]);
+            float delta = (s_v[sb][r] - dot_k) * beta;
             s_reg[r] += k_i * delta;
             float po = sum16(s_reg[r] * q_i);
-            if (lane == 0) smem_o[r][wave] = po;
+            if (lane == 0) smem_o[sb][r][wave] = po;
         }
         __syncthreads();
 
         if (i < 16) {
-            float tot_o = (smem_o[i][0] + smem_o[i][1]) + (smem_o[i][2] + smem_o[i][3])
-                        + (smem_o[i][4] + smem_o[i][5]) + (smem_o[i][6] + smem_o[i][7]);
+            float tot_o = (smem_o[sb][i][0] + smem_o[sb][i][1]) + (smem_o[sb][i][2] + smem_o[sb][i][3])
+                        + (smem_o[sb][i][4] + smem_o[sb][i][5]) + (smem_o[sb][i][6] + smem_o[sb][i][7]);
             out_all[size_t(t) * 4096 + hv * 128 + j0 + i] = tot_o * q_scale;
         }
         if (save_snaps && (t == 0 || t == T - 1)) {
@@ -2891,7 +2916,6 @@ inline void k_gdn_recurrent(sycl::queue& _q, dim3 _grid, dim3 _block,
             #pragma unroll
             for (int r = 0; r < 16; ++r) snap_base[size_t(r) * 128 + i] = s_reg[r];
         }
-        if (t + 1 < T) __syncthreads();
     }
     if (!save_snaps) {
         #pragma unroll

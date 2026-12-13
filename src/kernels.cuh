@@ -568,7 +568,31 @@ __device__ __forceinline__ void dot_row_dispatch_mt(
     }
 }
 
-// 4-rows-per-wave HALO_Q4_1_64/Q4_1/Q4_0 GEMV for T=1 (uint2 256B qs + exact 64B dm coalesced, 16 blocks/iter!)
+__device__ __forceinline__ int32_t dot32_q4_u4_hip(uint4 q, int4 xlo, int4 xhi) {
+    int32_t d = __builtin_amdgcn_sudot4(true, int32_t(q.x & 0x0F0F0F0Fu), true, xlo.x, 0, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t((q.x >> 4) & 0x0F0F0F0Fu), true, xhi.x, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t(q.y & 0x0F0F0F0Fu), true, xlo.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t((q.y >> 4) & 0x0F0F0F0Fu), true, xhi.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t(q.z & 0x0F0F0F0Fu), true, xlo.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t((q.z >> 4) & 0x0F0F0F0Fu), true, xhi.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t(q.w & 0x0F0F0F0Fu), true, xlo.w, d, false);
+    d = __builtin_amdgcn_sudot4(true, int32_t((q.w >> 4) & 0x0F0F0F0Fu), true, xhi.w, d, false);
+    return d;
+}
+
+__device__ __forceinline__ int32_t dot32_q8_i4_hip(int4 wl, int4 wh, int4 xl, int4 xh) {
+    int32_t d = __builtin_amdgcn_sudot4(true, wl.x, true, xl.x, 0, false);
+    d = __builtin_amdgcn_sudot4(true, wl.y, true, xl.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, wl.z, true, xl.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, wl.w, true, xl.w, d, false);
+    d = __builtin_amdgcn_sudot4(true, wh.x, true, xh.x, d, false);
+    d = __builtin_amdgcn_sudot4(true, wh.y, true, xh.y, d, false);
+    d = __builtin_amdgcn_sudot4(true, wh.z, true, xh.z, d, false);
+    d = __builtin_amdgcn_sudot4(true, wh.w, true, xh.w, d, false);
+    return d;
+}
+
+// 4-rows-per-wave HALO_Q4_1_64/Q4_1/Q4_0 GEMV for T=1 (128-bit uint4 coalesced, 32 blocks/iter!)
 template<int QMODE>
 __global__ void k_gemv_halo_q4_4row_t1(
     const uint8_t* __restrict__ W, size_t row_bytes,
@@ -579,53 +603,49 @@ __global__ void k_gemv_halo_q4_4row_t1(
     int row0 = (blockIdx.x << 4) + (wave << 2);
     if (row0 >= N) return;
     int nb = K >> 5;
-    int sub_blk = lane >> 1, sub_i = (lane & 1) << 3; // 16 blocks/iter, 8 bytes (16 weights)/lane!
     size_t sc_off = size_t(nb) * 16;
     const uint8_t* r0 = W + size_t(row0) * row_bytes;
     const uint8_t* r1 = (row0 + 1 < N) ? (W + size_t(row0 + 1) * row_bytes) : r0;
     const uint8_t* r2 = (row0 + 2 < N) ? (W + size_t(row0 + 2) * row_bytes) : r0;
     const uint8_t* r3 = (row0 + 3 < N) ? (W + size_t(row0 + 3) * row_bytes) : r0;
 
+    // 128-bit uint4 loads: 1 lane = 1 full 32-element block -> 2x fewer loop iters & scale loads!
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int b = sub_blk; b < nb; b += 16) {
+    for (int b = lane; b < nb; b += 32) {
         const block_q8_1_act& xb = Xq[b];
-        int2 xlo, xhi;
-        memcpy(&xlo, xb.qs + sub_i, 8);
-        memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+        int4 xlo, xhi;
+        memcpy(&xlo, xb.qs, 16);
+        memcpy(&xhi, xb.qs + 16, 16);
         float dx = xb.d, xs = xb.s;
-        int qoff = (b << 4) + sub_i;
-        uint2 q0 = *reinterpret_cast<const uint2*>(r0 + qoff);
-        uint2 q1 = *reinterpret_cast<const uint2*>(r1 + qoff);
-        uint2 q2 = *reinterpret_cast<const uint2*>(r2 + qoff);
-        uint2 q3 = *reinterpret_cast<const uint2*>(r3 + qoff);
-        auto dot16 = [&](uint2 q) -> int32_t {
-            int32_t d = __builtin_amdgcn_sudot4(true, int32_t(q.x & 0x0F0F0F0Fu), true, xlo.x, 0, false);
-            d = __builtin_amdgcn_sudot4(true, int32_t((q.x >> 4) & 0x0F0F0F0Fu), true, xhi.x, d, false);
-            d = __builtin_amdgcn_sudot4(true, int32_t(q.y & 0x0F0F0F0Fu), true, xlo.y, d, false);
-            d = __builtin_amdgcn_sudot4(true, int32_t((q.y >> 4) & 0x0F0F0F0Fu), true, xhi.y, d, false);
-            return d;
-        };
-        int32_t d0 = dot16(q0), d1 = dot16(q1), d2 = dot16(q2), d3 = dot16(q3);
+        int qoff = b << 4;
+        uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+        uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+        uint4 q2 = *reinterpret_cast<const uint4*>(r2 + qoff);
+        uint4 q3 = *reinterpret_cast<const uint4*>(r3 + qoff);
+        int32_t d0 = dot32_q4_u4_hip(q0, xlo, xhi);
+        int32_t d1 = dot32_q4_u4_hip(q1, xlo, xhi);
+        int32_t d2 = dot32_q4_u4_hip(q2, xlo, xhi);
+        int32_t d3 = dot32_q4_u4_hip(q3, xlo, xhi);
         if constexpr (QMODE == 2 || QMODE == 1) {
             int sb = (QMODE == 2) ? (b >> 1) : b;
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             float2 s2 = __half22float2(reinterpret_cast<const __half2*>(r2 + sc_off)[sb]);
             float2 s3 = __half22float2(reinterpret_cast<const __half2*>(r3 + sc_off)[sb]);
-            a0 += s0.x * dx * float(d0) + 0.5f * s0.y * xs;
-            a1 += s1.x * dx * float(d1) + 0.5f * s1.y * xs;
-            a2 += s2.x * dx * float(d2) + 0.5f * s2.y * xs;
-            a3 += s3.x * dx * float(d3) + 0.5f * s3.y * xs;
+            a0 += s0.x * dx * float(d0) + s0.y * xs;
+            a1 += s1.x * dx * float(d1) + s1.y * xs;
+            a2 += s2.x * dx * float(d2) + s2.y * xs;
+            a3 += s3.x * dx * float(d3) + s3.y * xs;
         } else {
             int sb = (QMODE == 3) ? (b >> 1) : b;
             float s0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]);
             float s1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]);
             float s2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[sb]);
             float s3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[sb]);
-            a0 += s0 * (dx * float(d0) - 4.0f * xs);
-            a1 += s1 * (dx * float(d1) - 4.0f * xs);
-            a2 += s2 * (dx * float(d2) - 4.0f * xs);
-            a3 += s3 * (dx * float(d3) - 4.0f * xs);
+            a0 += s0 * (dx * float(d0) - 8.0f * xs);
+            a1 += s1 * (dx * float(d1) - 8.0f * xs);
+            a2 += s2 * (dx * float(d2) - 8.0f * xs);
+            a3 += s3 * (dx * float(d3) - 8.0f * xs);
         }
     }
     a0 = warp_sum32(a0); a1 = warp_sum32(a1); a2 = warp_sum32(a2); a3 = warp_sum32(a3);
@@ -637,7 +657,7 @@ __global__ void k_gemv_halo_q4_4row_t1(
     }
 }
 
-// 4-rows-per-wave Multi-Token HALO_Q4_1_64/Q4_1/Q4_0 GEMV for T=2..3 (halves Xq reads vs 2row, 2x DRAM MLP on dense + LM head!)
+// 4-rows-per-wave Multi-Token HALO_Q4_1_64/Q4_1/Q4_0 GEMV for T=2..3 (128-bit uint4 loads, 2x fewer iters & scales!)
 template<int MT, int QMODE>
 __global__ void k_gemv_halo_q4_4row_mt(
     const uint8_t* __restrict__ W, size_t row_bytes,
@@ -648,7 +668,6 @@ __global__ void k_gemv_halo_q4_4row_mt(
     int row0 = (blockIdx.x << 4) + (wave << 2);
     if (row0 >= N) return;
     int nb = K >> 5;
-    int sub_blk = lane >> 1, sub_i = (lane & 1) << 3;
     size_t sc_off = size_t(nb) * 16;
     const uint8_t* r0 = W + size_t(row0) * row_bytes;
     const uint8_t* r1 = (row0 + 1 < N) ? (W + size_t(row0 + 1) * row_bytes) : r0;
@@ -659,20 +678,12 @@ __global__ void k_gemv_halo_q4_4row_mt(
     #pragma unroll
     for (int m = 0; m < MT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; a2[m] = 0.0f; a3[m] = 0.0f; }
 
-    for (int b = sub_blk; b < nb; b += 16) {
-        int qoff = (b << 4) + sub_i;
-        uint2 q0 = *reinterpret_cast<const uint2*>(r0 + qoff);
-        uint2 q1 = *reinterpret_cast<const uint2*>(r1 + qoff);
-        uint2 q2 = *reinterpret_cast<const uint2*>(r2 + qoff);
-        uint2 q3 = *reinterpret_cast<const uint2*>(r3 + qoff);
-        int32_t ql0x = int32_t(q0.x & 0x0F0F0F0Fu), qh0x = int32_t((q0.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql0y = int32_t(q0.y & 0x0F0F0F0Fu), qh0y = int32_t((q0.y >> 4) & 0x0F0F0F0Fu);
-        int32_t ql1x = int32_t(q1.x & 0x0F0F0F0Fu), qh1x = int32_t((q1.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql1y = int32_t(q1.y & 0x0F0F0F0Fu), qh1y = int32_t((q1.y >> 4) & 0x0F0F0F0Fu);
-        int32_t ql2x = int32_t(q2.x & 0x0F0F0F0Fu), qh2x = int32_t((q2.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql2y = int32_t(q2.y & 0x0F0F0F0Fu), qh2y = int32_t((q2.y >> 4) & 0x0F0F0F0Fu);
-        int32_t ql3x = int32_t(q3.x & 0x0F0F0F0Fu), qh3x = int32_t((q3.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql3y = int32_t(q3.y & 0x0F0F0F0Fu), qh3y = int32_t((q3.y >> 4) & 0x0F0F0F0Fu);
+    for (int b = lane; b < nb; b += 32) {
+        int qoff = b << 4;
+        uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+        uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+        uint4 q2 = *reinterpret_cast<const uint4*>(r2 + qoff);
+        uint4 q3 = *reinterpret_cast<const uint4*>(r3 + qoff);
         float d0, mq0, d1, mq1, d2, mq2, d3, mq3;
         if constexpr (QMODE == 2 || QMODE == 1) {
             int sb = (QMODE == 2) ? (b >> 1) : b;
@@ -680,42 +691,26 @@ __global__ void k_gemv_halo_q4_4row_mt(
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             float2 s2 = __half22float2(reinterpret_cast<const __half2*>(r2 + sc_off)[sb]);
             float2 s3 = __half22float2(reinterpret_cast<const __half2*>(r3 + sc_off)[sb]);
-            d0 = s0.x; mq0 = 0.5f * s0.y; d1 = s1.x; mq1 = 0.5f * s1.y;
-            d2 = s2.x; mq2 = 0.5f * s2.y; d3 = s3.x; mq3 = 0.5f * s3.y;
+            d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
+            d2 = s2.x; mq2 = s2.y; d3 = s3.x; mq3 = s3.y;
         } else {
             int sb = (QMODE == 3) ? (b >> 1) : b;
-            d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]); mq0 = -4.0f * d0;
-            d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]); mq1 = -4.0f * d1;
-            d2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[sb]); mq2 = -4.0f * d2;
-            d3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[sb]); mq3 = -4.0f * d3;
+            d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]); mq0 = -8.0f * d0;
+            d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]); mq1 = -8.0f * d1;
+            d2 = __half2float(reinterpret_cast<const __half*>(r2 + sc_off)[sb]); mq2 = -8.0f * d2;
+            d3 = __half2float(reinterpret_cast<const __half*>(r3 + sc_off)[sb]); mq3 = -8.0f * d3;
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const block_q8_1_act& xb = Xq[size_t(m) * nb + b];
-            int2 xlo, xhi;
-            memcpy(&xlo, xb.qs + sub_i, 8);
-            memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+            int4 xlo, xhi;
+            memcpy(&xlo, xb.qs, 16);
+            memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
-            int32_t p0 = __builtin_amdgcn_sudot4(true, ql0x, true, xlo.x, 0, false);
-            p0 = __builtin_amdgcn_sudot4(true, qh0x, true, xhi.x, p0, false);
-            p0 = __builtin_amdgcn_sudot4(true, ql0y, true, xlo.y, p0, false);
-            p0 = __builtin_amdgcn_sudot4(true, qh0y, true, xhi.y, p0, false);
-            int32_t p1 = __builtin_amdgcn_sudot4(true, ql1x, true, xlo.x, 0, false);
-            p1 = __builtin_amdgcn_sudot4(true, qh1x, true, xhi.x, p1, false);
-            p1 = __builtin_amdgcn_sudot4(true, ql1y, true, xlo.y, p1, false);
-            p1 = __builtin_amdgcn_sudot4(true, qh1y, true, xhi.y, p1, false);
-            int32_t p2 = __builtin_amdgcn_sudot4(true, ql2x, true, xlo.x, 0, false);
-            p2 = __builtin_amdgcn_sudot4(true, qh2x, true, xhi.x, p2, false);
-            p2 = __builtin_amdgcn_sudot4(true, ql2y, true, xlo.y, p2, false);
-            p2 = __builtin_amdgcn_sudot4(true, qh2y, true, xhi.y, p2, false);
-            int32_t p3 = __builtin_amdgcn_sudot4(true, ql3x, true, xlo.x, 0, false);
-            p3 = __builtin_amdgcn_sudot4(true, qh3x, true, xhi.x, p3, false);
-            p3 = __builtin_amdgcn_sudot4(true, ql3y, true, xlo.y, p3, false);
-            p3 = __builtin_amdgcn_sudot4(true, qh3y, true, xhi.y, p3, false);
-            a0[m] += d0 * dx * float(p0) + mq0 * xs;
-            a1[m] += d1 * dx * float(p1) + mq1 * xs;
-            a2[m] += d2 * dx * float(p2) + mq2 * xs;
-            a3[m] += d3 * dx * float(p3) + mq3 * xs;
+            a0[m] += d0 * dx * float(dot32_q4_u4_hip(q0, xlo, xhi)) + mq0 * xs;
+            a1[m] += d1 * dx * float(dot32_q4_u4_hip(q1, xlo, xhi)) + mq1 * xs;
+            a2[m] += d2 * dx * float(dot32_q4_u4_hip(q2, xlo, xhi)) + mq2 * xs;
+            a3[m] += d3 * dx * float(dot32_q4_u4_hip(q3, xlo, xhi)) + mq3 * xs;
         }
     }
     #pragma unroll
@@ -1068,8 +1063,8 @@ __global__ void k_gemv_ksplit_mt(
     }
 }
 
-// 2-row 128-bit K-split HALO_Q8_0 GEMV (Grid: (N+1)/2, Block: 256 = 8 wave32 waves)
-// Uses 128-bit int4 loads (2x wider than int2) and shares X_q8 L2 reads across 2 output rows!
+// 2-row 128-bit single-shot K-split HALO_Q8_0 GEMV (Grid: (N+1)/2, Block: 256 = 8 wave32 waves)
+// 1 lane = 1 full 32-element block (2x int4 loads) -> 8 waves x 32 lanes = 256 blocks = K=8192 in 1 shot, 2x fewer scale/xb.d loads!
 template<int MT>
 __global__ void k_gemv_halo_q8_2row_ksplit_mt(
     const uint8_t* __restrict__ W, size_t row_bytes,
@@ -1080,8 +1075,6 @@ __global__ void k_gemv_halo_q8_2row_ksplit_mt(
     if (row0 >= N) return;
     bool has1 = (row0 + 1 < N);
     int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int sub_blk = lane >> 1;      // 0..15 (16 blocks/wave!)
-    int sub_i   = (lane & 1) << 4; // 0 or 16 (16 bytes = 1x int4 per lane!)
     int nb = K >> 5;
     size_t sc_off = size_t(nb) * 32;
 
@@ -1094,28 +1087,23 @@ __global__ void k_gemv_halo_q8_2row_ksplit_mt(
     #pragma unroll
     for (int m = 0; m < MT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
 
-    for (int b = (wave << 4) + sub_blk; b < nb; b += 128) {
-        int qoff = (b << 5) + sub_i;
-        int4 w0 = *reinterpret_cast<const int4*>(r0 + qoff);
+    for (int b = (wave << 5) + lane; b < nb; b += 256) {
+        int qoff = b << 5;
+        int4 w0l = *reinterpret_cast<const int4*>(r0 + qoff);
+        int4 w0h = *reinterpret_cast<const int4*>(r0 + qoff + 16);
         float dw0 = __half2float(ds0[b]);
-        int4 w1 = *reinterpret_cast<const int4*>(r1 + qoff);
+        int4 w1l = *reinterpret_cast<const int4*>(r1 + qoff);
+        int4 w1h = *reinterpret_cast<const int4*>(r1 + qoff + 16);
         float dw1 = __half2float(ds1[b]);
         #pragma unroll
         for (int m = 0; m < MT; ++m) if (m < T) {
             const block_q8_1_act& xb = Xq[size_t(m) * nb + b];
-            int4 x16;
-            memcpy(&x16, xb.qs + sub_i, 16);
+            int4 xl, xh;
+            memcpy(&xl, xb.qs, 16);
+            memcpy(&xh, xb.qs + 16, 16);
             float dx = xb.d;
-            int32_t d0 = __builtin_amdgcn_sudot4(true, w0.x, true, x16.x, 0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.y, true, x16.y, d0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.z, true, x16.z, d0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.w, true, x16.w, d0, false);
-            a0[m] += dw0 * dx * float(d0);
-            int32_t d1 = __builtin_amdgcn_sudot4(true, w1.x, true, x16.x, 0, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.y, true, x16.y, d1, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.z, true, x16.z, d1, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.w, true, x16.w, d1, false);
-            a1[m] += dw1 * dx * float(d1);
+            a0[m] += dw0 * dx * float(dot32_q8_i4_hip(w0l, w0h, xl, xh));
+            a1[m] += dw1 * dx * float(dot32_q8_i4_hip(w1l, w1h, xl, xh));
         }
     }
 
@@ -1137,6 +1125,76 @@ __global__ void k_gemv_halo_q8_2row_ksplit_mt(
                      + smem[1][4][m] + smem[1][5][m] + smem[1][6][m] + smem[1][7][m];
             Y[size_t(m) * N + row0 + 1] = t1 * scale;
         }
+    }
+}
+
+// 2-row 128-bit single-shot K-split HALO_Q4 GEMV (Grid: (N+1)/2, Block: NWAVES*32)
+// Replaces 1-row 4-byte k_gemv_ksplit_mt for wk/wv (N=512,K=2048 -> NWAVES=2, 0-loop!) & K>=4096 (NWAVES=4)
+template<int MT, int QMODE, int NWAVES>
+__global__ void k_gemv_halo_q4_2row_ksplit_mt(
+    const uint8_t* __restrict__ W, size_t row_bytes,
+    const block_q8_1_act* __restrict__ Xq,
+    float* __restrict__ Y, int K, int N, int T, float scale)
+{
+    int row0 = blockIdx.x << 1;
+    if (row0 >= N) return;
+    bool has1 = (row0 + 1 < N);
+    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int nb = K >> 5;
+    size_t sc_off = size_t(nb) * 16;
+
+    const uint8_t* r0 = W + size_t(row0) * row_bytes;
+    const uint8_t* r1 = has1 ? (W + size_t(row0 + 1) * row_bytes) : r0;
+
+    float a0[MT], a1[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; }
+
+    for (int b = (wave << 5) + lane; b < nb; b += (NWAVES << 5)) {
+        int qoff = b << 4;
+        uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+        uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+        float d0, mq0, d1, mq1;
+        if constexpr (QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 2) ? (b >> 1) : b;
+            float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
+            float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
+            d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
+        } else {
+            int sb = (QMODE == 3) ? (b >> 1) : b;
+            d0 = __half2float(reinterpret_cast<const __half*>(r0 + sc_off)[sb]); mq0 = -8.0f * d0;
+            d1 = __half2float(reinterpret_cast<const __half*>(r1 + sc_off)[sb]); mq1 = -8.0f * d1;
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) if (m < T) {
+            const block_q8_1_act& xb = Xq[size_t(m) * nb + b];
+            int4 xlo, xhi;
+            memcpy(&xlo, xb.qs, 16);
+            memcpy(&xhi, xb.qs + 16, 16);
+            float dx = xb.d, xs = xb.s;
+            a0[m] += d0 * dx * float(dot32_q4_u4_hip(q0, xlo, xhi)) + mq0 * xs;
+            a1[m] += d1 * dx * float(dot32_q4_u4_hip(q1, xlo, xhi)) + mq1 * xs;
+        }
+    }
+
+    __shared__ float smem[2][NWAVES][MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float v0 = warp_sum32(a0[m]);
+        float v1 = warp_sum32(a1[m]);
+        if (lane == 0) { smem[0][wave][m] = v0; smem[1][wave][m] = v1; }
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+        int m = threadIdx.x;
+        float t0 = 0.0f, t1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NWAVES; ++w) {
+            t0 += smem[0][w][m];
+            t1 += smem[1][w][m];
+        }
+        Y[size_t(m) * N + row0] = t0 * scale;
+        if (has1) Y[size_t(m) * N + row0 + 1] = t1 * scale;
     }
 }
 
@@ -1916,33 +1974,50 @@ __global__ void k_hc_up_from_lo_inj_mt(
     }
     __syncthreads();
 
-    int d = (blockIdx.x << 2) + wave;
+    int half_w = threadIdx.x >> 4; // 0..7 -> 8 hidden dims/WG (grid = D/8 = 256 WGs -> 2x fewer WGs & SiLU+Q8 quantizations!)
+    int sub_l  = threadIdx.x & 15; // 0..15 -> 2 lanes/block x 8 blocks = K=256 in 1 shot!
+    int d = (blockIdx.x << 3) + half_w;
     if (d >= D) return;
+    int b = sub_l >> 1; // 0..7
+    auto warp_sum16_sub = [](float v) -> float {
+        v += __shfl_xor(v, 8, 16);
+        v += __shfl_xor(v, 4, 16);
+        v += __shfl_xor(v, 2, 16);
+        v += __shfl_xor(v, 1, 16);
+        return v;
+    };
     if (type_up == GGML_HALO_Q8_0) {
-        int b = lane >> 2, sub_i = (lane & 3) << 3;
+        int sub_i = (sub_l & 1) << 4; // 0 or 16 -> 128-bit int4 load (2x wider than int2!)
         const uint8_t* r0 = W_up + size_t(0 * D + d) * rb_up;
         const uint8_t* r1 = W_up + size_t(1 * D + d) * rb_up;
         const uint8_t* r2 = W_up + size_t(2 * D + d) * rb_up;
         const uint8_t* r3 = W_up + size_t(3 * D + d) * rb_up;
         int qoff = (b << 5) + sub_i;
-        int2 w0 = *reinterpret_cast<const int2*>(r0 + qoff);
-        int2 w1 = *reinterpret_cast<const int2*>(r1 + qoff);
-        int2 w2 = *reinterpret_cast<const int2*>(r2 + qoff);
-        int2 w3 = *reinterpret_cast<const int2*>(r3 + qoff);
+        int4 w0 = *reinterpret_cast<const int4*>(r0 + qoff);
+        int4 w1 = *reinterpret_cast<const int4*>(r1 + qoff);
+        int4 w2 = *reinterpret_cast<const int4*>(r2 + qoff);
+        int4 w3 = *reinterpret_cast<const int4*>(r3 + qoff);
         float d0 = __half2float(reinterpret_cast<const __half*>(r0 + 256)[b]);
         float d1 = __half2float(reinterpret_cast<const __half*>(r1 + 256)[b]);
         float d2 = __half2float(reinterpret_cast<const __half*>(r2 + 256)[b]);
         float d3 = __half2float(reinterpret_cast<const __half*>(r3 + 256)[b]);
+        auto dot16_q8 = [](int4 w, int4 x) -> int32_t {
+            int32_t s = __builtin_amdgcn_sudot4(true, w.x, true, x.x, 0, false);
+            s = __builtin_amdgcn_sudot4(true, w.y, true, x.y, s, false);
+            s = __builtin_amdgcn_sudot4(true, w.z, true, x.z, s, false);
+            s = __builtin_amdgcn_sudot4(true, w.w, true, x.w, s, false);
+            return s;
+        };
         #pragma unroll
         for (int m = 0; m < MT; ++m) if (m < T) {
             const block_q8_1_act& xb = s_lo_q8[m][b];
-            int2 x8; memcpy(&x8, xb.qs + sub_i, 8);
+            int4 x16; memcpy(&x16, xb.qs + sub_i, 16);
             float dx = xb.d;
-            float a0 = warp_sum32(d0 * dx * float(__builtin_amdgcn_sudot4(true, w0.y, true, x8.y, __builtin_amdgcn_sudot4(true, w0.x, true, x8.x, 0, false), false)));
-            float a1 = warp_sum32(d1 * dx * float(__builtin_amdgcn_sudot4(true, w1.y, true, x8.y, __builtin_amdgcn_sudot4(true, w1.x, true, x8.x, 0, false), false)));
-            float a2 = warp_sum32(d2 * dx * float(__builtin_amdgcn_sudot4(true, w2.y, true, x8.y, __builtin_amdgcn_sudot4(true, w2.x, true, x8.x, 0, false), false)));
-            float a3 = warp_sum32(d3 * dx * float(__builtin_amdgcn_sudot4(true, w3.y, true, x8.y, __builtin_amdgcn_sudot4(true, w3.x, true, x8.x, 0, false), false)));
-            if (lane == 0) {
+            float a0 = warp_sum16_sub(d0 * dx * float(dot16_q8(w0, x16)));
+            float a1 = warp_sum16_sub(d1 * dx * float(dot16_q8(w1, x16)));
+            float a2 = warp_sum16_sub(d2 * dx * float(dot16_q8(w2, x16)));
+            float a3 = warp_sum16_sub(d3 * dx * float(dot16_q8(w3, x16)));
+            if (sub_l == 0) {
                 size_t base = size_t(m) * 4 * D + d;
                 float s = xn[base + 0 * D] / (1.0f + expf(-a0))
                         + xn[base + 1 * D] / (1.0f + expf(-a1))
@@ -1952,20 +2027,16 @@ __global__ void k_hc_up_from_lo_inj_mt(
             }
         }
     } else {
-        int b = lane >> 2, sub_i = (lane & 3) << 2;
+        int sub_i = (sub_l & 1) << 3; // 0 or 8 -> 64-bit uint2 load (2x wider than uint32_t!)
         const uint8_t* r0 = W_up + size_t(0 * D + d) * rb_up;
         const uint8_t* r1 = W_up + size_t(1 * D + d) * rb_up;
         const uint8_t* r2 = W_up + size_t(2 * D + d) * rb_up;
         const uint8_t* r3 = W_up + size_t(3 * D + d) * rb_up;
         int qoff = (b << 4) + sub_i;
-        uint32_t q0 = *reinterpret_cast<const uint32_t*>(r0 + qoff);
-        uint32_t q1 = *reinterpret_cast<const uint32_t*>(r1 + qoff);
-        uint32_t q2 = *reinterpret_cast<const uint32_t*>(r2 + qoff);
-        uint32_t q3 = *reinterpret_cast<const uint32_t*>(r3 + qoff);
-        int32_t ql0 = int32_t(q0 & 0x0F0F0F0Fu), qh0 = int32_t((q0 >> 4) & 0x0F0F0F0Fu);
-        int32_t ql1 = int32_t(q1 & 0x0F0F0F0Fu), qh1 = int32_t((q1 >> 4) & 0x0F0F0F0Fu);
-        int32_t ql2 = int32_t(q2 & 0x0F0F0F0Fu), qh2 = int32_t((q2 >> 4) & 0x0F0F0F0Fu);
-        int32_t ql3 = int32_t(q3 & 0x0F0F0F0Fu), qh3 = int32_t((q3 >> 4) & 0x0F0F0F0Fu);
+        uint2 q0 = *reinterpret_cast<const uint2*>(r0 + qoff);
+        uint2 q1 = *reinterpret_cast<const uint2*>(r1 + qoff);
+        uint2 q2 = *reinterpret_cast<const uint2*>(r2 + qoff);
+        uint2 q3 = *reinterpret_cast<const uint2*>(r3 + qoff);
         float d0, mq0, d1, mq1, d2, mq2, d3, mq3;
         if (type_up == GGML_HALO_Q4_1 || type_up == GGML_HALO_Q4_1_64) {
             int sb = (type_up == GGML_HALO_Q4_1_64) ? (b >> 1) : b;
@@ -1973,25 +2044,32 @@ __global__ void k_hc_up_from_lo_inj_mt(
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + 128)[sb]);
             float2 s2 = __half22float2(reinterpret_cast<const __half2*>(r2 + 128)[sb]);
             float2 s3 = __half22float2(reinterpret_cast<const __half2*>(r3 + 128)[sb]);
-            d0 = s0.x; mq0 = 0.25f * s0.y; d1 = s1.x; mq1 = 0.25f * s1.y;
-            d2 = s2.x; mq2 = 0.25f * s2.y; d3 = s3.x; mq3 = 0.25f * s3.y;
+            d0 = s0.x; mq0 = 0.5f * s0.y; d1 = s1.x; mq1 = 0.5f * s1.y;
+            d2 = s2.x; mq2 = 0.5f * s2.y; d3 = s3.x; mq3 = 0.5f * s3.y;
         } else {
             int sb = (type_up == GGML_HALO_Q4_0_64) ? (b >> 1) : b;
-            d0 = __half2float(reinterpret_cast<const __half*>(r0 + 128)[sb]); mq0 = -2.0f * d0;
-            d1 = __half2float(reinterpret_cast<const __half*>(r1 + 128)[sb]); mq1 = -2.0f * d1;
-            d2 = __half2float(reinterpret_cast<const __half*>(r2 + 128)[sb]); mq2 = -2.0f * d2;
-            d3 = __half2float(reinterpret_cast<const __half*>(r3 + 128)[sb]); mq3 = -2.0f * d3;
+            d0 = __half2float(reinterpret_cast<const __half*>(r0 + 128)[sb]); mq0 = -4.0f * d0;
+            d1 = __half2float(reinterpret_cast<const __half*>(r1 + 128)[sb]); mq1 = -4.0f * d1;
+            d2 = __half2float(reinterpret_cast<const __half*>(r2 + 128)[sb]); mq2 = -4.0f * d2;
+            d3 = __half2float(reinterpret_cast<const __half*>(r3 + 128)[sb]); mq3 = -4.0f * d3;
         }
+        auto dot16_q4 = [](uint2 q, int2 xlo, int2 xhi) -> int32_t {
+            int32_t s = __builtin_amdgcn_sudot4(true, int32_t(q.x & 0x0F0F0F0Fu), true, xlo.x, 0, false);
+            s = __builtin_amdgcn_sudot4(true, int32_t((q.x >> 4) & 0x0F0F0F0Fu), true, xhi.x, s, false);
+            s = __builtin_amdgcn_sudot4(true, int32_t(q.y & 0x0F0F0F0Fu), true, xlo.y, s, false);
+            s = __builtin_amdgcn_sudot4(true, int32_t((q.y >> 4) & 0x0F0F0F0Fu), true, xhi.y, s, false);
+            return s;
+        };
         #pragma unroll
         for (int m = 0; m < MT; ++m) if (m < T) {
             const block_q8_1_act& xb = s_lo_q8[m][b];
-            int32_t xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 4); memcpy(&xhi, xb.qs + 16 + sub_i, 4);
+            int2 xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 8); memcpy(&xhi, xb.qs + 16 + sub_i, 8);
             float dx = xb.d, xs = xb.s;
-            float a0 = warp_sum32(d0 * dx * float(__builtin_amdgcn_sudot4(true, qh0, true, xhi, __builtin_amdgcn_sudot4(true, ql0, true, xlo, 0, false), false)) + mq0 * xs);
-            float a1 = warp_sum32(d1 * dx * float(__builtin_amdgcn_sudot4(true, qh1, true, xhi, __builtin_amdgcn_sudot4(true, ql1, true, xlo, 0, false), false)) + mq1 * xs);
-            float a2 = warp_sum32(d2 * dx * float(__builtin_amdgcn_sudot4(true, qh2, true, xhi, __builtin_amdgcn_sudot4(true, ql2, true, xlo, 0, false), false)) + mq2 * xs);
-            float a3 = warp_sum32(d3 * dx * float(__builtin_amdgcn_sudot4(true, qh3, true, xhi, __builtin_amdgcn_sudot4(true, ql3, true, xlo, 0, false), false)) + mq3 * xs);
-            if (lane == 0) {
+            float a0 = warp_sum16_sub(d0 * dx * float(dot16_q4(q0, xlo, xhi)) + mq0 * xs);
+            float a1 = warp_sum16_sub(d1 * dx * float(dot16_q4(q1, xlo, xhi)) + mq1 * xs);
+            float a2 = warp_sum16_sub(d2 * dx * float(dot16_q4(q2, xlo, xhi)) + mq2 * xs);
+            float a3 = warp_sum16_sub(d3 * dx * float(dot16_q4(q3, xlo, xhi)) + mq3 * xs);
+            if (sub_l == 0) {
                 size_t base = size_t(m) * 4 * D + d;
                 float s = xn[base + 0 * D] / (1.0f + expf(-a0))
                         + xn[base + 1 * D] / (1.0f + expf(-a1))
@@ -4733,12 +4811,11 @@ __global__ void k_moe_gate_up_silu_t1_halo_q4(
         }
     }
     ag = warp_sum32(ag); au = warp_sum32(au);
-    if (lane == 0) inter_buf[size_t(slot) * 512 + row] = (ag / (1.0f + expf(-ag))) * au;
+    if (lane == 0) inter_buf[size_t(slot) * 512 + row] = (ag / (1.0f + __expf(-ag))) * au;
 }
 
-// 2-rows-per-wave HALO_Q4 MoE Gate+Up+SiLU for deduplicated T=2..6:
-// - Uniform cnt==1 fast path (70-85% of experts): 4 scalar VGPRs, 0 spills, 2x DRAM MLP, halves Xq loads!
-// - cnt>=2 path: hoisted nibble unpacking + compile-time unrolled k<MC so ag/au stay 100% in VGPRs!
+// 2-rows-per-wave 128-bit uint4 HALO_Q4 MoE Gate+Up+SiLU for deduplicated T=2..6:
+// ONLY 2 loop iters for K=2048, halves Xq & scale loads, uniform cnt==1 fast path!
 template<int MC, int QMODE>
 __global__ void k_moe_gate_up_dedup_halo_q4(
     const block_q8_1_act* __restrict__ Xq,
@@ -4763,58 +4840,45 @@ __global__ void k_moe_gate_up_dedup_halo_q4(
     const uint8_t* rg1 = rg0 + rb_gate;
     const uint8_t* ru0 = W_up_exps   + size_t(e) * exp_stride_up   + size_t(row0) * rb_up;
     const uint8_t* ru1 = ru0 + rb_up;
-    int sub_blk = lane >> 1, sub_i = (lane & 1) << 3;
     constexpr size_t SC_OFF = 64 * 16;
-
-    auto dot16_u = [](int32_t qlx, int32_t qhx, int32_t qly, int32_t qhy, int2 xlo, int2 xhi) -> int32_t {
-        int32_t d = __builtin_amdgcn_sudot4(true, qlx, true, xlo.x, 0, false);
-        d = __builtin_amdgcn_sudot4(true, qhx, true, xhi.x, d, false);
-        d = __builtin_amdgcn_sudot4(true, qly, true, xlo.y, d, false);
-        d = __builtin_amdgcn_sudot4(true, qhy, true, xhi.y, d, false);
-        return d;
-    };
 
     if (cnt == 1) {
         int t0 = toks[0], sl0 = slots[0];
         float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
         #pragma unroll
-        for (int b = sub_blk; b < 64; b += 16) {
+        for (int b = lane; b < 64; b += 32) {
             const block_q8_1_act& xb = Xq[size_t(t0) * 64 + b];
-            int2 xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 8); memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+            int4 xlo, xhi; memcpy(&xlo, xb.qs, 16); memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
-            int qoff = (b << 4) + sub_i;
-            uint2 qg0 = *reinterpret_cast<const uint2*>(rg0 + qoff);
-            uint2 qu0 = *reinterpret_cast<const uint2*>(ru0 + qoff);
-            uint2 qg1 = *reinterpret_cast<const uint2*>(rg1 + qoff);
-            uint2 qu1 = *reinterpret_cast<const uint2*>(ru1 + qoff);
-            int32_t pg0 = dot16_u(int32_t(qg0.x & 0x0F0F0F0Fu), int32_t((qg0.x >> 4) & 0x0F0F0F0Fu),
-                                  int32_t(qg0.y & 0x0F0F0F0Fu), int32_t((qg0.y >> 4) & 0x0F0F0F0Fu), xlo, xhi);
-            int32_t pu0 = dot16_u(int32_t(qu0.x & 0x0F0F0F0Fu), int32_t((qu0.x >> 4) & 0x0F0F0F0Fu),
-                                  int32_t(qu0.y & 0x0F0F0F0Fu), int32_t((qu0.y >> 4) & 0x0F0F0F0Fu), xlo, xhi);
-            int32_t pg1 = dot16_u(int32_t(qg1.x & 0x0F0F0F0Fu), int32_t((qg1.x >> 4) & 0x0F0F0F0Fu),
-                                  int32_t(qg1.y & 0x0F0F0F0Fu), int32_t((qg1.y >> 4) & 0x0F0F0F0Fu), xlo, xhi);
-            int32_t pu1 = dot16_u(int32_t(qu1.x & 0x0F0F0F0Fu), int32_t((qu1.x >> 4) & 0x0F0F0F0Fu),
-                                  int32_t(qu1.y & 0x0F0F0F0Fu), int32_t((qu1.y >> 4) & 0x0F0F0F0Fu), xlo, xhi);
+            int qoff = b << 4;
+            uint4 qg0 = *reinterpret_cast<const uint4*>(rg0 + qoff);
+            uint4 qu0 = *reinterpret_cast<const uint4*>(ru0 + qoff);
+            uint4 qg1 = *reinterpret_cast<const uint4*>(rg1 + qoff);
+            uint4 qu1 = *reinterpret_cast<const uint4*>(ru1 + qoff);
+            int32_t pg0 = dot32_q4_u4_hip(qg0, xlo, xhi);
+            int32_t pu0 = dot32_q4_u4_hip(qu0, xlo, xhi);
+            int32_t pg1 = dot32_q4_u4_hip(qg1, xlo, xhi);
+            int32_t pu1 = dot32_q4_u4_hip(qu1, xlo, xhi);
             if constexpr (QMODE == 2 || QMODE == 1) {
                 int sb = (QMODE == 2) ? (b >> 1) : b;
                 float2 sg0 = __half22float2(reinterpret_cast<const __half2*>(rg0 + SC_OFF)[sb]);
                 float2 su0 = __half22float2(reinterpret_cast<const __half2*>(ru0 + SC_OFF)[sb]);
                 float2 sg1 = __half22float2(reinterpret_cast<const __half2*>(rg1 + SC_OFF)[sb]);
                 float2 su1 = __half22float2(reinterpret_cast<const __half2*>(ru1 + SC_OFF)[sb]);
-                ag0 += sg0.x * dx * float(pg0) + 0.5f * sg0.y * xs;
-                au0 += su0.x * dx * float(pu0) + 0.5f * su0.y * xs;
-                ag1 += sg1.x * dx * float(pg1) + 0.5f * sg1.y * xs;
-                au1 += su1.x * dx * float(pu1) + 0.5f * su1.y * xs;
+                ag0 += sg0.x * dx * float(pg0) + sg0.y * xs;
+                au0 += su0.x * dx * float(pu0) + su0.y * xs;
+                ag1 += sg1.x * dx * float(pg1) + sg1.y * xs;
+                au1 += su1.x * dx * float(pu1) + su1.y * xs;
             } else {
                 int sb = (QMODE == 3) ? (b >> 1) : b;
                 float sg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]);
                 float su0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]);
                 float sg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]);
                 float su1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]);
-                ag0 += sg0 * (dx * float(pg0) - 4.0f * xs);
-                au0 += su0 * (dx * float(pu0) - 4.0f * xs);
-                ag1 += sg1 * (dx * float(pg1) - 4.0f * xs);
-                au1 += su1 * (dx * float(pu1) - 4.0f * xs);
+                ag0 += sg0 * (dx * float(pg0) - 8.0f * xs);
+                au0 += su0 * (dx * float(pu0) - 8.0f * xs);
+                ag1 += sg1 * (dx * float(pg1) - 8.0f * xs);
+                au1 += su1 * (dx * float(pu1) - 8.0f * xs);
             }
         }
         ag0 = warp_sum32(ag0); au0 = warp_sum32(au0);
@@ -4838,20 +4902,12 @@ __global__ void k_moe_gate_up_dedup_halo_q4(
     for (int k = 0; k < MC; ++k) { ag0[k] = 0.0f; au0[k] = 0.0f; ag1[k] = 0.0f; au1[k] = 0.0f; }
 
     #pragma unroll
-    for (int b = sub_blk; b < 64; b += 16) {
-        int qoff = (b << 4) + sub_i;
-        uint2 qg0 = *reinterpret_cast<const uint2*>(rg0 + qoff);
-        uint2 qu0 = *reinterpret_cast<const uint2*>(ru0 + qoff);
-        uint2 qg1 = *reinterpret_cast<const uint2*>(rg1 + qoff);
-        uint2 qu1 = *reinterpret_cast<const uint2*>(ru1 + qoff);
-        int32_t g0lx = int32_t(qg0.x & 0x0F0F0F0Fu), g0hx = int32_t((qg0.x >> 4) & 0x0F0F0F0Fu);
-        int32_t g0ly = int32_t(qg0.y & 0x0F0F0F0Fu), g0hy = int32_t((qg0.y >> 4) & 0x0F0F0F0Fu);
-        int32_t u0lx = int32_t(qu0.x & 0x0F0F0F0Fu), u0hx = int32_t((qu0.x >> 4) & 0x0F0F0F0Fu);
-        int32_t u0ly = int32_t(qu0.y & 0x0F0F0F0Fu), u0hy = int32_t((qu0.y >> 4) & 0x0F0F0F0Fu);
-        int32_t g1lx = int32_t(qg1.x & 0x0F0F0F0Fu), g1hx = int32_t((qg1.x >> 4) & 0x0F0F0F0Fu);
-        int32_t g1ly = int32_t(qg1.y & 0x0F0F0F0Fu), g1hy = int32_t((qg1.y >> 4) & 0x0F0F0F0Fu);
-        int32_t u1lx = int32_t(qu1.x & 0x0F0F0F0Fu), u1hx = int32_t((qu1.x >> 4) & 0x0F0F0F0Fu);
-        int32_t u1ly = int32_t(qu1.y & 0x0F0F0F0Fu), u1hy = int32_t((qu1.y >> 4) & 0x0F0F0F0Fu);
+    for (int b = lane; b < 64; b += 32) {
+        int qoff = b << 4;
+        uint4 qg0 = *reinterpret_cast<const uint4*>(rg0 + qoff);
+        uint4 qu0 = *reinterpret_cast<const uint4*>(ru0 + qoff);
+        uint4 qg1 = *reinterpret_cast<const uint4*>(rg1 + qoff);
+        uint4 qu1 = *reinterpret_cast<const uint4*>(ru1 + qoff);
         float dg0, mg0, du0, mu0, dg1, mg1, du1, mu1;
         if constexpr (QMODE == 2 || QMODE == 1) {
             int sb = (QMODE == 2) ? (b >> 1) : b;
@@ -4859,24 +4915,24 @@ __global__ void k_moe_gate_up_dedup_halo_q4(
             float2 su0 = __half22float2(reinterpret_cast<const __half2*>(ru0 + SC_OFF)[sb]);
             float2 sg1 = __half22float2(reinterpret_cast<const __half2*>(rg1 + SC_OFF)[sb]);
             float2 su1 = __half22float2(reinterpret_cast<const __half2*>(ru1 + SC_OFF)[sb]);
-            dg0 = sg0.x; mg0 = 0.5f * sg0.y; du0 = su0.x; mu0 = 0.5f * su0.y;
-            dg1 = sg1.x; mg1 = 0.5f * sg1.y; du1 = su1.x; mu1 = 0.5f * su1.y;
+            dg0 = sg0.x; mg0 = sg0.y; du0 = su0.x; mu0 = su0.y;
+            dg1 = sg1.x; mg1 = sg1.y; du1 = su1.x; mu1 = su1.y;
         } else {
             int sb = (QMODE == 3) ? (b >> 1) : b;
-            dg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]); mg0 = -4.0f * dg0;
-            du0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]); mu0 = -4.0f * du0;
-            dg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]); mg1 = -4.0f * dg1;
-            du1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]); mu1 = -4.0f * du1;
+            dg0 = __half2float(reinterpret_cast<const __half*>(rg0 + SC_OFF)[sb]); mg0 = -8.0f * dg0;
+            du0 = __half2float(reinterpret_cast<const __half*>(ru0 + SC_OFF)[sb]); mu0 = -8.0f * du0;
+            dg1 = __half2float(reinterpret_cast<const __half*>(rg1 + SC_OFF)[sb]); mg1 = -8.0f * dg1;
+            du1 = __half2float(reinterpret_cast<const __half*>(ru1 + SC_OFF)[sb]); mu1 = -8.0f * du1;
         }
         #pragma unroll
         for (int k = 0; k < MC; ++k) if (k < cnt) {
             const block_q8_1_act& xb = Xq[size_t(t_arr[k]) * 64 + b];
-            int2 xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 8); memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+            int4 xlo, xhi; memcpy(&xlo, xb.qs, 16); memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
-            ag0[k] += dg0 * dx * float(dot16_u(g0lx, g0hx, g0ly, g0hy, xlo, xhi)) + mg0 * xs;
-            au0[k] += du0 * dx * float(dot16_u(u0lx, u0hx, u0ly, u0hy, xlo, xhi)) + mu0 * xs;
-            ag1[k] += dg1 * dx * float(dot16_u(g1lx, g1hx, g1ly, g1hy, xlo, xhi)) + mg1 * xs;
-            au1[k] += du1 * dx * float(dot16_u(u1lx, u1hx, u1ly, u1hy, xlo, xhi)) + mu1 * xs;
+            ag0[k] += dg0 * dx * float(dot32_q4_u4_hip(qg0, xlo, xhi)) + mg0 * xs;
+            au0[k] += du0 * dx * float(dot32_q4_u4_hip(qu0, xlo, xhi)) + mu0 * xs;
+            ag1[k] += dg1 * dx * float(dot32_q4_u4_hip(qg1, xlo, xhi)) + mg1 * xs;
+            au1[k] += du1 * dx * float(dot32_q4_u4_hip(qu1, xlo, xhi)) + mu1 * xs;
         }
     }
     #pragma unroll
@@ -4891,9 +4947,8 @@ __global__ void k_moe_gate_up_dedup_halo_q4(
     }
 }
 
-// Single-shot (0-loop!) 2-rows-per-wave HALO_Q4 MoE Down + Reduce (K=512 -> nb=16 = ALL 16 blocks in 1 load!)
-// Deferred-reduce design: accumulates weighted partial lane sums in VGPRs across ALL experts + shared expert,
-// then runs ONLY 2*T warp_sum32 reductions ONCE at the end (eliminates 87.5% of wave reductions + 0 scratch spills!)
+// Single-shot (0-loop!) 16-lane half-wave 128-bit uint4 HALO_Q4 MoE Down + Reduce (grid=2048/8, block=64)
+// 16 lanes cover ALL 16 blocks (K=512) in 1 single uint4 load! Halves scale & moe_q8 loads + 4-stage XOR!
 template<int MT, int QMODE>
 __global__ void k_moe_down_dedup_halo_q4(
     const block_q8_1_act* __restrict__ moe_q8,
@@ -4905,129 +4960,140 @@ __global__ void k_moe_down_dedup_halo_q4(
     const uint8_t* __restrict__ W_down_sh,   uint32_t t_dsh, size_t rb_dsh,
     float* __restrict__ out_buf, int T)
 {
-    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    int row0 = (blockIdx.x << 3) + (wave << 1);
-    int row1 = row0 + 1;
+    int half_w = threadIdx.x >> 4; // 0..3 -> 4 half-waves x 2 rows = 8 rows/WG
+    int b      = threadIdx.x & 15; // 0..15 covers ALL 512 elements in 1 single 128-bit uint4 load!
+    int row0   = (blockIdx.x << 3) + (half_w << 1);
+    int row1   = row0 + 1;
     if (row0 >= 2048) return;
     int n_uniq = n_uniq_ptr[0];
-    int b = lane >> 1, sub_i = (lane & 1) << 3; // b in 0..15 covers ALL 512 elements in 1 shot!
-    int qoff = (b << 4) + sub_i;
+    int qoff   = b << 4;
     constexpr size_t SC_OFF = 16 * 16; // 256B
 
-    auto dot16_u = [](int32_t qlx, int32_t qhx, int32_t qly, int32_t qhy, int2 xlo, int2 xhi) -> int32_t {
-        int32_t d = __builtin_amdgcn_sudot4(true, qlx, true, xlo.x, 0, false);
-        d = __builtin_amdgcn_sudot4(true, qhx, true, xhi.x, d, false);
-        d = __builtin_amdgcn_sudot4(true, qly, true, xlo.y, d, false);
-        d = __builtin_amdgcn_sudot4(true, qhy, true, xhi.y, d, false);
-        return d;
+    auto warp_sum16_sub = [](float v) -> float {
+        v += __shfl_xor(v, 8, 16);
+        v += __shfl_xor(v, 4, 16);
+        v += __shfl_xor(v, 2, 16);
+        v += __shfl_xor(v, 1, 16);
+        return v;
     };
 
     float acc0[MT], acc1[MT];
     #pragma unroll
     for (int m = 0; m < MT; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
 
-    for (int u = 0; u < n_uniq; ++u) {
-        int e = uniq_exp[u], cnt = uniq_cnt[u];
-        const int8_t* toks  = uniq_toks  + u * 8;
-        const int8_t* slots = uniq_slots + u * 8;
-        const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
-        const uint8_t* r1 = r0 + rb_down;
-        uint2 q0 = *reinterpret_cast<const uint2*>(r0 + qoff);
-        uint2 q1 = *reinterpret_cast<const uint2*>(r1 + qoff);
-        int32_t ql0x = int32_t(q0.x & 0x0F0F0F0Fu), qh0x = int32_t((q0.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql0y = int32_t(q0.y & 0x0F0F0F0Fu), qh0y = int32_t((q0.y >> 4) & 0x0F0F0F0Fu);
-        int32_t ql1x = int32_t(q1.x & 0x0F0F0F0Fu), qh1x = int32_t((q1.x >> 4) & 0x0F0F0F0Fu);
-        int32_t ql1y = int32_t(q1.y & 0x0F0F0F0Fu), qh1y = int32_t((q1.y >> 4) & 0x0F0F0F0Fu);
-        float d0, mq0, d1, mq1;
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
-            float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
-            float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
-            d0 = s0.x; mq0 = 0.5f * s0.y; d1 = s1.x; mq1 = 0.5f * s1.y;
-        } else {
-            int sb = (QMODE == 3) ? (b >> 1) : b;
-            d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]); mq0 = -4.0f * d0;
-            d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]); mq1 = -4.0f * d1;
-        }
-        for (int k = 0; k < cnt; ++k) {
-            int t = toks[k], sl = slots[k];
-            const block_q8_1_act& xb = moe_q8[(size_t(t) * 9 + sl) * 16 + b];
-            int2 xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 8); memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+    if constexpr (MT == 1) {
+        #pragma unroll 2
+        for (int u = 0; u < n_uniq; ++u) {
+            int e = uniq_exp[u], sl = uniq_slots[u * 8];
+            const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
+            const uint8_t* r1 = r0 + rb_down;
+            uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+            uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+            const block_q8_1_act& xb = moe_q8[size_t(sl) * 16 + b];
+            int4 xlo, xhi; memcpy(&xlo, xb.qs, 16); memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
-            float w = top_w[t * 8 + sl];
-            float p0 = w * (d0 * dx * float(dot16_u(ql0x, qh0x, ql0y, qh0y, xlo, xhi)) + mq0 * xs);
-            float p1 = w * (d1 * dx * float(dot16_u(ql1x, qh1x, ql1y, qh1y, xlo, xhi)) + mq1 * xs);
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m == t) {
-                    acc0[m] += p0;
-                    acc1[m] += p1;
+            float w = top_w[sl];
+            if constexpr (QMODE == 2 || QMODE == 1) {
+                int sb = (QMODE == 2) ? (b >> 1) : b;
+                float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
+                float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
+                acc0[0] += w * (s0.x * dx * float(dot32_q4_u4_hip(q0, xlo, xhi)) + s0.y * xs);
+                acc1[0] += w * (s1.x * dx * float(dot32_q4_u4_hip(q1, xlo, xhi)) + s1.y * xs);
+            } else {
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                float d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]);
+                float d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]);
+                acc0[0] += w * d0 * (dx * float(dot32_q4_u4_hip(q0, xlo, xhi)) - 8.0f * xs);
+                acc1[0] += w * d1 * (dx * float(dot32_q4_u4_hip(q1, xlo, xhi)) - 8.0f * xs);
+            }
+        }
+    } else {
+        for (int u = 0; u < n_uniq; ++u) {
+            int e = uniq_exp[u], cnt = uniq_cnt[u];
+            const int8_t* toks  = uniq_toks  + u * 8;
+            const int8_t* slots = uniq_slots + u * 8;
+            const uint8_t* r0 = W_down_exps + size_t(e) * exp_stride_down + size_t(row0) * rb_down;
+            const uint8_t* r1 = r0 + rb_down;
+            uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
+            uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
+            float d0, mq0, d1, mq1;
+            if constexpr (QMODE == 2 || QMODE == 1) {
+                int sb = (QMODE == 2) ? (b >> 1) : b;
+                float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + SC_OFF)[sb]);
+                float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + SC_OFF)[sb]);
+                d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
+            } else {
+                int sb = (QMODE == 3) ? (b >> 1) : b;
+                d0 = __half2float(reinterpret_cast<const __half*>(r0 + SC_OFF)[sb]); mq0 = -8.0f * d0;
+                d1 = __half2float(reinterpret_cast<const __half*>(r1 + SC_OFF)[sb]); mq1 = -8.0f * d1;
+            }
+            for (int k = 0; k < cnt; ++k) {
+                int t = toks[k], sl = slots[k];
+                const block_q8_1_act& xb = moe_q8[(size_t(t) * 9 + sl) * 16 + b];
+                int4 xlo, xhi; memcpy(&xlo, xb.qs, 16); memcpy(&xhi, xb.qs + 16, 16);
+                float dx = xb.d, xs = xb.s;
+                float w = top_w[t * 8 + sl];
+                float p0 = w * (d0 * dx * float(dot32_q4_u4_hip(q0, xlo, xhi)) + mq0 * xs);
+                float p1 = w * (d1 * dx * float(dot32_q4_u4_hip(q1, xlo, xhi)) + mq1 * xs);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m == t) {
+                        acc0[m] += p0;
+                        acc1[m] += p1;
+                    }
                 }
             }
         }
     }
 
-    // Shared expert Down (single-shot 0-loop: accumulated into acc0/acc1 before single final warp_sum32!)
+    // Shared expert Down (single-shot 0-loop 128-bit loads!)
     const uint8_t* rsh0 = W_down_sh + size_t(row0) * rb_dsh;
     const uint8_t* rsh1 = rsh0 + rb_dsh;
     if (t_dsh == GGML_Q8_0) {
         const auto* b0 = reinterpret_cast<const block_q8_0*>(rsh0) + b;
         const auto* b1 = reinterpret_cast<const block_q8_0*>(rsh1) + b;
-        int off16 = (lane & 1) << 4;
-        int4 w0, w1;
-        memcpy(&w0, b0->qs + off16, 16);
-        memcpy(&w1, b1->qs + off16, 16);
+        int4 w0l, w0h, w1l, w1h;
+        memcpy(&w0l, b0->qs, 16); memcpy(&w0h, b0->qs + 16, 16);
+        memcpy(&w1l, b1->qs, 16); memcpy(&w1h, b1->qs + 16, 16);
         float dw0 = d_fp16_to_f32(b0->d);
         float dw1 = d_fp16_to_f32(b1->d);
         #pragma unroll
         for (int m = 0; m < MT; ++m) if (m < T) {
             const block_q8_1_act& xb = moe_q8[(size_t(m) * 9 + 8) * 16 + b];
-            int4 x4; memcpy(&x4, xb.qs + off16, 16);
-            int32_t d0 = __builtin_amdgcn_sudot4(true, w0.x, true, x4.x, 0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.y, true, x4.y, d0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.z, true, x4.z, d0, false);
-            d0 = __builtin_amdgcn_sudot4(true, w0.w, true, x4.w, d0, false);
-            int32_t d1 = __builtin_amdgcn_sudot4(true, w1.x, true, x4.x, 0, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.y, true, x4.y, d1, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.z, true, x4.z, d1, false);
-            d1 = __builtin_amdgcn_sudot4(true, w1.w, true, x4.w, d1, false);
+            int4 xl, xh; memcpy(&xl, xb.qs, 16); memcpy(&xh, xb.qs + 16, 16);
             float g = sh_gate[m];
-            acc0[m] += g * (dw0 * xb.d * float(d0));
-            acc1[m] += g * (dw1 * xb.d * float(d1));
+            acc0[m] += g * (dw0 * xb.d * float(dot32_q8_i4_hip(w0l, w0h, xl, xh)));
+            acc1[m] += g * (dw1 * xb.d * float(dot32_q8_i4_hip(w1l, w1h, xl, xh)));
         }
     } else {
-        uint2 qs0 = *reinterpret_cast<const uint2*>(rsh0 + qoff);
-        uint2 qs1 = *reinterpret_cast<const uint2*>(rsh1 + qoff);
-        int32_t qsl0x = int32_t(qs0.x & 0x0F0F0F0Fu), qsh0x = int32_t((qs0.x >> 4) & 0x0F0F0F0Fu);
-        int32_t qsl0y = int32_t(qs0.y & 0x0F0F0F0Fu), qsh0y = int32_t((qs0.y >> 4) & 0x0F0F0F0Fu);
-        int32_t qsl1x = int32_t(qs1.x & 0x0F0F0F0Fu), qsh1x = int32_t((qs1.x >> 4) & 0x0F0F0F0Fu);
-        int32_t qsl1y = int32_t(qs1.y & 0x0F0F0F0Fu), qsh1y = int32_t((qs1.y >> 4) & 0x0F0F0F0Fu);
+        uint4 qs0 = *reinterpret_cast<const uint4*>(rsh0 + qoff);
+        uint4 qs1 = *reinterpret_cast<const uint4*>(rsh1 + qoff);
         float ds0, ms0, ds1, ms1;
         if (t_dsh == GGML_HALO_Q4_1 || t_dsh == GGML_HALO_Q4_1_64) {
             int sb = (t_dsh == GGML_HALO_Q4_1_64) ? (b >> 1) : b;
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(rsh0 + SC_OFF)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(rsh1 + SC_OFF)[sb]);
-            ds0 = s0.x; ms0 = 0.5f * s0.y; ds1 = s1.x; ms1 = 0.5f * s1.y;
+            ds0 = s0.x; ms0 = s0.y; ds1 = s1.x; ms1 = s1.y;
         } else {
             int sb = (t_dsh == GGML_HALO_Q4_0_64) ? (b >> 1) : b;
-            ds0 = __half2float(reinterpret_cast<const __half*>(rsh0 + SC_OFF)[sb]); ms0 = -4.0f * ds0;
-            ds1 = __half2float(reinterpret_cast<const __half*>(rsh1 + SC_OFF)[sb]); ms1 = -4.0f * ds1;
+            ds0 = __half2float(reinterpret_cast<const __half*>(rsh0 + SC_OFF)[sb]); ms0 = -8.0f * ds0;
+            ds1 = __half2float(reinterpret_cast<const __half*>(rsh1 + SC_OFF)[sb]); ms1 = -8.0f * ds1;
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) if (m < T) {
             const block_q8_1_act& xb = moe_q8[(size_t(m) * 9 + 8) * 16 + b];
-            int2 xlo, xhi; memcpy(&xlo, xb.qs + sub_i, 8); memcpy(&xhi, xb.qs + 16 + sub_i, 8);
+            int4 xlo, xhi; memcpy(&xlo, xb.qs, 16); memcpy(&xhi, xb.qs + 16, 16);
             float dx = xb.d, xs = xb.s;
             float g = sh_gate[m];
-            acc0[m] += g * (ds0 * dx * float(dot16_u(qsl0x, qsh0x, qsl0y, qsh0y, xlo, xhi)) + ms0 * xs);
-            acc1[m] += g * (ds1 * dx * float(dot16_u(qsl1x, qsh1x, qsl1y, qsh1y, xlo, xhi)) + ms1 * xs);
+            acc0[m] += g * (ds0 * dx * float(dot32_q4_u4_hip(qs0, xlo, xhi)) + ms0 * xs);
+            acc1[m] += g * (ds1 * dx * float(dot32_q4_u4_hip(qs1, xlo, xhi)) + ms1 * xs);
         }
     }
     #pragma unroll
     for (int m = 0; m < MT; ++m) if (m < T) {
-        float v0 = warp_sum32(acc0[m]);
-        float v1 = warp_sum32(acc1[m]);
-        if (lane == 0) {
+        float v0 = warp_sum16_sub(acc0[m]);
+        float v1 = warp_sum16_sub(acc1[m]);
+        if (b == 0) {
             out_buf[size_t(m) * 2048 + row0] = v0;
             out_buf[size_t(m) * 2048 + row1] = v1;
         }

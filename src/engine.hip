@@ -1587,6 +1587,16 @@ struct Qwen4Engine {
                         reinterpret_cast<const block_q6_K*>(W.ptr), xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (use_ksplit && W.type == GGML_HALO_Q8_0) {
                     k_gemv_halo_q8_2row_ksplit_mt<MT><<<(int(W.N) + 1) / 2, 256, 0, stream>>>(W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                } else if (use_ksplit && ggml_is_halo_q4(W.type) && W.N >= 160 && (W.K & 1023) == 0) {
+                    auto launch_q4_ks = [&](auto qm_tag) {
+                        constexpr int QM = decltype(qm_tag)::value;
+                        if (W.K <= 2048) k_gemv_halo_q4_2row_ksplit_mt<MT, QM, 2><<<(int(W.N) + 1) / 2, 64, 0, stream>>>(W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                        else             k_gemv_halo_q4_2row_ksplit_mt<MT, QM, 4><<<(int(W.N) + 1) / 2, 128, 0, stream>>>(W.ptr, W.row_bytes, xq, Y, int(W.K), int(W.N), T, scale);
+                    };
+                    if (W.type == GGML_HALO_Q4_0_64)      launch_q4_ks(std::integral_constant<int, 3>{});
+                    else if (W.type == GGML_HALO_Q4_1_64) launch_q4_ks(std::integral_constant<int, 2>{});
+                    else if (W.type == GGML_HALO_Q4_1)    launch_q4_ks(std::integral_constant<int, 1>{});
+                    else                                  launch_q4_ks(std::integral_constant<int, 0>{});
                 } else if (use_ksplit) {
                     k_gemv_ksplit_mt<MT><<<int(W.N), 256, 0, stream>>>(W.ptr, W.type, W.row_bytes, X, xq, Y, int(W.K), int(W.N), T, scale);
                 } else if (W.type == GGML_HALO_Q4_0_64 && W.N >= 1024 && T == 1) {
@@ -1719,11 +1729,11 @@ struct Qwen4Engine {
             int lo_stride = has_inj ? (hc_lr + hc) : hc_lr;
             linear(w_down_inj, d_xn, lo_buf, T, inv_hc, want_q8 ? d_x_q8 : nullptr);
             if ((w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) && hc == 4 && hc_lr == 256) {
-                if (T == 1)      k_hc_up_from_lo_inj_mt<1><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
-                else if (T <= 3) k_hc_up_from_lo_inj_mt<3><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
-                else if (T == 4) k_hc_up_from_lo_inj_mt<4><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
-                else if (T == 5) k_hc_up_from_lo_inj_mt<5><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
-                else             k_hc_up_from_lo_inj_mt<MAX_VERIFY><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
+                if (T == 1)      k_hc_up_from_lo_inj_mt<1><<<n_embd / 8, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
+                else if (T <= 3) k_hc_up_from_lo_inj_mt<3><<<n_embd / 8, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
+                else if (T == 4) k_hc_up_from_lo_inj_mt<4><<<n_embd / 8, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
+                else if (T == 5) k_hc_up_from_lo_inj_mt<5><<<n_embd / 8, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
+                else             k_hc_up_from_lo_inj_mt<MAX_VERIFY><<<n_embd / 8, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, lo_buf, lo_stride, d_xn, mixed_out, n_embd, T);
             } else {
                 k_hc_lo_silu_q8<<<T, 256, 0, stream>>>(lo_buf, lo_stride, d_lo, d_lo_q8, hc_lr);
                 if (T == 1)      k_hc_up_silu_gated_mean_mt<1><<<n_embd / 4, 128, 0, stream>>>(w_up.ptr, w_up.type, w_up.row_bytes, d_lo, d_lo_q8, d_xn, mixed_out, n_embd, hc, hc_lr, T);
@@ -2296,7 +2306,7 @@ struct Qwen4Engine {
                 constexpr int MT = decltype(mt_tag)::value;
                 dispatch_qmode([&](auto qm_tag) {
                     constexpr int QM = decltype(qm_tag)::value;
-                    k_moe_down_dedup_halo_q4<MT, QM><<<2048 / 8, 128, 0, stream>>>(
+                    k_moe_down_dedup_halo_q4<MT, QM><<<2048 / 8, 64, 0, stream>>>(
                         d_moe_q8, d_uniq_exp, d_uniq_cnt, d_uniq_toks, d_uniq_slots, d_n_uniq, d_top_w, d_sh_gate,
                         L.ffn_down_exps.ptr, L.ffn_down_exps.row_bytes, L.ffn_down_exps.exp_stride,
                         L.ffn_down_shexp.ptr, L.ffn_down_shexp.type, L.ffn_down_shexp.row_bytes, d_block_out, T);
