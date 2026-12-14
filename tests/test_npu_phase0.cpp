@@ -25,6 +25,7 @@
 #include "json_schema_constraint.hpp"
 #include "sampling_utils.hpp"
 #include "lora.hpp"
+#include "dflash.hpp"
 
 namespace fs = std::filesystem;
 
@@ -1979,6 +1980,157 @@ static void test_qwen3_tts_pipeline_and_speech_api() {
     fprintf(stderr, "[PASS] test_qwen3_tts_pipeline_and_speech_api (Talker + CodePredictor + 12Hz Vocoder + WAV/PCM + /v1/audio/voices)\n");
 }
 
+static void test_dflash_config_conv_and_candidate_selector() {
+    // 1. Parse Qwen4-35B-A3B-Dflash2 config.json schema and verify SGLang +1 capture_layer_ids()
+    const std::string cfg_json = R"({
+      "hidden_size": 2048,
+      "intermediate_size": 6144,
+      "num_hidden_layers": 5,
+      "num_attention_heads": 16,
+      "num_key_value_heads": 8,
+      "head_dim": 128,
+      "vocab_size": 248320,
+      "rms_norm_eps": 1e-6,
+      "rope_theta": 10000000.0,
+      "block_size": 8,
+      "sliding_window": 4096,
+      "dflash_config": {
+        "target_layer_ids": [19, 23, 27, 31, 35],
+        "mask_token_id": 248070,
+        "conv_kernel_size": 4,
+        "conv_group_size": 128,
+        "selector_top_k": 16,
+        "selector_rank": 256
+      }
+    })";
+    halo::DFlashConfig cfg;
+    std::string cfg_err;
+    assert(halo::DFlashConfig::parse_json_str(cfg_json, cfg, &cfg_err));
+    assert(cfg.hidden_size == 2048 && cfg.num_hidden_layers == 5 && cfg.block_size == 8);
+    assert(cfg.num_predict() == 7 && cfg.conv_num_groups() == 16 && cfg.sliding_window == 4096);
+    assert(cfg.selector_top_k == 16 && cfg.selector_rank == 256);
+    auto caps = cfg.capture_layer_ids();
+    assert(caps.size() == 5 && caps[0] == 20 && caps[1] == 24 && caps[2] == 28 && caps[3] == 32 && caps[4] == 36);
+
+    // 2. Verify grouped_conv_cpu causal taps + side=0/side=1 offsets
+    const int M = 4, H = 4, taps = 2, G = 2; // GS=2, NC=2*2*2=8
+    std::vector<float> x = {
+        1, 2, 3, 4,
+        5, 6, 7, 8,
+        9, 10, 11, 12,
+        13, 14, 15, 16
+    };
+    std::vector<float> base(2 * taps * H, 0.0f);
+    // side=0: tap0=1.0, tap1=0.5; side=1: tap0=2.0, tap1=-0.25
+    for (int c = 0; c < H; ++c) {
+        base[0 * H + c] = 1.0f;
+        base[1 * H + c] = 0.5f;
+        base[2 * H + c] = 2.0f;
+        base[3 * H + c] = -0.25f;
+    }
+    std::vector<float> coeff(M * 2 * taps * G, 0.0f);
+    // At t=1, side=0, tap0, group1 += 0.25
+    coeff[1 * 8 + 0 * G + 1] = 0.25f;
+    std::vector<float> y0(M * H), y1(M * H);
+    halo::DFlashCheckpoint::grouped_conv_cpu(x.data(), coeff.data(), base.data(), y0.data(), M, H, taps, G, 0);
+    halo::DFlashCheckpoint::grouped_conv_cpu(x.data(), coeff.data(), base.data(), y1.data(), M, H, taps, G, 1);
+    // t=0: only tap0 applies -> y0[0,:] = x[0,:]
+    assert(std::fabs(y0[0] - 1.0f) < 1e-6f && std::fabs(y0[3] - 4.0f) < 1e-6f);
+    // t=1, c=0 (g=0): 1.0*5 + 0.5*1 = 5.5; c=2 (g=1): (1.0+0.25)*7 + 0.5*3 = 10.25
+    assert(std::fabs(y0[4 + 0] - 5.5f) < 1e-6f && std::fabs(y0[4 + 2] - 10.25f) < 1e-6f);
+    // side=1, t=1, c=0: 2.0*5 - 0.25*1 = 9.75
+    assert(std::fabs(y1[4 + 0] - 9.75f) < 1e-6f);
+
+    // 3. Verify CandidateSelector greedy & sampled parity vs full KxK lattice + lossless q_probs sum-to-1
+    halo::DFlashCheckpoint ckpt;
+    ckpt.cfg.vocab_size = 16;
+    ckpt.cfg.selector_top_k = 4;
+    ckpt.cfg.selector_rank = 4;
+    ckpt.cfg.block_size = 4; // 3 draft slots
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return uint16_t(u >> 16);
+    };
+    std::vector<uint16_t> pred_cb(16 * 4), succ_cb(16 * 4);
+    for (int v = 0; v < 16; ++v) {
+        for (int r = 0; r < 4; ++r) {
+            pred_cb[v * 4 + r] = f32_to_bf16(0.1f * float((v + r) % 7 - 3));
+            succ_cb[v * 4 + r] = f32_to_bf16(0.2f * float((v * 3 + r) % 5 - 2));
+        }
+    }
+    ckpt.sel_pred_codebook = pred_cb.data();
+    ckpt.sel_succ_codebook = succ_cb.data();
+
+    const int n_slots = 3, stride = 4;
+    int32_t cand_ids[n_slots * stride] = {
+        1, 2, 3, 4,
+        5, 6, 7, 8,
+        9, 10, 11, 12
+    };
+    float unary[n_slots * stride] = {
+        1.5f, 1.4f, 0.2f, -0.5f,
+        0.5f, 1.8f, 1.6f, 0.0f,
+        2.1f, 0.9f, 0.4f, -1.0f
+    };
+    float proj_h[n_slots * 4] = {
+        1.0f, -0.5f, 0.25f, 0.75f,
+        -0.4f, 0.9f, 0.3f, -0.2f,
+        0.6f, 0.2f, -0.8f, 0.5f
+    };
+    int32_t draft_g[3] = {}, draft_s[3] = {};
+    float q_probs[3][32] = {};
+    int32_t q_ids[3][32] = {};
+    int q_K[3] = {};
+    float confs[3] = {};
+    std::mt19937_64 rng(12345);
+
+    // Greedy check vs independent brute-force calculation
+    ckpt.select_candidates_cpu(0, n_slots, cand_ids, unary, stride, proj_h, 0.0f, rng, draft_g, q_probs, q_ids, q_K, confs);
+    int32_t ref_prev = 0;
+    for (int e = 0; e < n_slots; ++e) {
+        float best_sc = -1e30f;
+        int32_t best_tok = -1;
+        for (int c = 0; c < 4; ++c) {
+            int32_t tok = cand_ids[e * stride + c];
+            float dot = 0.0f;
+            for (int r = 0; r < 4; ++r) {
+                dot += halo::npu::bf16_to_f32_scalar(pred_cb[ref_prev * 4 + r]) *
+                       proj_h[e * 4 + r] *
+                       halo::npu::bf16_to_f32_scalar(succ_cb[tok * 4 + r]);
+            }
+            float sc = unary[e * stride + c] + dot;
+            if (sc > best_sc) { best_sc = sc; best_tok = tok; }
+        }
+        assert(draft_g[e] == best_tok);
+        assert(q_K[e] == 4);
+        assert(confs[e] > 0.0f && confs[e] <= 1.0f);
+        float psum = 0.0f;
+        for (int c = 0; c < 4; ++c) psum += q_probs[e][c];
+        assert(std::fabs(psum - 1.0f) < 1e-6f);
+        ref_prev = best_tok;
+    }
+
+    // Sampled check: q_probs valid probability simplex, chosen token inside cand_ids, conf == q_probs[chosen]
+    ckpt.select_candidates_cpu(0, n_slots, cand_ids, unary, stride, proj_h, 0.8f, rng, draft_s, q_probs, q_ids, q_K, confs);
+    for (int e = 0; e < n_slots; ++e) {
+        assert(q_K[e] == 4);
+        float psum = 0.0f;
+        bool found = false;
+        for (int c = 0; c < 4; ++c) {
+            assert(q_probs[e][c] >= 0.0f && q_probs[e][c] <= 1.0f);
+            psum += q_probs[e][c];
+            if (q_ids[e][c] == draft_s[e]) {
+                found = true;
+                assert(std::fabs(confs[e] - q_probs[e][c]) < 1e-6f);
+            }
+        }
+        assert(found && std::fabs(psum - 1.0f) < 1e-5f);
+    }
+    fprintf(stderr, "[PASS] test_dflash_config_conv_and_candidate_selector (config JSON, +1 taps, grouped conv, CandidateSelector greedy/sampled)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--child-worker") {
         halo::npu::NpuManager mgr;
@@ -2028,6 +2180,7 @@ int main(int argc, char** argv) {
     test_prometheus_metrics_and_new_endpoints();
     test_lora_safetensors_and_gguf_loader();
     test_qwen3_tts_pipeline_and_speech_api();
-    fprintf(stderr, "ALL 28 NPU + SERVER + OFFLOAD UNIT TESTS PASSED!\n");
+    test_dflash_config_conv_and_candidate_selector();
+    fprintf(stderr, "ALL 29 NPU + SERVER + OFFLOAD + DFLASH2 UNIT TESTS PASSED!\n");
     return 0;
 }

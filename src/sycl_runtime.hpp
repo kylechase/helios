@@ -166,7 +166,7 @@ struct SyclIdx3 {
 // Shared StateSlot & MoETask structs (exact layout match with HIP backend)
 struct StateSlot {
     float* cur;
-    float* snap[6];
+    float* snap[8];
 };
 
 struct MoETask {

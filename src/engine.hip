@@ -10,6 +10,7 @@
 #include "json_schema_constraint.hpp"
 #include "sampling_utils.hpp"
 #include "lora.hpp"
+#include "dflash.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -78,8 +79,8 @@ struct LayerWeights {
 };
 
 struct Qwen4Engine {
-    static constexpr int MAX_VERIFY = 6; // up to 2 slots x 3 tokens (MTP-d2) or 1 slot x 5 tokens (lookup)!
-    static constexpr int MAX_SNAP   = 6; // per-slot snapshot limit!
+    static constexpr int MAX_VERIFY = 8; // up to DFlash2 block_size=8 (1 anchor + 7 drafts) or 2 slots x 4 tokens!
+    static constexpr int MAX_SNAP   = 8; // per-slot snapshot limit!
 
     GGUFFile gguf_main;
     GGUFFile gguf_ple;
@@ -287,6 +288,58 @@ struct Qwen4Engine {
     float  active_lora_scale = 1.0f;
     float* d_lora_tmp = nullptr;
     size_t lora_tmp_cap = 0;
+
+    // Native DFlash2 parallel block-diffusion drafter state
+    struct DFlashLayerGPU {
+        float*    input_ln       = nullptr;
+        float*    post_attn_ln   = nullptr;
+        float*    q_norm         = nullptr;
+        float*    k_norm         = nullptr;
+        float*    attn_conv_base = nullptr; // [2 * taps * H] FP32
+        float*    mlp_conv_base  = nullptr; // [2 * taps * H] FP32
+        uint16_t* attn_conv_proj = nullptr; // [NC * H] BF16 (always exact)
+        uint16_t* mlp_conv_proj  = nullptr; // [NC * H] BF16 (always exact)
+        WeightRef q_proj, k_proj, v_proj, o_proj;
+        WeightRef gate_proj, up_proj, down_proj;
+    };
+    bool dflash_enabled = false;
+    int  dflash_quant_mode = 2; // 0=bf16, 1=q8 (HALO_Q8_0), 2=q4 (HALO_Q4_1 gs=32)
+    float dflash_conf_thresh = 0.45f; // cumulative-prob optimal stopping threshold (0 = always full block_size-1)
+    DFlashCheckpoint dflash_ckpt;
+    std::vector<int> dflash_capture_slot;
+    std::vector<DFlashLayerGPU> dflash_layers;
+    WeightRef d_df_fc_w;
+    float*    d_df_hidden_norm = nullptr;
+    float*    d_df_final_norm  = nullptr;
+    uint16_t* d_df_sel_proj    = nullptr;
+    int32_t*  d_df_cpos        = nullptr;
+    hipGraphExec_t dflash_draft_graph[2] = {nullptr, nullptr};
+    std::vector<uint16_t*> d_df_k_cache[2];
+    std::vector<uint16_t*> d_df_v_cache[2];
+    std::vector<uint16_t*> d_df_cache_k[2];
+    std::vector<uint16_t*> d_df_cache_v[2];
+    int dflash_kv_pos[2]        = {0, 0};
+    int cached_dflash_kv_pos[2] = {0, 0};
+    float*    d_dflash_aux   = nullptr; // [max_batch * num_ctx * H] FP32
+    uint16_t* d_df_x_bf16    = nullptr; // [512 * num_ctx * H] BF16
+    float*    d_df_ctx_proj  = nullptr; // [512 * H] FP32
+    float*    d_df_ctx_h     = nullptr; // [512 * H] FP32
+    float*    d_df_ctx_k     = nullptr; // [512 * KV] FP32
+    float*    d_df_ctx_v     = nullptr; // [512 * KV] FP32
+    float*    d_df_res       = nullptr; // [MAX_VERIFY * H] FP32
+    float*    d_df_h         = nullptr; // [MAX_VERIFY * H] FP32
+    float*    d_df_hconv     = nullptr; // [MAX_VERIFY * H] FP32
+    float*    d_df_coeff     = nullptr; // [MAX_VERIFY * NC] FP32
+    float*    d_df_q         = nullptr; // [MAX_VERIFY * Q] FP32
+    float*    d_df_k         = nullptr; // [MAX_VERIFY * KV] FP32
+    float*    d_df_v         = nullptr; // [MAX_VERIFY * KV] FP32
+    float*    d_df_attn      = nullptr; // [MAX_VERIFY * Q] FP32
+    float*    d_df_o         = nullptr; // [MAX_VERIFY * H] FP32
+    float*    d_df_gate      = nullptr; // [MAX_VERIFY * I] FP32
+    float*    d_df_up        = nullptr; // [MAX_VERIFY * I] FP32
+    float*    d_df_mid       = nullptr; // [MAX_VERIFY * I] FP32
+    float*    d_df_proj_h    = nullptr; // [MAX_VERIFY * R] FP32
+    float*    h_df_proj_h    = nullptr; // pinned [MAX_VERIFY * R] FP32
 
     bool load_lora_adapter(const std::string& path, float scale = 1.0f, const std::string& name = "") {
         LoraAdapter cpu_ad;
@@ -1478,6 +1531,7 @@ struct Qwen4Engine {
         if (sid == 0) { reset_state(); return; }
         s1_cur_pos = 0;
         s1_mtp_kv_len = 0;
+        dflash_kv_pos[1] = 0;
         s1_token_history.clear();
         invalidate_q8();
         s1_state_slots_cur = s1_state_slots_init;
@@ -1496,6 +1550,7 @@ struct Qwen4Engine {
     void reset_state() {
         cur_pos = 0;
         mtp_kv_len = 0;
+        dflash_kv_pos[0] = 0;
         token_history.clear();
         invalidate_q8();
         h_state_slots_cur = h_state_slots_init;
@@ -2476,11 +2531,18 @@ struct Qwen4Engine {
                 xn_preloaded = false;
             }
 
+            int df_cap = dflash_enabled ? dflash_capture_slot[il] : -1;
+            bool need_cur_f32 = (T <= MAX_VERIFY || active_lora_idx >= 0 || df_cap >= 0);
             if (xn_preloaded) {
-                hc_mix_from_xn(L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, T, /*write_f32=*/(T <= MAX_VERIFY || active_lora_idx >= 0));
+                hc_mix_from_xn(L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, T, /*write_f32=*/need_cur_f32);
                 xn_preloaded = false;
             } else {
-                hc_mix(d_res_hc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, T, /*write_f32=*/(T <= MAX_VERIFY || active_lora_idx >= 0));
+                hc_mix(d_res_hc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, T, /*write_f32=*/need_cur_f32);
+            }
+            if (df_cap >= 0 && d_dflash_aux) {
+                int n_cap = int(dflash_ckpt.cfg.target_layer_ids.size());
+                k_dflash_capture_aux<<<dim3(n_embd / 256, T), 256, 0, stream>>>(
+                    d_cur, d_dflash_aux, T, n_embd, n_cap, df_cap);
             }
             prof_hc += sync_ms(tp);
 
@@ -2789,6 +2851,7 @@ struct Qwen4Engine {
                 HIP_CHECK(hipGraphDestroy(g));
             }
             HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
             last_topk_graphed = true;
         } else {
             last_topk_graphed = false;
@@ -2797,6 +2860,9 @@ struct Qwen4Engine {
 
         if (save_snaps) last_verify_T[sid] = T;
         cpos += T;
+        if (dflash_enabled && !save_snaps) {
+            dflash_append_ctx_kv(pos0, T, sid, 0);
+        }
     }
 
     // True 2-Slot Batched Trunk+Head Forward (shares 100% of HC/GDN-proj/QSA-proj/MoE/LM-head across both slots!)
@@ -2860,6 +2926,11 @@ struct Qwen4Engine {
                     xn_preloaded = false;
                 } else {
                     hc_mix(d_res_hc, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, d_cur, true, T);
+                }
+                if (dflash_enabled && dflash_capture_slot[il] >= 0 && d_dflash_aux) {
+                    int n_cap = int(dflash_ckpt.cfg.target_layer_ids.size());
+                    k_dflash_capture_aux<<<dim3(n_embd / 256, T), 256, 0, stream>>>(
+                        d_cur, d_dflash_aux, T, n_embd, n_cap, dflash_capture_slot[il]);
                 }
 
                 if (L.is_recr) {
@@ -2963,6 +3034,7 @@ struct Qwen4Engine {
                 HIP_CHECK(hipGraphDestroy(g));
             }
             HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
         }
         last_topk_graphed = true;
         last_verify_T[0] = T0;
@@ -3001,6 +3073,376 @@ struct Qwen4Engine {
         k_copy_f32<<<hc_dim / 256, 256, 0, stream>>>(d_res_hc + size_t(res_off + acc_idx) * hc_dim, mh, hc_dim);
         cpos = pos0 + acc_idx + 1;
         hist.resize(cpos);
+        if (dflash_enabled) {
+            dflash_append_ctx_kv(pos0, acc_idx + 1, sid, res_off);
+        }
+    }
+
+    // ========================================================================
+    // Native DFlash2 Drafter Methods (HIP)
+    // ========================================================================
+    void load_dflash(const std::string& dir) {
+        auto t0 = std::chrono::steady_clock::now();
+        dflash_ckpt.open(dir);
+        const auto& cfg = dflash_ckpt.cfg;
+        if (cfg.hidden_size != n_embd) {
+            throw std::runtime_error("DFlash2 hidden_size mismatch with target model");
+        }
+        if (cfg.block_size > MAX_VERIFY) {
+            throw std::runtime_error("DFlash2 block_size exceeds MAX_VERIFY");
+        }
+
+        dflash_capture_slot.assign(n_layer, -1);
+        auto cap_ids = cfg.capture_layer_ids();
+        for (size_t i = 0; i < cap_ids.size(); ++i) {
+            int il = cap_ids[i];
+            if (il < 0 || il >= n_layer) {
+                throw std::runtime_error("DFlash2 capture layer out of range: " + std::to_string(il));
+            }
+            dflash_capture_slot[il] = int(i);
+        }
+
+        auto upload_bf16 = [&](const uint16_t* src, size_t n) -> uint16_t* {
+            uint16_t* p = nullptr;
+            HIP_CHECK(hipMalloc(&p, n * sizeof(uint16_t)));
+            HIP_CHECK(hipMemcpy(p, src, n * sizeof(uint16_t), hipMemcpyHostToDevice));
+            return p;
+        };
+        auto upload_df_linear = [&](const uint16_t* src, int N, int K, const char* name) -> WeightRef {
+            WeightRef w;
+            w.name = name; w.K = K; w.N = N; w.E = 1;
+            uint16_t* d_bf = upload_bf16(src, size_t(N) * K);
+            if (dflash_quant_mode == 0 || (K % 32 != 0)) {
+                w.ptr = reinterpret_cast<const uint8_t*>(d_bf);
+                w.type = GGML_BF16;
+                w.row_bytes = size_t(K) * 2;
+                w.exp_stride = w.row_bytes * size_t(N);
+                return w;
+            }
+            uint32_t dt = (dflash_quant_mode == 1) ? GGML_HALO_Q8_0 : GGML_HALO_Q4_1;
+            size_t rb = ggml_row_bytes(dt, K);
+            uint8_t* dst = nullptr;
+            HIP_CHECK(hipMalloc(&dst, rb * size_t(N)));
+            if (dt == GGML_HALO_Q8_0) {
+                k_repack_bf16_to_halo_q8_0<<<(N + 3) / 4, 128, 0, stream>>>(d_bf, dst, rb, K, N);
+            } else {
+                k_repack_to_halo_q4<true><<<(N + 3) / 4, 128, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(d_bf), GGML_BF16, size_t(K) * 2, dst, rb, K, N);
+            }
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipFree(d_bf));
+            w.ptr = dst; w.type = dt; w.row_bytes = rb; w.exp_stride = rb * size_t(N);
+            return w;
+        };
+        auto upload_f32_from_bf16 = [&](const uint16_t* src, size_t n) -> float* {
+            auto v = DFlashCheckpoint::bf16_to_f32_vec(src, n);
+            float* p = nullptr;
+            HIP_CHECK(hipMalloc(&p, n * sizeof(float)));
+            HIP_CHECK(hipMemcpy(p, v.data(), n * sizeof(float), hipMemcpyHostToDevice));
+            return p;
+        };
+        auto alloc_f_df = [&](size_t n) -> float* {
+            float* p = nullptr;
+            HIP_CHECK(hipMalloc(&p, n * sizeof(float)));
+            return p;
+        };
+
+        const size_t H   = cfg.hidden_size;
+        const size_t I   = cfg.intermediate_size;
+        const size_t Q   = size_t(cfg.num_attention_heads) * cfg.head_dim;
+        const size_t KV  = size_t(cfg.num_key_value_heads) * cfg.head_dim;
+        const size_t HD  = cfg.head_dim;
+        const size_t T   = cfg.conv_kernel_size;
+        const size_t G   = cfg.conv_num_groups();
+        const size_t NC  = 2 * T * G;
+        const size_t R   = cfg.selector_rank;
+        const size_t CF  = size_t(cfg.num_context_features()) * H;
+        const size_t SWA = cfg.sliding_window;
+
+        d_df_fc_w        = upload_df_linear(dflash_ckpt.fc_weight, int(H), int(CF), "dflash.fc");
+        d_df_hidden_norm = upload_f32_from_bf16(dflash_ckpt.hidden_norm, H);
+        d_df_final_norm  = upload_f32_from_bf16(dflash_ckpt.final_norm, H);
+        d_df_sel_proj    = upload_bf16(dflash_ckpt.sel_hidden_proj, R * H);
+        HIP_CHECK(hipMalloc(&d_df_cpos, sizeof(int32_t)));
+
+        dflash_layers.resize(cfg.num_hidden_layers);
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& H_L = dflash_ckpt.layers[l];
+            auto& G_L = dflash_layers[l];
+            G_L.input_ln       = upload_f32_from_bf16(H_L.input_layernorm, H);
+            G_L.post_attn_ln   = upload_f32_from_bf16(H_L.post_attn_layernorm, H);
+            G_L.q_norm         = upload_f32_from_bf16(H_L.q_norm, HD);
+            G_L.k_norm         = upload_f32_from_bf16(H_L.k_norm, HD);
+            G_L.attn_conv_base = upload_f32_from_bf16(H_L.attn_conv_base, 2 * T * H);
+            G_L.mlp_conv_base  = upload_f32_from_bf16(H_L.mlp_conv_base, 2 * T * H);
+            G_L.attn_conv_proj = upload_bf16(H_L.attn_conv_proj, NC * H);
+            G_L.mlp_conv_proj  = upload_bf16(H_L.mlp_conv_proj, NC * H);
+            G_L.q_proj         = upload_df_linear(H_L.q_proj,    int(Q),  int(H), "dflash.q");
+            G_L.k_proj         = upload_df_linear(H_L.k_proj,    int(KV), int(H), "dflash.k");
+            G_L.v_proj         = upload_df_linear(H_L.v_proj,    int(KV), int(H), "dflash.v");
+            G_L.o_proj         = upload_df_linear(H_L.o_proj,    int(H),  int(Q), "dflash.o");
+            G_L.gate_proj      = upload_df_linear(H_L.gate_proj, int(I),  int(H), "dflash.gate");
+            G_L.up_proj        = upload_df_linear(H_L.up_proj,   int(I),  int(H), "dflash.up");
+            G_L.down_proj      = upload_df_linear(H_L.down_proj, int(H),  int(I), "dflash.down");
+        }
+
+        int n_slots_alloc = has_slot1 ? 2 : 1;
+        for (int sid = 0; sid < n_slots_alloc; ++sid) {
+            d_df_k_cache[sid].resize(cfg.num_hidden_layers);
+            d_df_v_cache[sid].resize(cfg.num_hidden_layers);
+            d_df_cache_k[sid].resize(cfg.num_hidden_layers);
+            d_df_cache_v[sid].resize(cfg.num_hidden_layers);
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                HIP_CHECK(hipMalloc(&d_df_k_cache[sid][l], SWA * KV * sizeof(uint16_t)));
+                HIP_CHECK(hipMalloc(&d_df_v_cache[sid][l], SWA * KV * sizeof(uint16_t)));
+                HIP_CHECK(hipMalloc(&d_df_cache_k[sid][l], SWA * KV * sizeof(uint16_t)));
+                HIP_CHECK(hipMalloc(&d_df_cache_v[sid][l], SWA * KV * sizeof(uint16_t)));
+            }
+            dflash_kv_pos[sid] = 0;
+            cached_dflash_kv_pos[sid] = 0;
+        }
+
+        d_dflash_aux  = alloc_f_df(size_t(max_batch) * CF);
+        HIP_CHECK(hipMalloc(&d_df_x_bf16, size_t(512) * CF * sizeof(uint16_t)));
+        d_df_ctx_proj = alloc_f_df(size_t(512) * H);
+        d_df_ctx_h    = alloc_f_df(size_t(512) * H);
+        d_df_ctx_k    = alloc_f_df(size_t(512) * KV);
+        d_df_ctx_v    = alloc_f_df(size_t(512) * KV);
+        d_df_res      = alloc_f_df(size_t(MAX_VERIFY) * H);
+        d_df_h        = alloc_f_df(size_t(MAX_VERIFY) * H);
+        d_df_hconv    = alloc_f_df(size_t(MAX_VERIFY) * H);
+        d_df_coeff    = alloc_f_df(size_t(MAX_VERIFY) * NC);
+        d_df_q        = alloc_f_df(size_t(MAX_VERIFY) * Q);
+        d_df_k        = alloc_f_df(size_t(MAX_VERIFY) * KV);
+        d_df_v        = alloc_f_df(size_t(MAX_VERIFY) * KV);
+        d_df_attn     = alloc_f_df(size_t(MAX_VERIFY) * Q);
+        d_df_o        = alloc_f_df(size_t(MAX_VERIFY) * H);
+        d_df_gate     = alloc_f_df(size_t(MAX_VERIFY) * I);
+        d_df_up       = alloc_f_df(size_t(MAX_VERIFY) * I);
+        d_df_mid      = alloc_f_df(size_t(MAX_VERIFY) * I);
+        d_df_proj_h   = alloc_f_df(size_t(MAX_VERIFY) * R);
+        HIP_CHECK(hipHostMalloc(&h_df_proj_h, size_t(MAX_VERIFY) * R * sizeof(float)));
+
+        dflash_enabled = true;
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const char* qname = (dflash_quant_mode == 0) ? "bf16" : ((dflash_quant_mode == 1) ? "q8" : "q4");
+        fprintf(stderr,
+                "[helios-dflash] Loaded %s (layers=%d, block=%d, swa=%d, taps=%d, quant=%s, sel=r%d/k%d, caps=[",
+                dir.c_str(), cfg.num_hidden_layers, cfg.block_size, cfg.sliding_window,
+                cfg.conv_kernel_size, qname, cfg.selector_rank, cfg.selector_top_k);
+        for (size_t i = 0; i < cap_ids.size(); ++i) fprintf(stderr, "%s%d", i ? "," : "", cap_ids[i]);
+        fprintf(stderr, "]) in %.1f ms\n", ms);
+    }
+
+    void dflash_linear_bf16(const uint16_t* W_bf16, const float* X, float* Y, int N, int K, int T) {
+        if (T <= MAX_VERIFY) {
+            const uint8_t* Wp = reinterpret_cast<const uint8_t*>(W_bf16);
+            size_t rb = size_t(K) * sizeof(uint16_t);
+            auto launch = [&](auto mt_tag) {
+                constexpr int MT = decltype(mt_tag)::value;
+                if (N <= 512) {
+                    k_gemv_ksplit_mt<MT><<<N, 256, 0, stream>>>(Wp, GGML_BF16, rb, X, nullptr, Y, K, N, T, 1.0f);
+                } else {
+                    k_gemv_quant_mt<MT><<<(N + 3) / 4, 128, 0, stream>>>(Wp, GGML_BF16, rb, X, nullptr, Y, K, N, T, 1.0f);
+                }
+            };
+            if (T == 1)      launch(std::integral_constant<int, 1>{});
+            else if (T == 2) launch(std::integral_constant<int, 2>{});
+            else if (T == 3) launch(std::integral_constant<int, 3>{});
+            else if (T == 4) launch(std::integral_constant<int, 4>{});
+            else if (T == 5) launch(std::integral_constant<int, 5>{});
+            else             launch(std::integral_constant<int, MAX_VERIFY>{});
+        } else {
+            // Chunk T in <= 512 slices using native BF16 rocBLAS GEMM -> FP32 output (zero FP16 overflow!)
+            float alpha = 1.0f, beta = 0.0f;
+            for (int t0 = 0; t0 < T; t0 += 512) {
+                int nt = std::min(512, T - t0);
+                size_t nx = size_t(nt) * size_t(K);
+                k_f32_to_bf16<<<(nx + 255) / 256, 256, 0, stream>>>(X + size_t(t0) * K, d_df_x_bf16, nx);
+                ROCBLAS_CHECK(rocblas_gemm_ex(
+                    blas, rocblas_operation_transpose, rocblas_operation_none,
+                    N, nt, K, &alpha,
+                    W_bf16,      rocblas_datatype_bf16_r, K,
+                    d_df_x_bf16, rocblas_datatype_bf16_r, K,
+                    &beta,
+                    Y + size_t(t0) * N, rocblas_datatype_f32_r, N,
+                    Y + size_t(t0) * N, rocblas_datatype_f32_r, N,
+                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+            }
+        }
+    }
+
+    void dflash_linear(const WeightRef& W, const float* X, float* Y, int T) {
+        if (W.type == GGML_BF16) {
+            dflash_linear_bf16(reinterpret_cast<const uint16_t*>(W.ptr), X, Y, int(W.N), int(W.K), T);
+        } else {
+            linear(W, X, Y, T, 1.0f);
+        }
+    }
+
+    void dflash_append_ctx_kv(int pos0, int N, int sid = 0, int aux_row_off = 0) {
+        if (!dflash_enabled || N <= 0) return;
+        const auto& cfg = dflash_ckpt.cfg;
+        const int H   = cfg.hidden_size;
+        const int CF  = cfg.num_context_features() * H;
+        const int SWA = cfg.sliding_window;
+
+        // Only the last SWA tokens of [pos0 .. pos0+N-1] survive in the sliding-window ring buffer.
+        int skip = std::max(0, N - SWA);
+        int eff_pos0 = pos0 + skip;
+        int eff_N    = N - skip;
+        int eff_off  = aux_row_off + skip;
+
+        // Chunk <= 256 so d_x_fp16 (8192*B) & W4A8 q8_tile (<=32MB) always have generous headroom even at K=10240.
+        for (int off = 0; off < eff_N; off += 256) {
+            int nt = std::min(256, eff_N - off);
+            const float* aux_ptr = d_dflash_aux + size_t(eff_off + off) * CF;
+            invalidate_q8();
+            dflash_linear(d_df_fc_w, aux_ptr, d_df_ctx_proj, nt);
+            k_dflash_rmsnorm_f32<<<nt, 256, 0, stream>>>(d_df_ctx_proj, d_df_hidden_norm, d_df_ctx_h, nt, H, cfg.rms_norm_eps);
+            invalidate_q8();
+            for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+                const auto& L = dflash_layers[l];
+                dflash_linear(L.k_proj, d_df_ctx_h, d_df_ctx_k, nt);
+                dflash_linear(L.v_proj, d_df_ctx_h, d_df_ctx_v, nt);
+                k_dflash_ctx_kv_store<<<dim3(cfg.num_key_value_heads, nt), cfg.head_dim / 2, 0, stream>>>(
+                    d_df_ctx_k, d_df_ctx_v, L.k_norm,
+                    d_df_k_cache[sid][l], d_df_v_cache[sid][l],
+                    eff_pos0 + off, nt, cfg.num_key_value_heads, cfg.head_dim, SWA,
+                    cfg.rms_norm_eps, double(cfg.rope_theta));
+            }
+        }
+        if (pos0 == dflash_kv_pos[sid]) {
+            dflash_kv_pos[sid] = pos0 + N;
+        }
+        invalidate_q8();
+    }
+
+    void enqueue_dflash_draft_body(int sid) {
+        const auto& cfg = dflash_ckpt.cfg;
+        const int B    = cfg.block_size;
+        const int n_pr = B - 1;
+        const int H    = cfg.hidden_size;
+        const int I    = cfg.intermediate_size;
+        const int n_qh = cfg.num_attention_heads;
+        const int n_kv = cfg.num_key_value_heads;
+        const int hd   = cfg.head_dim;
+        const int taps = cfg.conv_kernel_size;
+        const int G    = cfg.conv_num_groups();
+        const int NC   = 2 * taps * G;
+        const int R    = cfg.selector_rank;
+        const int SWA  = cfg.sliding_window;
+
+        k_dflash_rmsnorm_f32<<<B, 256, 0, stream>>>(d_df_res, dflash_layers[0].input_ln, d_df_h, B, H, cfg.rms_norm_eps);
+
+        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+            const auto& L = dflash_layers[l];
+            // Attention sublayer (conv_proj stays exact BF16; q/k/v/o use repacked WeightRef!)
+            dflash_linear_bf16(L.attn_conv_proj, d_df_h, d_df_coeff, NC, H, B);
+            k_dflash_conv_prepare<<<dim3((H + 255) / 256, B), 256, 0, stream>>>(
+                d_df_coeff, d_df_h, L.attn_conv_base, d_df_hconv, B, H, taps, G);
+            invalidate_q8();
+            dflash_linear(L.q_proj, d_df_hconv, d_df_q, B);
+            dflash_linear(L.k_proj, d_df_hconv, d_df_k, B);
+            dflash_linear(L.v_proj, d_df_hconv, d_df_v, B);
+            k_dflash_block_qk_norm_rope<<<dim3(n_qh + n_kv, B), hd / 2, 0, stream>>>(
+                d_df_q, d_df_k, L.q_norm, L.k_norm, d_df_cpos, B, n_qh, n_kv, hd, cfg.rms_norm_eps, double(cfg.rope_theta));
+            k_dflash_attn_causal_swa<<<dim3(n_qh, B), 128, 0, stream>>>(
+                d_df_q, d_df_k_cache[sid][l], d_df_v_cache[sid][l], d_df_k, d_df_v, d_df_attn,
+                d_df_cpos, B, n_qh, n_kv, SWA);
+            invalidate_q8();
+            dflash_linear(L.o_proj, d_df_attn, d_df_o, B);
+            k_dflash_conv_finish_add_rmsnorm<<<B, 256, 0, stream>>>(
+                d_df_o, d_df_coeff, L.attn_conv_base + size_t(taps) * H,
+                d_df_res, L.post_attn_ln, d_df_h, d_df_res, B, H, taps, G, cfg.rms_norm_eps);
+
+            // MLP sublayer
+            dflash_linear_bf16(L.mlp_conv_proj, d_df_h, d_df_coeff, NC, H, B);
+            k_dflash_conv_prepare<<<dim3((H + 255) / 256, B), 256, 0, stream>>>(
+                d_df_coeff, d_df_h, L.mlp_conv_base, d_df_hconv, B, H, taps, G);
+            invalidate_q8();
+            dflash_linear(L.gate_proj, d_df_hconv, d_df_gate, B);
+            dflash_linear(L.up_proj,   d_df_hconv, d_df_up,   B);
+            k_dflash_swiglu<<<(B * I + 255) / 256, 256, 0, stream>>>(d_df_gate, d_df_up, d_df_mid, B * I);
+            invalidate_q8();
+            dflash_linear(L.down_proj, d_df_mid, d_df_o, B);
+            const float* next_nw = (l + 1 < cfg.num_hidden_layers) ? dflash_layers[l + 1].input_ln : d_df_final_norm;
+            k_dflash_conv_finish_add_rmsnorm<<<B, 256, 0, stream>>>(
+                d_df_o, d_df_coeff, L.mlp_conv_base + size_t(taps) * H,
+                d_df_res, next_nw, d_df_h, d_df_res, B, H, taps, G, cfg.rms_norm_eps);
+        }
+
+        // Target LM head + top-32 + selector hidden_projection on slots 1..B-1
+        const float* pred_h = d_df_h + H;
+        invalidate_q8();
+        linear(lm_head, pred_h, d_logits, n_pr, 1.0f);
+        k_topk32_stage1<<<dim3(32, n_pr), 256, 0, stream>>>(d_logits, n_vocab, d_topk_tmp_val, d_topk_tmp_idx);
+        k_topk32_stage2<<<n_pr, 256, 0, stream>>>(d_topk_tmp_val, d_topk_tmp_idx, d_topk_val, d_topk_idx);
+        dflash_linear_bf16(d_df_sel_proj, pred_h, d_df_proj_h, R, H, n_pr);
+        invalidate_q8();
+    }
+
+    int dflash_draft_block(
+        int32_t anchor_tok, int max_draft, float temperature, std::mt19937_64& rng, int sid,
+        int32_t* draft_out, float q_probs_out[][32], int32_t q_ids_out[][32], int q_K_out[])
+    {
+        const auto& cfg = dflash_ckpt.cfg;
+        const int B    = cfg.block_size;
+        const int n_pr = B - 1;
+        const int H    = cfg.hidden_size;
+        const int R    = cfg.selector_rank;
+        const int cpos = (sid == 0) ? cur_pos : s1_cur_pos;
+
+        int32_t block_ids[MAX_VERIFY];
+        block_ids[0] = anchor_tok;
+        for (int i = 1; i < B; ++i) block_ids[i] = cfg.mask_token_id;
+
+        if (ev_tok_pending) { HIP_CHECK(hipEventSynchronize(ev_tok_copied)); ev_tok_pending = false; }
+        prepare_tok_host(block_ids, B, 0);
+        HIP_CHECK(hipMemcpyAsync(d_df_res, h_tok_emb, size_t(B) * H * sizeof(float), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipEventRecord(ev_tok_copied, stream));
+        ev_tok_pending = true;
+        HIP_CHECK(hipMemcpyAsync(d_df_cpos, &cpos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+
+        hipGraphExec_t& gx = dflash_draft_graph[sid];
+        if (!gx) {
+            HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            enqueue_dflash_draft_body(sid);
+            hipGraph_t g = nullptr;
+            HIP_CHECK(hipStreamEndCapture(stream, &g));
+            HIP_CHECK(hipGraphInstantiate(&gx, g, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphDestroy(g));
+        }
+        HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
+
+        HIP_CHECK(hipMemcpyAsync(h_topk_val,  d_topk_val,  size_t(n_pr) * 32 * sizeof(float),   hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipMemcpyAsync(h_topk_idx,  d_topk_idx,  size_t(n_pr) * 32 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipMemcpyAsync(h_df_proj_h, d_df_proj_h, size_t(n_pr) * R  * sizeof(float),   hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+
+        int32_t full_draft[MAX_VERIFY];
+        float confs[MAX_VERIFY] = {};
+        dflash_ckpt.select_candidates_cpu(
+            anchor_tok, n_pr, h_topk_idx, h_topk_val, 32, h_df_proj_h,
+            temperature, rng, full_draft, q_probs_out, q_ids_out, q_K_out, confs);
+
+        int n_ret = std::min(max_draft, n_pr);
+        if (dflash_conf_thresh > 0.0f && n_ret > 1) {
+            // Exact cumulative-probability optimal stopping: only pay marginal target MoE verify cost
+            // for slot e when E[reach slot e] = prod_{i=0..e} conf[i] >= dflash_conf_thresh!
+            float cum_p = 1.0f;
+            int cut = 1; // always verify at least 1 draft when n_ret >= 1
+            for (int e = 0; e < n_ret; ++e) {
+                cum_p *= confs[e];
+                if (e == 0) { cut = 1; continue; }
+                if (cum_p >= dflash_conf_thresh) cut = e + 1;
+                else break;
+            }
+            n_ret = cut;
+        }
+        for (int i = 0; i < n_ret; ++i) draft_out[i] = full_draft[i];
+        return n_ret;
     }
 
     // Fast attention-K/V-only catch-up for blk.40 from device pointers (zero host copy!)
@@ -3035,6 +3477,7 @@ struct Qwen4Engine {
             HIP_CHECK(hipGraphDestroy(g));
         }
         HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
     }
 
     // Batched attention-K/V-only catch-up for blk.40 during prompt prefill (skips Q/attn/wo/MoE/lm_head!)
@@ -3422,6 +3865,52 @@ struct Qwen4Engine {
         return st;
     }
 
+    SpecStats generate_dflash(int32_t first_tok, int n_tokens, std::vector<int32_t>& out_toks) {
+        SpecStats st{};
+        out_toks.clear();
+        out_toks.push_back(first_tok);
+        int32_t cur_tok = first_tok;
+        std::mt19937_64 dummy_rng(0);
+        auto t0 = std::chrono::steady_clock::now();
+
+        while (int(out_toks.size()) < n_tokens) {
+            int32_t batch[MAX_VERIFY];
+            batch[0] = cur_tok;
+            int d_lim = std::min(dflash_ckpt.cfg.num_predict(), n_tokens - int(out_toks.size()) - 1);
+            int n_draft = 0;
+            if (d_lim > 0 && dflash_kv_pos[0] == cur_pos) {
+                n_draft = dflash_draft_block(cur_tok, d_lim, 0.0f, dummy_rng, 0, batch + 1, nullptr, nullptr, nullptr);
+            }
+
+            int pos0 = cur_pos;
+            int T = 1 + n_draft;
+            forward_chunk(batch, T, true, true);
+            k_argmax_batch<<<T, 256, 0, stream>>>(d_logits, n_vocab, d_argmax_i);
+            HIP_CHECK(hipMemcpyAsync(h_argmax_i, d_argmax_i, T * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+
+            int acc = 0;
+            while (acc < n_draft && h_argmax_i[acc] == batch[1 + acc]) {
+                out_toks.push_back(batch[1 + acc]);
+                acc++;
+            }
+            int32_t bonus_tok = h_argmax_i[acc];
+            commit_snapshot(pos0, acc);
+
+            st.verify_steps++;
+            st.total_drafted  += n_draft;
+            st.total_accepted += acc;
+
+            if (int(out_toks.size()) < n_tokens) {
+                out_toks.push_back(bonus_tok);
+                cur_tok = bonus_tok;
+            }
+        }
+        st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        st.tokens_generated = int(out_toks.size()) - 1;
+        return st;
+    }
+
     // Save / restore prompt prefix cache for slot 0 or slot 1 (PLE + 30 GDN states; QSA KV/idx caches remain intact!)
     void save_prefix_cache(int sid = 0) {
         if (sid < 0 || sid > 1 || !d_cache_mtp_h[sid]) return;
@@ -3437,6 +3926,14 @@ struct Qwen4Engine {
                 int gi = gdn_slot_idx[il];
                 HIP_CHECK(hipMemcpyAsync(d_cache_gdn_conv[sid][il], slots_cur[1 + gi].cur, 3 * 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream));
                 HIP_CHECK(hipMemcpyAsync(d_cache_gdn_ssm[sid][il],  slots_cur[31 + gi].cur, 128 * 128 * 32 * sizeof(float), hipMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (dflash_enabled && !d_df_cache_k[sid].empty()) {
+            cached_dflash_kv_pos[sid] = dflash_kv_pos[sid];
+            size_t kv_bytes = size_t(dflash_ckpt.cfg.sliding_window) * dflash_ckpt.cfg.num_key_value_heads * dflash_ckpt.cfg.head_dim * sizeof(uint16_t);
+            for (int l = 0; l < dflash_ckpt.cfg.num_hidden_layers; ++l) {
+                HIP_CHECK(hipMemcpyAsync(d_df_cache_k[sid][l], d_df_k_cache[sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_df_cache_v[sid][l], d_df_v_cache[sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
             }
         }
     }
@@ -3473,6 +3970,14 @@ struct Qwen4Engine {
                     HIP_CHECK(hipMemcpyAsync(s1_gdn_conv_states[il], d_cache_gdn_conv[1][il], 3 * 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream));
                     HIP_CHECK(hipMemcpyAsync(s1_gdn_ssm_states[il],  d_cache_gdn_ssm[1][il],  128 * 128 * 32 * sizeof(float), hipMemcpyDeviceToDevice, stream));
                 }
+            }
+        }
+        if (dflash_enabled && !d_df_cache_k[sid].empty()) {
+            dflash_kv_pos[sid] = cached_dflash_kv_pos[sid];
+            size_t kv_bytes = size_t(dflash_ckpt.cfg.sliding_window) * dflash_ckpt.cfg.num_key_value_heads * dflash_ckpt.cfg.head_dim * sizeof(uint16_t);
+            for (int l = 0; l < dflash_ckpt.cfg.num_hidden_layers; ++l) {
+                HIP_CHECK(hipMemcpyAsync(d_df_k_cache[sid][l], d_df_cache_k[sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_df_v_cache[sid][l], d_df_cache_v[sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
             }
         }
     }
@@ -3586,6 +4091,7 @@ struct Qwen4Engine {
                               const uint8_t* data, size_t size) {
         if (sid < 0 || sid > 1 || !data || size == 0) return false;
         invalidate_q8();
+        dflash_kv_pos[sid] = -1; // disk/RAM snapshot doesn't store DFlash2 KV; cleanly fall back to MTP for this request
         const uint32_t n_tok = uint32_t(tokens.size());
         if (sid == 0) {
             cur_pos = int(n_tok);
@@ -3769,6 +4275,7 @@ struct Qwen4Engine {
             HIP_CHECK(hipGraphDestroy(g));
         }
         HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
         last_topk_graphed = true;
     }
 
@@ -3871,6 +4378,7 @@ struct Qwen4Engine {
             HIP_CHECK(hipGraphDestroy(g));
         }
         HIP_CHECK(hipGraphLaunch(gx, stream));
+        invalidate_q8();
         HIP_CHECK(hipMemcpyAsync(h_topk_val,   d_topk_val,   size_t(K) * 32 * sizeof(float),   hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipMemcpyAsync(h_topk_idx,   d_topk_idx,   size_t(K) * 32 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipMemcpyAsync(h_mtp_picked, d_mtp_picked, size_t(K) * sizeof(int32_t),      hipMemcpyDeviceToHost, stream));
@@ -4909,17 +5417,29 @@ struct ServerScheduler {
         int saved_mtp = mlen;
         int n_draft = 0;
         bool from_lookup = false;
+        bool from_dflash = false;
         int suffix_catchup_from = -1;
         size_t matched_start = ResumePromptLookup::kNoResume;
 
         const auto& hist = (sid == 0) ? eng.token_history : eng.s1_token_history;
         const bool is_greedy = (s.job->req.temperature <= 0.0f);
+        const int cur_slot_pos = (sid == 0) ? eng.cur_pos : eng.s1_cur_pos;
+
+        // 0. Native DFlash2 parallel block-diffusion drafter (7 drafts in 1 parallel pass!)
+        if (eng.dflash_enabled && eng.dflash_kv_pos[sid] == cur_slot_pos && rem >= 2 && !s.constraint_enabled()) {
+            float td = (s.job->req.temperature > 0.0f) ? (s.job->req.temperature * eng.draft_temp_scale) : 0.0f;
+            int max_d = std::min(eng.dflash_ckpt.cfg.num_predict(), rem - 1);
+            n_draft = eng.dflash_draft_block(s.cur_tok, max_d, td, s.rng, sid, batch + 1, q_probs, q_ids, q_K);
+            from_dflash = (n_draft > 0);
+        }
 
         // 1. Zero-GPU-cost O(1) 3-gram history lookup with resume window (greedy + long-match sampled!)
-        int lk = (!s.constraint_enabled())
+        int lk = (!from_dflash && !s.constraint_enabled())
                ? s.lookup.propose(hist, s.cur_tok, is_greedy, std::min(4, rem - 1), batch + 1, matched_start)
                : 0;
-        if (lk >= 2) {
+        if (from_dflash) {
+            // already proposed by DFlash2
+        } else if (lk >= 2) {
             from_lookup = true;
             n_draft = lk;
             for (int d = 0; d < n_draft; ++d) {
@@ -5021,7 +5541,9 @@ struct ServerScheduler {
 
         s.st.draft_n += n_draft;
         s.st.draft_accepted += acc;
-        if (from_lookup) {
+        if (from_dflash) {
+            // DFlash2 context KV is updated inside commit_snapshot; keep MTP KV len aligned only if needed
+        } else if (from_lookup) {
             s.lookup.observe(matched_start, n_draft, acc);
             for (int c = 0; c <= acc; ++c) {
                 eng.mtp_kv_catchup_graphed(c, saved_mtp + c, sid, c == 0);
@@ -5040,7 +5562,7 @@ struct ServerScheduler {
         eng.commit_snapshot(pos0, acc, sid, 0);
         auto ts4 = std::chrono::steady_clock::now();
         double step_ms = std::chrono::duration<double, std::milli>(ts4 - ts0).count();
-        if (!eng.last_step_captured_graph && !from_lookup && suffix_catchup_from < 0 && n_draft >= 0 && n_draft <= DraftCostModel::kMaxSingleDepth) {
+        if (!eng.last_step_captured_graph && !from_dflash && !from_lookup && suffix_catchup_from < 0 && n_draft >= 0 && n_draft <= DraftCostModel::kMaxSingleDepth) {
             draft_cost_model.observe_step(false, n_draft, float(step_ms));
         }
         s.n_steps++; s.n_t_sum += T;
@@ -5424,6 +5946,10 @@ int main(int argc, char** argv) {
     bool npu_phase2_verify = false;
     std::string mirage_weights_path;
     if (const char* env_mw = getenv_helios("HELIOS_MIRAGE_WEIGHTS", "HALO_MIRAGE_WEIGHTS")) mirage_weights_path = env_mw;
+    std::string dflash_dir;
+    if (const char* env_df = getenv_helios("HELIOS_DFLASH_DIR", "HALO_DFLASH_DIR")) dflash_dir = env_df;
+    int dflash_quant_opt = 2; // default: q4 (HALO_Q4_1 gs=32) for ~4x faster draft!
+    float dflash_conf_opt = 0.45f;
     std::string mirage_describe_img;
     std::string mirage_bench_img;
     bool mirage_masks_opt = true;
@@ -5434,6 +5960,14 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) main_gguf = argv[++i];
         else if (a == "--ple" && i + 1 < argc) ple_gguf = argv[++i];
         else if (a == "--mmproj" && i + 1 < argc) mmproj_gguf = argv[++i];
+        else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+        else if (a == "--dflash-quant" && i + 1 < argc) {
+            std::string q = argv[++i];
+            if (q == "bf16" || q == "f16") dflash_quant_opt = 0;
+            else if (q == "q8" || q == "q8_0") dflash_quant_opt = 1;
+            else dflash_quant_opt = 2;
+        }
+        else if (a == "--dflash-conf" && i + 1 < argc) dflash_conf_opt = std::atof(argv[++i]);
         else if (a == "--bench") do_bench = true;
         else if (a == "--microprof") { do_microprof = true; do_verify = false; }
         else if (a == "--decode-bench") do_decode_bench = true;
@@ -5801,6 +6335,11 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--moe-q8") eng.use_moe_q8 = (std::atoi(argv[i + 1]) != 0);
     }
     eng.load(main_gguf, ple_gguf, max_ctx_len, 4096, (do_serve || do_microprof) ? 2 : 1, dense_q4_mode, dense_mask, draft_vocab_n, moe_q4_mode, lm_q4_mode);
+    if (!dflash_dir.empty() && dflash_dir != "none") {
+        eng.dflash_quant_mode = dflash_quant_opt;
+        eng.dflash_conf_thresh = dflash_conf_opt;
+        eng.load_dflash(dflash_dir);
+    }
     for (const auto& ls : lora_specs) {
         eng.load_lora_adapter(ls.path, ls.scale, ls.name);
     }
@@ -5952,6 +6491,31 @@ int main(int argc, char** argv) {
                 st_dual.lookup_accepted, st_dual.lookup_drafted,
                 match_dual ? "EXACT" : "DIFF");
 
+        if (eng.dflash_enabled) {
+            eng.reset_state();
+            eng.forward_chunk(prompt.data(), int(prompt.size()), true);
+            tok0 = eng.sample_greedy();
+            std::vector<int32_t> gen_df;
+            auto st_df = eng.generate_dflash(tok0, 32, gen_df);
+            bool match_df = (gen_df == gen_serial);
+            fprintf(stderr, "[verify DFlash2] 31 tok in %.3fs -> %.2f tok/s (accept %d/%d = %.1f%%, %.2f tok/step, parity=%s)\n",
+                    st_df.seconds, st_df.tokens_generated / st_df.seconds,
+                    st_df.total_accepted, st_df.total_drafted,
+                    st_df.total_drafted ? 100.0 * st_df.total_accepted / st_df.total_drafted : 0.0,
+                    double(st_df.tokens_generated) / std::max(1, st_df.verify_steps),
+                    match_df ? "EXACT" : "DIFF");
+            if (!match_df) {
+                for (size_t i = 0; i < gen_serial.size(); ++i) {
+                    if (gen_serial[i] != gen_df[i]) {
+                        fprintf(stderr, "  first diff at %zu: ser=%d ('%s') dflash=%d ('%s')\n",
+                                i, gen_serial[i], eng.tokenizer.decode_token(gen_serial[i]).c_str(),
+                                gen_df[i], eng.tokenizer.decode_token(gen_df[i]).c_str());
+                        break;
+                    }
+                }
+            }
+        }
+
         // 4. Verify T=64 prefill path (Chunkwise WY GDN + Dense QSA + Batched MoE + FP16 HC) vs 64x(T=1) serial!
         std::vector<int32_t> p64(64);
         for (int i = 0; i < 64; ++i) p64[i] = (i < 5) ? prompt[i] : gen_serial[(i - 5) % gen_serial.size()];
@@ -6014,6 +6578,22 @@ int main(int argc, char** argv) {
                     st.lookup_accepted, st.lookup_drafted,
                     double(st.tokens_generated) / st.verify_steps);
         }
+        if (eng.dflash_enabled) {
+            // Warmup HIP graph for T=8 once before timing
+            eng.reset_state();
+            eng.forward_chunk(p.data(), int(p.size()), true);
+            tok = eng.sample_greedy();
+            eng.generate_dflash(tok, 17, out_spec);
+
+            eng.reset_state();
+            eng.forward_chunk(p.data(), int(p.size()), true);
+            tok = eng.sample_greedy();
+            auto st = eng.generate_dflash(tok, 129, out_spec);
+            fprintf(stderr, "[bench] tg128 DFlash2: %.2f tok/s (accept %d/%d = %.1f%%, %.2f tok/step)\n",
+                    st.tokens_generated / st.seconds, st.total_accepted, st.total_drafted,
+                    st.total_drafted ? 100.0 * st.total_accepted / st.total_drafted : 0.0,
+                    double(st.tokens_generated) / std::max(1, st.verify_steps));
+        }
     }
     if (do_microprof) {
         std::vector<int32_t> p(2048);
@@ -6026,7 +6606,7 @@ int main(int argc, char** argv) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
             fprintf(stderr, "[microprof] %-24s: %6.2f ms\n", name, ms);
         };
-        int32_t b[6] = {11751, 3750, 369, 314, 760, 6511};
+        int32_t b[8] = {11751, 3750, 369, 314, 760, 6511, 264, 1259};
         eng.reset_state(); eng.forward_chunk(b, 5, true); HIP_CHECK(hipStreamSynchronize(eng.stream));
         time_it("mtp_graph (1 draft)",    30, [&]() { eng.mtp_draft_logits_slot(11751, 0); eng.mtp_kv_len = 5; });
         time_it("catchup_graph (1 slot)", 30, [&]() { eng.mtp_kv_catchup_graphed(1, 5, 0, false); });
@@ -6035,6 +6615,16 @@ int main(int argc, char** argv) {
         time_it("decode_graph T=3 snap",  20, [&]() { eng.cur_pos = 10; eng.token_history.resize(10); eng.forward_chunk(b, 3, true, true, 0); });
         time_it("decode_graph T=4 snap",  20, [&]() { eng.cur_pos = 10; eng.token_history.resize(10); eng.forward_chunk(b, 4, true, true, 0); });
         time_it("decode_graph T=5 snap",  20, [&]() { eng.cur_pos = 10; eng.token_history.resize(10); eng.forward_chunk(b, 5, true, true, 0); });
+        time_it("decode_graph T=8 snap",  20, [&]() { eng.cur_pos = 10; eng.token_history.resize(10); eng.forward_chunk(b, 8, true, true, 0); });
+        if (eng.dflash_enabled) {
+            std::mt19937_64 mrng(0);
+            int32_t df_out[8];
+            eng.reset_state(); eng.forward_chunk(b, 8, true); HIP_CHECK(hipStreamSynchronize(eng.stream));
+            time_it("dflash_draft_block (7)", 20, [&]() { eng.dflash_draft_block(11751, 7, 0.0f, mrng, 0, df_out, nullptr, nullptr, nullptr); });
+            time_it("dflash_ctx_kv (T=5)",    20, [&]() { eng.dflash_kv_pos[0] = 8; eng.dflash_append_ctx_kv(8, 5, 0, 0); });
+            time_it("dflash_lm_head (T=7)",   20, [&]() { eng.invalidate_q8(); eng.linear(eng.lm_head, eng.d_df_h + eng.n_embd, eng.d_logits, 7, 1.0f); });
+            time_it("dflash_ctx_kv (T=2048)",  5, [&]() { eng.dflash_kv_pos[0] = 0; eng.dflash_append_ctx_kv(0, 2048, 0, 0); });
+        }
         if (eng.has_slot1) {
             eng.reset_slot(1); eng.forward_chunk(b, 5, true, false, 1); HIP_CHECK(hipStreamSynchronize(eng.stream));
             time_it("mtp_2slot_graph (2)",   30, [&]() { eng.mtp_draft_2slot_logits(11751, 3750); eng.mtp_kv_len = 5; eng.s1_mtp_kv_len = 5; });
@@ -6086,6 +6676,16 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[bench] tg64 @ 12.3K ctx (DUAL MTP+Lookup): %.2f tok/s (accept %d/%d = %.1f%%)\n",
                 st12.tokens_generated / st12.seconds, st12.total_accepted, st12.total_drafted,
                 st12.total_drafted ? 100.0 * st12.total_accepted / st12.total_drafted : 0.0);
+        if (eng.dflash_enabled) {
+            eng.reset_state();
+            for (int c = 0; c < 6; ++c) eng.forward_chunk(p12k.data() + c * 2048, 2048, c == 5);
+            tok = eng.sample_greedy();
+            auto st12_df = eng.generate_dflash(tok, 65, out_spec);
+            fprintf(stderr, "[bench] tg64 @ 12.3K ctx (DFlash2): %.2f tok/s (accept %d/%d = %.1f%%, %.2f tok/step)\n",
+                    st12_df.tokens_generated / st12_df.seconds, st12_df.total_accepted, st12_df.total_drafted,
+                    st12_df.total_drafted ? 100.0 * st12_df.total_accepted / st12_df.total_drafted : 0.0,
+                    double(st12_df.tokens_generated) / std::max(1, st12_df.verify_steps));
+        }
     }
     return 0;
 }

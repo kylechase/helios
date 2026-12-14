@@ -23,7 +23,7 @@ __device__ __forceinline__ uint32_t wmma_pack_i8x4(float v0, float v1, float v2,
 
 struct StateSlot {
     float* cur;
-    float* snap[6];
+    float* snap[8];
 };
 
 struct MoETask {

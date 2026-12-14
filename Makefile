@@ -8,7 +8,7 @@ XRT_DIR ?= /usr
 
 NPU_HDRS = src/npu/fabric_guard.hpp src/npu/npu_device.hpp src/npu/npu_pool.hpp src/npu/xdna_engine.hpp src/npu/npu_scheduler.hpp src/npu/safetensors.hpp src/npu/model_qwen3.hpp src/npu/model_qwen35.hpp src/npu/model_asr.hpp src/npu/model_tts.hpp src/npu/model_flux2.hpp src/npu/npu_manager.hpp src/npu/npu_supervisor.hpp
 
-OFFLOAD_HDRS = src/io_uring_lite.hpp src/ple_cache.hpp src/moe_cache.hpp src/prefix_disk_cache.hpp src/speculative_policy.hpp src/json_schema_constraint.hpp src/sampling_utils.hpp src/lora.hpp
+OFFLOAD_HDRS = src/io_uring_lite.hpp src/ple_cache.hpp src/moe_cache.hpp src/prefix_disk_cache.hpp src/speculative_policy.hpp src/json_schema_constraint.hpp src/sampling_utils.hpp src/lora.hpp src/dflash.hpp
 
 ifeq ($(BACKEND),sycl)
 AOT_TARGET ?= ptl

@@ -6024,4 +6024,391 @@ __global__ void k_mtp_pick_and_embed(
     }
 }
 
+// ============================================================================
+// Native DFlash2 Parallel Block-Diffusion Drafter Kernels (HIP, exact FP32/BF16)
+// ============================================================================
+
+__device__ __forceinline__ float dflash_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(uint32_t(b) << 16);
+}
+
+__device__ __forceinline__ uint16_t dflash_f32_to_bf16(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+// Capture target layer's [T, H] attention-stage hidden state into dst[t, slot_idx * H + c].
+__global__ void k_dflash_capture_aux(
+    const float* __restrict__ src, float* __restrict__ dst,
+    int T, int H, int n_slots, int slot_idx)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c < H && t < T) {
+        dst[(size_t(t) * n_slots + slot_idx) * H + c] = src[size_t(t) * H + c];
+    }
+}
+
+// Standard RMSNorm (y = x * rsqrt(mean(x^2) + eps) * w), exact FP32. Grid: T, Block: 256.
+__global__ void k_dflash_rmsnorm_f32(
+    const float* __restrict__ x, const float* __restrict__ w,
+    float* __restrict__ y, int T, int H, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tid = threadIdx.x;
+    int wave = tid >> 5, lane = tid & 31;
+    const float* xr = x + size_t(t) * H;
+    float* yr = y + size_t(t) * H;
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    ss = warp_sum32(ss);
+    __shared__ float smem[8];
+    if (lane == 0) smem[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += smem[i];
+        smem[0] = rsqrtf(tot / float(H) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (int i = tid; i < H; i += 256) {
+        yr[i] = xr[i] * inv * w[i];
+    }
+}
+
+// Context KV materialization: per-(token, kv_head) K-RMSNorm + NeoX split-half RoPE + BF16 ring-buffer KV store.
+// Grid: dim3(n_kv_heads, N), Block: 64 (half_dim = head_dim / 2 = 64).
+__global__ void k_dflash_ctx_kv_store(
+    const float* __restrict__ k_in, const float* __restrict__ v_in,
+    const float* __restrict__ k_norm_w,
+    uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
+    int pos0, int N, int n_kv_heads, int head_dim, int swa_window,
+    float eps, double rope_theta)
+{
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int i = threadIdx.x;
+    int half_d = head_dim >> 1;
+    if (h >= n_kv_heads || t >= N || i >= half_d) return;
+
+    int kv_dim = n_kv_heads * head_dim;
+    const float* kr = k_in + size_t(t) * kv_dim + h * head_dim;
+    const float* vr = v_in + size_t(t) * kv_dim + h * head_dim;
+
+    float k0 = kr[i];
+    float k1 = kr[i + half_d];
+    float ss = k0 * k0 + k1 * k1;
+    ss = warp_sum32(ss);
+    __shared__ float smem[4];
+    int wave = i >> 5, lane = i & 31;
+    if (lane == 0) smem[wave] = ss;
+    __syncthreads();
+    int n_waves = (half_d + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < n_waves; ++w) tot += smem[w];
+    float inv = rsqrtf(tot / float(head_dim) + eps);
+
+    k0 = k0 * inv * k_norm_w[i];
+    k1 = k1 * inv * k_norm_w[i + half_d];
+
+    int pos = pos0 + t;
+    double inv_freq = pow(rope_theta, -2.0 * double(i) / double(head_dim));
+    double ang = double(pos) * inv_freq;
+    float c = float(cos(ang));
+    float s = float(sin(ang));
+    float rk0 = k0 * c - k1 * s;
+    float rk1 = k1 * c + k0 * s;
+
+    int slot = pos % swa_window;
+    size_t out_off = (size_t(slot) * n_kv_heads + h) * head_dim;
+    k_cache[out_off + i]          = dflash_f32_to_bf16(rk0);
+    k_cache[out_off + i + half_d] = dflash_f32_to_bf16(rk1);
+    v_cache[out_off + i]          = dflash_f32_to_bf16(vr[i]);
+    v_cache[out_off + i + half_d] = dflash_f32_to_bf16(vr[i + half_d]);
+}
+
+// Draft block in-place QK RMSNorm + NeoX split-half RoPE (FP32, HIP-Graph safe via d_pos0!).
+// Grid: dim3(n_q_heads + n_kv_heads, B), Block: 64.
+__global__ void k_dflash_block_qk_norm_rope(
+    float* __restrict__ q_buf, float* __restrict__ k_buf,
+    const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ d_pos0, int B, int n_q_heads, int n_kv_heads, int head_dim,
+    float eps, double rope_theta)
+{
+    int bh = blockIdx.x;
+    int t  = blockIdx.y;
+    int i  = threadIdx.x;
+    int half_d = head_dim >> 1;
+    if (t >= B || i >= half_d) return;
+
+    bool is_q = (bh < n_q_heads);
+    int h = is_q ? bh : (bh - n_q_heads);
+    if (!is_q && h >= n_kv_heads) return;
+
+    float* row = is_q
+        ? (q_buf + size_t(t) * (n_q_heads * head_dim) + h * head_dim)
+        : (k_buf + size_t(t) * (n_kv_heads * head_dim) + h * head_dim);
+    const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    float x0 = row[i];
+    float x1 = row[i + half_d];
+    float ss = x0 * x0 + x1 * x1;
+    ss = warp_sum32(ss);
+    __shared__ float smem[4];
+    int wave = i >> 5, lane = i & 31;
+    if (lane == 0) smem[wave] = ss;
+    __syncthreads();
+    int n_waves = (half_d + 31) >> 5;
+    float tot = 0.0f;
+    for (int w = 0; w < n_waves; ++w) tot += smem[w];
+    float inv = rsqrtf(tot / float(head_dim) + eps);
+
+    x0 = x0 * inv * nw[i];
+    x1 = x1 * inv * nw[i + half_d];
+
+    int pos = d_pos0[0] + t;
+    double inv_freq = pow(rope_theta, -2.0 * double(i) / double(head_dim));
+    double ang = double(pos) * inv_freq;
+    float c = float(cos(ang));
+    float s = float(sin(ang));
+    row[i]          = x0 * c - x1 * s;
+    row[i + half_d] = x1 * c + x0 * s;
+}
+
+// DFlash2 side-0 grouped dynamic conv prepare:
+//   y[t, c] = sum_{j=0..taps-1, t>=j} (base0[j, c] + coeff[t, j * G + g]) * x[t - j, c]
+// Grid: dim3((H + 255) / 256, B), Block: 256.
+__global__ void k_dflash_conv_prepare(
+    const float* __restrict__ coeff, const float* __restrict__ x,
+    const float* __restrict__ base0, float* __restrict__ y,
+    int B, int H, int taps, int G)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c >= H || t >= B) return;
+    int gs = H / G;
+    int g = c / gs;
+    int nc = 2 * taps * G;
+    float acc = 0.0f;
+    for (int j = 0; j < taps; ++j) {
+        if (t >= j) {
+            float d0 = coeff[size_t(t) * nc + j * G + g];
+            // Round delta to BF16 as in SGLang reference conv_prepare
+            d0 = dflash_bf16_to_f32(dflash_f32_to_bf16(d0));
+            float coef = base0[size_t(j) * H + c] + d0;
+            acc += coef * x[size_t(t - j) * H + c];
+        }
+    }
+    y[size_t(t) * H + c] = dflash_bf16_to_f32(dflash_f32_to_bf16(acc));
+}
+
+// DFlash2 side-1 grouped dynamic conv + residual add + next RMSNorm in one fused launch!
+//   conv_out[t, c] = sum_{j=0..taps-1, t>=j} (base1[j, c] + coeff[t, (taps + j) * G + g]) * x[t - j, c]
+//   res_out[t, c]  = bf16(conv_out[t, c]) + residual[t, c]
+//   y_norm[t, c]   = RMSNorm(res_out[t, c], norm_w[c], eps)
+// Grid: B, Block: 256 (each thread handles H / 256 = 8 channels for H = 2048).
+__global__ void k_dflash_conv_finish_add_rmsnorm(
+    const float* __restrict__ x, const float* __restrict__ coeff,
+    const float* __restrict__ base1, const float* residual,
+    const float* __restrict__ norm_w,
+    float* __restrict__ y_norm, float* res_out,
+    int B, int H, int taps, int G, float eps)
+{
+    int t = blockIdx.x;
+    if (t >= B) return;
+    int tid = threadIdx.x;
+    int wave = tid >> 5, lane = tid & 31;
+    int gs = H / G;
+    int nc = 2 * taps * G;
+
+    float s_reg[16];
+    float ss = 0.0f;
+    int k_idx = 0;
+    for (int c = tid; c < H; c += 256) {
+        int g = c / gs;
+        float acc = 0.0f;
+        for (int j = 0; j < taps; ++j) {
+            if (t >= j) {
+                float d1 = coeff[size_t(t) * nc + (taps + j) * G + g];
+                d1 = dflash_bf16_to_f32(dflash_f32_to_bf16(d1));
+                float coef = base1[size_t(j) * H + c] + d1;
+                acc += coef * x[size_t(t - j) * H + c];
+            }
+        }
+        float conv_bf16 = dflash_bf16_to_f32(dflash_f32_to_bf16(acc));
+        float s = conv_bf16 + residual[size_t(t) * H + c];
+        res_out[size_t(t) * H + c] = s;
+        s_reg[k_idx++] = s;
+        ss += s * s;
+    }
+
+    ss = warp_sum32(ss);
+    __shared__ float smem[8];
+    if (lane == 0) smem[wave] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += smem[i];
+        smem[0] = rsqrtf(tot / float(H) + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+
+    k_idx = 0;
+    for (int c = tid; c < H; c += 256) {
+        y_norm[size_t(t) * H + c] = s_reg[k_idx++] * inv * norm_w[c];
+    }
+}
+
+// DFlash2 Causal Sliding-Window GQA Attention over [ctx KV ring buffer (BF16), draft block KV (FP32)].
+// Specialized for head_dim = 128: 4 waves x 32 lanes (each lane holds 4 contiguous dims -> ZERO barriers inside key loop!).
+// Grid: dim3(n_q_heads, B), Block: 128.
+__global__ void k_dflash_attn_causal_swa(
+    const float* __restrict__ q_buf,       // [B, n_q_heads, 128]
+    const uint16_t* __restrict__ k_cache,  // [swa_window, n_kv_heads, 128] BF16
+    const uint16_t* __restrict__ v_cache,  // [swa_window, n_kv_heads, 128] BF16
+    const float* __restrict__ k_blk,       // [B, n_kv_heads, 128] FP32
+    const float* __restrict__ v_blk,       // [B, n_kv_heads, 128] FP32
+    float* __restrict__ out_buf,           // [B, n_q_heads, 128]
+    const int32_t* __restrict__ d_ctx_len, int B, int n_q_heads, int n_kv_heads, int swa_window)
+{
+    int qh = blockIdx.x;
+    int t  = blockIdx.y;
+    if (qh >= n_q_heads || t >= B) return;
+
+    int ctx_len = d_ctx_len[0];
+
+    int kvh = qh / (n_q_heads / n_kv_heads);
+    int tid = threadIdx.x;
+    int wave = tid >> 5;
+    int lane = tid & 31;
+    int d0 = lane * 4;
+    const float scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    const float* qr = q_buf + (size_t(t) * n_q_heads + qh) * 128 + d0;
+    float q0 = qr[0], q1 = qr[1], q2 = qr[2], q3 = qr[3];
+
+    int q_pos = ctx_len + t;
+    int c_start = q_pos - swa_window + 1;
+    if (c_start < 0) c_start = 0;
+    int n_ctx = ctx_len - c_start;
+    if (n_ctx < 0) n_ctx = 0;
+    int n_blk = t + 1; // causal within draft block (0..t)
+    int total_k = n_ctx + n_blk;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    for (int idx = wave; idx < total_k; idx += 4) {
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if (idx < n_ctx) {
+            int pos = c_start + idx;
+            int slot = pos % swa_window;
+            size_t off = (size_t(slot) * n_kv_heads + kvh) * 128 + d0;
+            const uint2* kp = reinterpret_cast<const uint2*>(k_cache + off);
+            const uint2* vp = reinterpret_cast<const uint2*>(v_cache + off);
+            uint2 kv = *kp;
+            uint2 vv = *vp;
+            k0 = dflash_bf16_to_f32(uint16_t(kv.x & 0xFFFFu));
+            k1 = dflash_bf16_to_f32(uint16_t(kv.x >> 16));
+            k2 = dflash_bf16_to_f32(uint16_t(kv.y & 0xFFFFu));
+            k3 = dflash_bf16_to_f32(uint16_t(kv.y >> 16));
+            v0 = dflash_bf16_to_f32(uint16_t(vv.x & 0xFFFFu));
+            v1 = dflash_bf16_to_f32(uint16_t(vv.x >> 16));
+            v2 = dflash_bf16_to_f32(uint16_t(vv.y & 0xFFFFu));
+            v3 = dflash_bf16_to_f32(uint16_t(vv.y >> 16));
+        } else {
+            int j = idx - n_ctx;
+            size_t off = (size_t(j) * n_kv_heads + kvh) * 128 + d0;
+            k0 = k_blk[off + 0]; k1 = k_blk[off + 1]; k2 = k_blk[off + 2]; k3 = k_blk[off + 3];
+            v0 = v_blk[off + 0]; v1 = v_blk[off + 1]; v2 = v_blk[off + 2]; v3 = v_blk[off + 3];
+        }
+        float dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3;
+        dot = __shfl(warp_sum32(dot), 0, 32) * scale;
+
+        float m_new = fmaxf(m_w, dot);
+        float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        float beta  = expf(dot - m_new);
+        o0 = o0 * alpha + beta * v0;
+        o1 = o1 * alpha + beta * v1;
+        o2 = o2 * alpha + beta * v2;
+        o3 = o3 * alpha + beta * v3;
+        l_w = l_w * alpha + beta;
+        m_w = m_new;
+    }
+
+    __shared__ float smem_m[4];
+    __shared__ float smem_l[4];
+    __shared__ float smem_o[4][128];
+    if (lane == 0) {
+        smem_m[wave] = m_w;
+        smem_l[wave] = l_w;
+    }
+    smem_o[wave][d0 + 0] = o0;
+    smem_o[wave][d0 + 1] = o1;
+    smem_o[wave][d0 + 2] = o2;
+    smem_o[wave][d0 + 3] = o3;
+    __syncthreads();
+
+    if (tid < 128) {
+        float m_all = fmaxf(fmaxf(smem_m[0], smem_m[1]), fmaxf(smem_m[2], smem_m[3]));
+        float w0 = (smem_l[0] > 0.0f) ? expf(smem_m[0] - m_all) : 0.0f;
+        float w1 = (smem_l[1] > 0.0f) ? expf(smem_m[1] - m_all) : 0.0f;
+        float w2 = (smem_l[2] > 0.0f) ? expf(smem_m[2] - m_all) : 0.0f;
+        float w3 = (smem_l[3] > 0.0f) ? expf(smem_m[3] - m_all) : 0.0f;
+        float l_all = smem_l[0] * w0 + smem_l[1] * w1 + smem_l[2] * w2 + smem_l[3] * w3;
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float ov = (smem_o[0][tid] * w0 + smem_o[1][tid] * w1 + smem_o[2][tid] * w2 + smem_o[3][tid] * w3) * inv_l;
+        out_buf[(size_t(t) * n_q_heads + qh) * 128 + tid] = ov;
+    }
+}
+
+// Elementwise SwiGLU: out[i] = silu(gate[i]) * up[i].
+__global__ void k_dflash_swiglu(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    float* __restrict__ out, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+__global__ void k_f32_to_bf16(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = dflash_f32_to_bf16(src[i]);
+}
+
+// Fast startup quantization: BF16 [N, K] -> per-row SoA HALO_Q8_0 (34 B / 32 weights = 8.5 bpw)
+__global__ void k_repack_bf16_to_halo_q8_0(
+    const uint16_t* __restrict__ src, uint8_t* __restrict__ dst, size_t dst_rb, int K, int N)
+{
+    int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, row = (blockIdx.x << 2) + wave;
+    if (row >= N) return;
+    int nb = K >> 5;
+    const uint16_t* srow = src + size_t(row) * K;
+    uint8_t* drow = dst + size_t(row) * dst_rb;
+    int8_t* dqs = reinterpret_cast<int8_t*>(drow);
+    __half* dds = reinterpret_cast<__half*>(drow + size_t(nb) * 32);
+    for (int b = 0; b < nb; ++b) {
+        float w = dflash_bf16_to_f32(srow[(b << 5) + lane]);
+        float amax = __shfl(warp_max32(fabsf(w)), 0, 32);
+        float d = amax * (1.0f / 127.0f);
+        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(w * id)));
+        dqs[(b << 5) + lane] = static_cast<int8_t>(q);
+        if (lane == 0) dds[b] = __float2half(d);
+    }
+}
+
 } // namespace halo
