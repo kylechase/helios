@@ -228,8 +228,14 @@ public:
     DraftCostModel() { reset(); }
 
     void reset() {
-        for (int i = 0; i <= kMaxSingleDepth; ++i) { single_ms_[i] = kPriorSingle[i]; single_n_[i] = 0; }
-        for (int i = 0; i <= kMaxDualDepth;   ++i) { dual_ms_[i]   = kPriorDual[i];   dual_n_[i]   = 0; }
+        for (int i = 0; i <= kMaxSingleDepth; ++i) {
+            single_ms_[i] = kPriorSingle[i]; single_n_[i] = 0; single_last_step_[i] = 0;
+        }
+        for (int i = 0; i <= kMaxDualDepth; ++i) {
+            dual_ms_[i] = kPriorDual[i]; dual_n_[i] = 0; dual_last_step_[i] = 0;
+        }
+        single_steps_ = 0;
+        dual_steps_   = 0;
     }
 
     void observe_step(bool dual_slot, int d, float step_ms) {
@@ -237,13 +243,31 @@ public:
         if (d < 0 || d > max_d) return;
         if (!(step_ms > 0.5f && step_ms < 5000.0f)) return;
 
-        float* ms    = dual_slot ? dual_ms_ : single_ms_;
-        int*   n     = dual_slot ? dual_n_  : single_n_;
+        float* ms        = dual_slot ? dual_ms_        : single_ms_;
+        int*   n         = dual_slot ? dual_n_         : single_n_;
+        int*   last_step = dual_slot ? dual_last_step_ : single_last_step_;
+        int&   steps     = dual_slot ? dual_steps_     : single_steps_;
         const float* prior = dual_slot ? kPriorDual : kPriorSingle;
 
         // Check if any depth in this mode has already been observed
         int total_seen = 0;
         for (int i = 0; i <= max_d; ++i) total_seen += n[i];
+
+        steps++;
+
+        // Clear stale cold-cache / cold-JIT measurements on deeper depths that were only seen
+        // a handful of times early on and now look wildly inflated relative to the warm baseline
+        // (e.g. Mode 3 NVMe slab cold-start on Turn 1 poisoning d=2 so it is never re-probed).
+        if (n[d] >= 12) {
+            for (int j = d + 1; j <= max_d; ++j) {
+                if (n[j] > 0 && n[j] <= 5 && (steps - last_step[j]) >= 32) {
+                    float expected_ratio = (prior[d] > 0.0f) ? (prior[j] / prior[d]) : 1.25f;
+                    if (ms[j] > 1.65f * ms[d] * expected_ratio) {
+                        n[j] = 0;
+                    }
+                }
+            }
+        }
 
         if (n[d] == 0) {
             // If we already have warm measurements at other depths, reject an obvious
@@ -255,6 +279,7 @@ public:
             }
             ms[d] = step_ms;
             n[d]  = 1;
+            last_step[d] = steps;
             // On the very first observation in this mode, proportionally scale unseen priors
             if (total_seen == 0 && prior[d] > 0.0f) {
                 float scale = step_ms / prior[d];
@@ -268,6 +293,7 @@ public:
         // Self-heal if sample #1 was itself a cold graph-capture spike (e.g. 600ms -> 52ms)
         if (n[d] == 1 && step_ms < 0.60f * ms[d]) {
             ms[d] = step_ms;
+            last_step[d] = steps;
             if (total_seen == 1 && prior[d] > 0.0f) {
                 float scale = step_ms / prior[d];
                 for (int i = 0; i <= max_d; ++i) {
@@ -281,7 +307,9 @@ public:
         if (n[d] >= 2 && step_ms > 1.8f * ms[d]) return;
 
         n[d]++;
+        last_step[d] = steps;
         float alpha = (n[d] <= 5) ? (1.0f / float(n[d])) : 0.15f;
+        if (n[d] <= 6 && step_ms < 0.65f * ms[d]) alpha = 0.50f;
         ms[d] = (1.0f - alpha) * ms[d] + alpha * step_ms;
     }
 
@@ -363,8 +391,12 @@ public:
 private:
     float single_ms_[kMaxSingleDepth + 1];
     int   single_n_[kMaxSingleDepth + 1];
+    int   single_last_step_[kMaxSingleDepth + 1];
     float dual_ms_[kMaxDualDepth + 1];
     int   dual_n_[kMaxDualDepth + 1];
+    int   dual_last_step_[kMaxDualDepth + 1];
+    int   single_steps_ = 0;
+    int   dual_steps_   = 0;
 };
 
 // ============================================================================

@@ -1047,7 +1047,60 @@ static void test_moe_nvme_lru_slab_cache() {
     assert(mc.total_evictions > 0);
     mc.shutdown();
     ::unlink(path.c_str());
-    fprintf(stderr, "[PASS] test_moe_nvme_lru_slab_cache (.halo_moe validate + 48/128 eviction + bit-exact + prefetch)\n");
+
+    // 3. Exercise AsyncBlockReader persistent striped multi-thread O_DIRECT pool (>= 256 KiB blocks):
+    //    both single-op sub-striping (1 x 2.5 MiB) and multi-op fanout (4 x 1 MiB).
+    {
+        std::string big_path = "/tmp/halo_test_striped_" + std::to_string(::getpid()) + ".bin";
+        constexpr size_t TOTAL = 4ULL << 20; // 4 MiB
+        std::vector<uint8_t> src(TOTAL);
+        for (size_t i = 0; i < TOTAL; i += 4096) {
+            uint8_t tag = uint8_t(((i >> 12) * 37 + 13) & 0xFF);
+            std::memset(src.data() + i, tag, 4096);
+        }
+        int bfd = ::open(big_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(bfd >= 0);
+        size_t written = 0;
+        while (written < TOTAL) {
+            ssize_t w = ::pwrite(bfd, src.data() + written, TOTAL - written, off_t(written));
+            assert(w > 0);
+            written += size_t(w);
+        }
+        ::close(bfd);
+
+        halo::AsyncBlockReader br;
+        assert(br.open(big_path, true, true, 64));
+        void* aligned_buf = nullptr;
+        assert(posix_memalign(&aligned_buf, 4096, TOTAL) == 0 && aligned_buf != nullptr);
+        auto* dst = reinterpret_cast<uint8_t*>(aligned_buf);
+
+        // Single 2.5 MiB op (forces sub-op 4K striping across worker pool)
+        std::memset(dst, 0, TOTAL);
+        constexpr size_t SINGLE_LEN = (2560ULL << 10); // 2.5 MiB
+        halo::BlockReadOp op1{dst, SINGLE_LEN, 4096ULL * 17};
+        br.read_batch(&op1, 1);
+        assert(br.using_pool && br.pool_threads >= 2);
+        assert(std::memcmp(dst, src.data() + 4096ULL * 17, SINGLE_LEN) == 0);
+
+        // Multi-op 4 x 1 MiB batch
+        std::memset(dst, 0, TOTAL);
+        halo::BlockReadOp ops4[4] = {
+            {dst + (0ULL << 20), 1ULL << 20, 3ULL << 20},
+            {dst + (1ULL << 20), 1ULL << 20, 1ULL << 20},
+            {dst + (2ULL << 20), 1ULL << 20, 2ULL << 20},
+            {dst + (3ULL << 20), 1ULL << 20, 0ULL << 20},
+        };
+        br.read_batch(ops4, 4);
+        for (int k = 0; k < 4; ++k) {
+            assert(std::memcmp(ops4[k].dst, src.data() + ops4[k].offset, ops4[k].len) == 0);
+        }
+
+        br.close_all();
+        ::free(aligned_buf);
+        ::unlink(big_path.c_str());
+    }
+
+    fprintf(stderr, "[PASS] test_moe_nvme_lru_slab_cache (.halo_moe validate + 48/128 eviction + striped pool + bit-exact + prefetch)\n");
 }
 
 static void test_npu_pool_generation_barrier_stress() {
@@ -1419,6 +1472,17 @@ static void test_resume_prompt_lookup_and_adaptive_draft() {
     int d_flat  = c_flat.choose_depth(4, false);
     int d_steep = c_steep.choose_depth(4, false);
     assert(d_flat > d_steep && d_steep == 1);
+
+    // Cold-cache staleness recovery: 3 cold Turn-1 samples at d=2 (340ms) must be cleared once d=1 warms to 150ms
+    {
+        halo::DraftCostModel cm_cold;
+        for (int i = 0; i < 3; ++i) cm_cold.observe_step(false, 2, 340.0f);
+        for (int i = 0; i < 36; ++i) cm_cold.observe_step(false, 1, 150.0f);
+        assert(cm_cold.observations(false, 2) == 0);
+        float c2[5] = {};
+        cm_cold.get_costs(false, c2);
+        assert(c2[2] < 200.0f); // re-estimated from warm d=1 prior ratio, not stuck at 340ms!
+    }
 
     fprintf(stderr, "[PASS] test_resume_prompt_lookup_and_adaptive_draft (O(1) 3-gram + resume window + d=%d->%d->%d, cal flat=%d steep=%d)\n",
             d_init, d_high, d_low, d_flat, d_steep);

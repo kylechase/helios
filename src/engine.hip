@@ -1461,18 +1461,28 @@ struct Qwen4Engine {
                 moe_prefetch ? "on" : "off");
     }
 
-    // Resolve unique active experts in layer il into UMA slab slot indices and upload into d_uniq_exp!
-    void resolve_moe_dedup_slots(int il, int T) {
-        if (!moe_offload_enabled || il < 0 || il >= n_layer) return;
+    // Split Mode 3 expert slot resolution so GPU-resident shared expert overlaps with NVMe I/O!
+    void begin_moe_dedup_readback(int T) {
         int cap = moe_top_k * T;
         HIP_CHECK(hipMemcpyAsync(h_n_uniq_pin, d_n_uniq, sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipMemcpyAsync(h_uniq_exp_pin, d_uniq_exp, size_t(cap) * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipEventRecord(ev_moe_dedup, stream));
+    }
+
+    void finish_moe_dedup_slots(int il, int T) {
+        if (!moe_offload_enabled || il < 0 || il >= n_layer) return;
+        int cap = moe_top_k * T;
         HIP_CHECK(hipEventSynchronize(ev_moe_dedup));
         int nu = std::clamp(*h_n_uniq_pin, 0, cap);
         moe_cache.resolve_experts(il, h_uniq_exp_pin, nu, h_slot_ids_pin, /*is_prefill=*/false);
         for (int i = nu; i < cap; ++i) h_slot_ids_pin[i] = -1;
         HIP_CHECK(hipMemcpyAsync(d_uniq_exp, h_slot_ids_pin, size_t(cap) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    }
+
+    void resolve_moe_dedup_slots(int il, int T) {
+        if (!moe_offload_enabled || il < 0 || il >= n_layer) return;
+        begin_moe_dedup_readback(T);
+        finish_moe_dedup_slots(il, T);
     }
 
     // Build fast draft-only LM head (top-N BPE tokens + special tokens 248040..248103 in HALO_Q4_1)!
@@ -2541,7 +2551,7 @@ struct Qwen4Engine {
             ensure_q8(d_cur, n_embd, T);
             bool sh_same = (L.ffn_gate_shexp.type == L.ffn_gate_exps.type && L.ffn_down_shexp.type == L.ffn_down_exps.type);
             k_moe_dedup_small_t<<<1, 32, 0, stream>>>(d_top_idx, d_uniq_exp, d_uniq_cnt, d_uniq_toks, d_uniq_slots, d_n_uniq, T, moe_top_k);
-            if (offload_layer) resolve_moe_dedup_slots(il, T);
+            if (offload_layer) begin_moe_dedup_readback(T);
             auto dispatch_qmode = [&](auto fn) {
                 if (L.ffn_gate_exps.type == GGML_HALO_Q4_0_64)      fn(std::integral_constant<int, 3>{});
                 else if (L.ffn_gate_exps.type == GGML_HALO_Q4_1_64) fn(std::integral_constant<int, 2>{});
@@ -2573,6 +2583,8 @@ struct Qwen4Engine {
                 else if (T == 4) launch_sh_gu(std::integral_constant<int, 4>{});
                 else if (T == 5) launch_sh_gu(std::integral_constant<int, 5>{});
                 else             launch_sh_gu(std::integral_constant<int, MAX_VERIFY>{});
+                // Overlap GPU shared-expert GEMV with host striped NVMe fetch of missed routed experts!
+                if (offload_layer) finish_moe_dedup_slots(il, T);
                 auto launch_gu_dd = [&](auto mc_tag) {
                     constexpr int MC = decltype(mc_tag)::value;
                     dispatch_qmode([&](auto qm_tag) {
