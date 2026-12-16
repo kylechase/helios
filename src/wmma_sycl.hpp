@@ -154,7 +154,7 @@ inline void xmx_dequant_halo_q4_16(
 // ============================================================================
 inline void k_moe_hist_64_xmx(
     sycl::queue& q, dim3 grid, dim3 block,
-    const int32_t* top_idx, int32_t* exp_counts, int total_pairs)
+    const int32_t* top_idx, int32_t* exp_counts, int total_pairs, int n_experts = 256)
 {
     sycl_launch_sg32(q, grid, block, [=](sycl::nd_item<3> it) {
         const int tid = int(it.get_local_id(2));
@@ -162,12 +162,14 @@ inline void k_moe_hist_64_xmx(
         const int lane64 = tid & 63;
         auto& s_c = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[4][64]>(it.get_group());
         int c = 0;
-        for (int i = lane64; i < total_pairs; i += 64) {
-            if (top_idx[i] == e) c++;
+        if (e < n_experts) {
+            for (int i = lane64; i < total_pairs; i += 64) {
+                if (top_idx[i] == e) c++;
+            }
         }
         s_c[tid >> 6][lane64] = c;
         sycl::group_barrier(it.get_group());
-        if (lane64 == 0) {
+        if (lane64 == 0 && e < n_experts) {
             int sum = 0;
             for (int k = 0; k < 64; ++k) sum += s_c[tid >> 6][k];
             exp_counts[e] = sum;
@@ -178,13 +180,13 @@ inline void k_moe_hist_64_xmx(
 inline void k_moe_prefix_and_tasks_xmx(
     sycl::queue& q, dim3 grid, dim3 block,
     const int32_t* exp_counts, int32_t* exp_cursors,
-    MoETask* tasks, int32_t* n_tasks_out)
+    MoETask* tasks, int32_t* n_tasks_out, int n_experts = 256)
 {
     sycl_launch_sg32(q, grid, block, [=](sycl::nd_item<3> it) {
         if (it.get_local_id(2) != 0) return;
         int off = 0;
         int nt = 0;
-        for (int e = 0; e < 256; ++e) {
+        for (int e = 0; e < n_experts; ++e) {
             int c = exp_counts[e];
             exp_cursors[e] = off;
             for (int p = 0; p < c; p += 128) {
@@ -224,7 +226,7 @@ inline void k_moe_gu_pair_xmx(
     const __half* X_fp16,
     const int32_t* pad_to_pair,
     const MoETask* tasks, const int32_t* n_tasks_ptr,
-    __half* inter_pad_fp16)
+    __half* inter_pad_fp16, int D = 2048, int FF = 512, int top_k = 8)
 {
     sycl_launch_sg16(q, grid, block, [=](sycl::nd_item<3> it) {
         const int task_id = int(it.get_group(1));
@@ -251,7 +253,12 @@ inline void k_moe_gu_pair_xmx(
         auto& sTok = *sycl::ext::oneapi::group_local_memory_for_overwrite<int32_t[128]>(it.get_group());
 
         if (tid < 128) {
-            sTok[tid] = (tid < cnt) ? (pad_to_pair[start + tid] >> 3) : -1;
+            if (tid < cnt) {
+                int pair = pad_to_pair[start + tid];
+                sTok[tid] = (top_k == 8) ? (pair >> 3) : (pair / top_k);
+            } else {
+                sTok[tid] = -1;
+            }
         }
         sycl::group_barrier(it.get_group());
 
@@ -266,12 +273,13 @@ inline void k_moe_gu_pair_xmx(
         const int ld_half = tid & 3;  // 0..3
         const int tok_r0  = sTok[ld_row];
         const int tok_r1  = sTok[ld_row + 64];
-        const __half* x_base0 = (tok_r0 >= 0) ? (X_fp16 + size_t(tok_r0) * 2048) : nullptr;
-        const __half* x_base1 = (tok_r1 >= 0) ? (X_fp16 + size_t(tok_r1) * 2048) : nullptr;
+        const __half* x_base0 = (tok_r0 >= 0) ? (X_fp16 + size_t(tok_r0) * D) : nullptr;
+        const __half* x_base1 = (tok_r1 >= 0) ? (X_fp16 + size_t(tok_r1) * D) : nullptr;
         const uint8_t* wg_row = W_gate_exps + size_t(e) * exp_stride_gu + size_t(n0 + ld_row) * rb_gu;
         const uint8_t* wu_row = W_up_exps   + size_t(e) * exp_stride_gu + size_t(n0 + ld_row) * rb_gu;
+        const int nk64 = D >> 6;
 
-        for (int k64 = 0; k64 < 32; ++k64) { // K = 2048 = 32 * 64 (HALF barriers, single-load weight dequant!)
+        for (int k64 = 0; k64 < nk64; ++k64) {
             const int k0 = k64 << 6;
             const int xoff = ld_half << 4;
             __half* sx0 = &sX[ld_row][xoff];
@@ -291,8 +299,8 @@ inline void k_moe_gu_pair_xmx(
                 *reinterpret_cast<uint4*>(sx1 + 8) = uint4{0, 0, 0, 0};
             }
 
-            xmx_dequant_halo_q4_16<QMODE>(wg_row, 2048, k64, ld_half, sWg[ld_row]);
-            xmx_dequant_halo_q4_16<QMODE>(wu_row, 2048, k64, ld_half, sWu[ld_row]);
+            xmx_dequant_halo_q4_16<QMODE>(wg_row, D, k64, ld_half, sWg[ld_row]);
+            xmx_dequant_halo_q4_16<QMODE>(wu_row, D, k64, ld_half, sWu[ld_row]);
             sycl::group_barrier(it.get_group());
 
             if (active_m) {
@@ -322,7 +330,7 @@ inline void k_moe_gu_pair_xmx(
             xmx_apply_coord2(sg, ag[mi], au[mi], [&](float& g, float& u, size_t r, size_t c) {
                 int rr = r_base + int(r);
                 if (rr < cnt) {
-                    inter_pad_fp16[size_t(start + rr) * 512 + n0 + sg_n * 16 + int(c)] =
+                    inter_pad_fp16[size_t(start + rr) * FF + n0 + sg_n * 16 + int(c)] =
                         __float2half((g / (1.0f + expf(-g))) * u);
                 }
             });
@@ -330,16 +338,14 @@ inline void k_moe_gu_pair_xmx(
     });
 }
 
-// Fused MoE Down Xe3 XMX Kernel (HALO_Q4, K=512, N=2048, 128x128 4x2 tile, 20 KB SLM + empty-row XMX skip!)
-// Halves inter_pad_fp16 reads, reads expert weights ONCE (128-pair tasks), and skips XMX on zero-padded rows!
-// Grid: dim3(2048 / 128, max_tasks), Block: 256 (16 subgroups of 16 -> 32x32/sg!)
+// Fused MoE Down Xe3 XMX Kernel (HALO_Q4, 128x128 4x2 tile + empty-row XMX skip!)
 template <int QMODE>
 inline void k_moe_dn_xmx(
     sycl::queue& q, dim3 grid, dim3 block,
     const uint8_t* W_down_exps, size_t rb_dn, size_t exp_stride_dn,
     const __half* inter_pad_fp16,
     const MoETask* tasks, const int32_t* n_tasks_ptr,
-    __half* down_pad_fp16)
+    __half* down_pad_fp16, int D = 2048, int FF = 512)
 {
     sycl_launch_sg16(q, grid, block, [=](sycl::nd_item<3> it) {
         const int task_id = int(it.get_group(1));
@@ -359,7 +365,6 @@ inline void k_moe_dn_xmx(
         const bool active_m = (m_base < cnt);
 
         constexpr int LD_S = 72; // Bank-conflict-free stride for K=64 (144 bytes, 16B-aligned)
-        // Total SLM: sX(18.4KB) + sW(18.4KB) = 36.8 KB (3 WGs/XeCore in 128 KB!)
         auto& sX = *sycl::ext::oneapi::group_local_memory_for_overwrite<__half[128][LD_S]>(it.get_group());
         auto& sW = *sycl::ext::oneapi::group_local_memory_for_overwrite<__half[128][LD_S]>(it.get_group());
 
@@ -372,12 +377,13 @@ inline void k_moe_dn_xmx(
 
         const int ld_row  = tid >> 2; // 0..63
         const int ld_half = tid & 3;  // 0..3
-        const __half* x_base0 = (ld_row < cnt)      ? (inter_pad_fp16 + size_t(start + ld_row) * 512)      : nullptr;
-        const __half* x_base1 = (ld_row + 64 < cnt) ? (inter_pad_fp16 + size_t(start + ld_row + 64) * 512) : nullptr;
+        const __half* x_base0 = (ld_row < cnt)      ? (inter_pad_fp16 + size_t(start + ld_row) * FF)      : nullptr;
+        const __half* x_base1 = (ld_row + 64 < cnt) ? (inter_pad_fp16 + size_t(start + ld_row + 64) * FF) : nullptr;
         const uint8_t* w_row0 = W_down_exps + size_t(e) * exp_stride_dn + size_t(n0 + ld_row) * rb_dn;
         const uint8_t* w_row1 = W_down_exps + size_t(e) * exp_stride_dn + size_t(n0 + ld_row + 64) * rb_dn;
+        const int nk64 = FF >> 6;
 
-        for (int k64 = 0; k64 < 8; ++k64) { // K = 512 = 8 * 64 (HALF barriers, single-load weight dequant!)
+        for (int k64 = 0; k64 < nk64; ++k64) {
             const int k0 = k64 << 6;
             const int xoff = ld_half << 4;
             __half* sx0 = &sX[ld_row][xoff];
@@ -397,8 +403,8 @@ inline void k_moe_dn_xmx(
                 *reinterpret_cast<uint4*>(sx1 + 8) = uint4{0, 0, 0, 0};
             }
 
-            xmx_dequant_halo_q4_16<QMODE>(w_row0, 512, k64, ld_half, sW[ld_row]);
-            xmx_dequant_halo_q4_16<QMODE>(w_row1, 512, k64, ld_half, sW[ld_row + 64]);
+            xmx_dequant_halo_q4_16<QMODE>(w_row0, FF, k64, ld_half, sW[ld_row]);
+            xmx_dequant_halo_q4_16<QMODE>(w_row1, FF, k64, ld_half, sW[ld_row + 64]);
             sycl::group_barrier(it.get_group());
 
             if (active_m) {
@@ -428,13 +434,13 @@ inline void k_moe_dn_xmx(
             xmx_apply_coord(sg, acc0[mi], [&](float& v, size_t r, size_t c) {
                 int rr = r_base + int(r);
                 if (rr < cnt) {
-                    down_pad_fp16[size_t(start + rr) * 2048 + n0 + sg_n * 32 + int(c)] = __float2half(v);
+                    down_pad_fp16[size_t(start + rr) * D + n0 + sg_n * 32 + int(c)] = __float2half(v);
                 }
             });
             xmx_apply_coord(sg, acc1[mi], [&](float& v, size_t r, size_t c) {
                 int rr = r_base + int(r);
                 if (rr < cnt) {
-                    down_pad_fp16[size_t(start + rr) * 2048 + n0 + sg_n * 32 + 16 + int(c)] = __float2half(v);
+                    down_pad_fp16[size_t(start + rr) * D + n0 + sg_n * 32 + 16 + int(c)] = __float2half(v);
                 }
             });
         }
@@ -518,7 +524,8 @@ inline void k_moe_gu_pair_xmx_i8(
     const int8_t* X_i8, const float* X_d64, const float* X_s64,
     const int32_t* pad_to_pair,
     const MoETask* tasks, const int32_t* n_tasks_ptr,
-    int8_t* inter_i8, float* inter_d64, float* inter_s64)
+    int8_t* inter_i8, float* inter_d64, float* inter_s64,
+    int D = 2048, int FF = 512, int top_k = 8)
 {
     static_assert(QMODE == 2 || QMODE == 3);
     constexpr bool HAS_M = (QMODE == 2);
@@ -536,10 +543,12 @@ inline void k_moe_gu_pair_xmx_i8(
         const int lane  = int(sg.get_local_linear_id()); // 0..15
         const int sg_m  = sg_id >> 2;                    // 0..3 -> 32 rows each
         const int sg_n  = sg_id & 3;                     // 0..3 -> 16 cols each
-        const int g64_n = int(it.get_group(2));          // 0..7
+        const int g64_n = int(it.get_group(2));
         const int n0    = g64_n * 64;
         const int m_base = sg_m * 32;
         const bool active_m = (m_base < cnt);
+        const int nk64_d  = D >> 6;
+        const int nk64_ff = FF >> 6;
 
         constexpr int LD_I8 = 80; // 16B-aligned bank-conflict-free stride
         constexpr int EPI_STRIDE = 65;
@@ -563,7 +572,12 @@ inline void k_moe_gu_pair_xmx_i8(
         auto& sh = *sycl::ext::oneapi::group_local_memory_for_overwrite<SmemUnion>(it.get_group());
 
         if (tid < 128) {
-            sh.sTok[tid] = (tid < cnt) ? (pad_to_pair[start + tid] >> 3) : -1;
+            if (tid < cnt) {
+                int pair = pad_to_pair[start + tid];
+                sh.sTok[tid] = (top_k == 8) ? (pair >> 3) : (pair / top_k);
+            } else {
+                sh.sTok[tid] = -1;
+            }
         }
         sycl::group_barrier(it.get_group());
 
@@ -578,9 +592,9 @@ inline void k_moe_gu_pair_xmx_i8(
         const int xr = tid >> 1;
         const int xh = tid & 1;
         const int tok_x = sh.sTok[xr];
-        const int8_t* x_base  = (tok_x >= 0) ? (X_i8  + size_t(tok_x) * 2048) : nullptr;
-        const float*  xd_base = (tok_x >= 0) ? (X_d64 + size_t(tok_x) * 32)   : nullptr;
-        const float*  xs_base = (tok_x >= 0 && HAS_M) ? (X_s64 + size_t(tok_x) * 32) : nullptr;
+        const int8_t* x_base  = (tok_x >= 0) ? (X_i8  + size_t(tok_x) * D)      : nullptr;
+        const float*  xd_base = (tok_x >= 0) ? (X_d64 + size_t(tok_x) * nk64_d) : nullptr;
+        const float*  xs_base = (tok_x >= 0 && HAS_M) ? (X_s64 + size_t(tok_x) * nk64_d) : nullptr;
 
         // Single-load weight unpacker: 4 threads per row -> 0,1 = W_gate (k32=0,1), 2,3 = W_up (k32=0,1)
         const int ld_row  = tid >> 2; // 0..63
@@ -591,7 +605,7 @@ inline void k_moe_gu_pair_xmx_i8(
         int8_t* sw_dst_row   = is_up ? sh.st.sWu[ld_row] : sh.st.sWg[ld_row];
         float*  swd_dst      = is_up ? sh.st.sWud : sh.st.sWgd;
         float*  swm_dst      = is_up ? sh.st.sWum : sh.st.sWgm;
-        constexpr size_t SC_OFF = 64 * 16; // 1024 B
+        const size_t sc_off = size_t(D >> 5) * 16;
 
         uint4 rx0{0, 0, 0, 0}, rx1{0, 0, 0, 0}, rw{0, 0, 0, 0};
         float rxd = 0.0f, rxs = 0.0f, rwd = 0.0f, rwm = 0.0f;
@@ -610,11 +624,11 @@ inline void k_moe_gu_pair_xmx_i8(
             rw = *reinterpret_cast<const uint4*>(w_row + boff);
             if (w_k32 == 0) {
                 if constexpr (HAS_M) {
-                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + SC_OFF)[k64]);
+                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row + sc_off)[k64]);
                     rwd = dm.x;
                     rwm = dm.y;
                 } else {
-                    rwd = __half2float(reinterpret_cast<const __half*>(w_row + SC_OFF)[k64]);
+                    rwd = __half2float(reinterpret_cast<const __half*>(w_row + sc_off)[k64]);
                 }
             }
         };
@@ -651,10 +665,10 @@ inline void k_moe_gu_pair_xmx_i8(
         const int cc_sg = sg_n * 16 + c_col;
 
         fetch_k64(0);
-        for (int k64 = 0; k64 < 32; ++k64) {
+        for (int k64 = 0; k64 < nk64_d; ++k64) {
             commit_k64(k64);
             sycl::group_barrier(it.get_group());
-            if (k64 + 1 < 32) fetch_k64(k64 + 1);
+            if (k64 + 1 < nk64_d) fetch_k64(k64 + 1);
 
             if (active_m) {
                 sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::b, 32, 16, sycl_m::layout::col_major> mBg0, mBu0, mBg1, mBu1;
@@ -758,10 +772,10 @@ inline void k_moe_gu_pair_xmx_i8(
                     uint32_t b1 = uint32_t(uint8_t(static_cast<int8_t>(sycl::rint(v1 * inv_d))));
                     uint32_t b2 = uint32_t(uint8_t(static_cast<int8_t>(sycl::rint(v2 * inv_d))));
                     uint32_t b3 = uint32_t(uint8_t(static_cast<int8_t>(sycl::rint(v3 * inv_d))));
-                    *reinterpret_cast<uint32_t*>(inter_i8 + size_t(start + lt) * 512 + n0 + lane * 4) =
+                    *reinterpret_cast<uint32_t*>(inter_i8 + size_t(start + lt) * FF + n0 + lane * 4) =
                         b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
                     if (lane == 0) {
-                        size_t sidx = size_t(start + lt) * 8 + g64_n;
+                        size_t sidx = size_t(start + lt) * nk64_ff + g64_n;
                         inter_d64[sidx] = amax * (1.0f / 127.0f);
                         if constexpr (HAS_M) inter_s64[sidx] = sum;
                     }
@@ -771,14 +785,14 @@ inline void k_moe_gu_pair_xmx_i8(
     });
 }
 
-// Grid: dim3(2048 / 128, max_tasks), Block: 256 (16 subgroups of 16 -> 32x32/sg!)
+// Grid: dim3(D / 128, max_tasks), Block: 256 (16 subgroups of 16 -> 32x32/sg!)
 template <int QMODE>
 inline void k_moe_dn_xmx_i8(
     sycl::queue& q, dim3 grid, dim3 block,
     const uint8_t* W_down_exps, size_t rb_dn, size_t exp_stride_dn,
     const int8_t* inter_i8, const float* inter_d64, const float* inter_s64,
     const MoETask* tasks, const int32_t* n_tasks_ptr,
-    __half* down_pad_fp16)
+    __half* down_pad_fp16, int D = 2048, int FF = 512)
 {
     static_assert(QMODE == 2 || QMODE == 3);
     constexpr bool HAS_M = (QMODE == 2);
@@ -798,6 +812,7 @@ inline void k_moe_dn_xmx_i8(
         const int n0    = int(it.get_group(2)) * 128;
         const int m_base = sg_m * 32;
         const bool active_m = (m_base < cnt);
+        const int nk64_ff = FF >> 6;
 
         constexpr int LD_I8 = 80;
         constexpr int EPI_STRIDE = 136; // 128 + 8 halfs = 272 B
@@ -823,15 +838,15 @@ inline void k_moe_dn_xmx_i8(
 
         const int xr = tid >> 1;
         const int xh = tid & 1;
-        const int8_t* x_base  = (xr < cnt) ? (inter_i8  + size_t(start + xr) * 512) : nullptr;
-        const float*  xd_base = (xr < cnt) ? (inter_d64 + size_t(start + xr) * 8)   : nullptr;
-        const float*  xs_base = (xr < cnt && HAS_M) ? (inter_s64 + size_t(start + xr) * 8) : nullptr;
+        const int8_t* x_base  = (xr < cnt) ? (inter_i8  + size_t(start + xr) * FF)      : nullptr;
+        const float*  xd_base = (xr < cnt) ? (inter_d64 + size_t(start + xr) * nk64_ff) : nullptr;
+        const float*  xs_base = (xr < cnt && HAS_M) ? (inter_s64 + size_t(start + xr) * nk64_ff) : nullptr;
 
         // Single-load weight unpacker: 2 threads per row x 128 rows = 256 threads!
         const int ld_row = tid >> 1; // 0..127
         const int w_k32  = tid & 1;  // 0..1
         const uint8_t* w_row_ptr = W_down_exps + size_t(e) * exp_stride_dn + size_t(n0 + ld_row) * rb_dn;
-        constexpr size_t SC_OFF = 16 * 16; // 256 B
+        const size_t sc_off = size_t(FF >> 5) * 16;
 
         uint4 rx0{0, 0, 0, 0}, rx1{0, 0, 0, 0}, rw{0, 0, 0, 0};
         float rxd = 0.0f, rxs = 0.0f, rwd = 0.0f, rwm = 0.0f;
@@ -850,11 +865,11 @@ inline void k_moe_dn_xmx_i8(
             rw = *reinterpret_cast<const uint4*>(w_row_ptr + boff);
             if (w_k32 == 0) {
                 if constexpr (HAS_M) {
-                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row_ptr + SC_OFF)[k64]);
+                    float2 dm = __half22float2(reinterpret_cast<const __half2*>(w_row_ptr + sc_off)[k64]);
                     rwd = dm.x;
                     rwm = dm.y;
                 } else {
-                    rwd = __half2float(reinterpret_cast<const __half*>(w_row_ptr + SC_OFF)[k64]);
+                    rwd = __half2float(reinterpret_cast<const __half*>(w_row_ptr + sc_off)[k64]);
                 }
             }
         };
@@ -892,10 +907,10 @@ inline void k_moe_dn_xmx_i8(
         const int cc1_sg = cc0_sg + 16;
 
         fetch_k64(0);
-        for (int k64 = 0; k64 < 8; ++k64) {
+        for (int k64 = 0; k64 < nk64_ff; ++k64) {
             commit_k64(k64);
             sycl::group_barrier(it.get_group());
-            if (k64 + 1 < 8) fetch_k64(k64 + 1);
+            if (k64 + 1 < nk64_ff) fetch_k64(k64 + 1);
 
             if (active_m) {
                 sycl_m::joint_matrix<sycl::sub_group, int8_t, sycl_m::use::b, 32, 16, sycl_m::layout::col_major> mB00, mB01, mB10, mB11;
@@ -984,7 +999,7 @@ inline void k_moe_dn_xmx_i8(
                 const int c8 = (flat & 15) * 8;  // 0..120 step 8
                 const int lt = p_row0 + tr;
                 if (lt < cnt) {
-                    *reinterpret_cast<uint4*>(down_pad_fp16 + size_t(start + lt) * 2048 + n0 + c8) =
+                    *reinterpret_cast<uint4*>(down_pad_fp16 + size_t(start + lt) * D + n0 + c8) =
                         *reinterpret_cast<const uint4*>(&sh.sOut[tr][c8]);
                 }
             }
@@ -1042,7 +1057,7 @@ inline void k_qsa_flash2_xmx(
     const void* K_cache_v, const void* V_cache_v,
     OT* O_out, int pos0, int T,
     const __half* K_scales = nullptr, const __half* V_scales = nullptr,
-    const __half* qfull_fp16 = nullptr)
+    const __half* qfull_fp16 = nullptr, int n_qh = 16)
 {
     const __half* K_cache = reinterpret_cast<const __half*>(K_cache_v);
     const __half* V_cache = reinterpret_cast<const __half*>(V_cache_v);
@@ -1058,8 +1073,9 @@ inline void k_qsa_flash2_xmx(
         const int dk_half = d_qtr & 1;                     // 0..1 -> dk 0..127 or 128..255 in QK^T
         const int lane    = int(sg.get_local_linear_id()); // 0..15
         const int q0      = int(it.get_group(2)) * 32;
-        const int h       = int(it.get_group(1));          // 0..15
-        const int hkv     = h >> 3;                        // 0..1
+        const int h       = int(it.get_group(1));          // 0..n_qh-1
+        const int gqa     = n_qh >> 1;
+        const int hkv     = (gqa == 8) ? (h >> 3) : (h / gqa);
 
         constexpr int LD_D = 264; // Bank-conflict-free stride (528B, 16B-aligned)
         union QsaSmem {
@@ -1083,7 +1099,7 @@ inline void k_qsa_flash2_xmx(
             const int d4 = (idx4 & 63) << 2;
             const int qt = q0 + qr;
             if (qt < T) {
-                const float4 fq = *reinterpret_cast<const float4*>(Q_in + (size_t(qt) * 16 + h) * 256 + d4);
+                const float4 fq = *reinterpret_cast<const float4*>(Q_in + (size_t(qt) * n_qh + h) * 256 + d4);
                 __half2 h01 = __floats2half2_rn(fq.x, fq.y);
                 __half2 h23 = __floats2half2_rn(fq.z, fq.w);
                 uint2 u{ sycl::bit_cast<uint32_t>(h01), sycl::bit_cast<uint32_t>(h23) };
@@ -1274,7 +1290,7 @@ inline void k_qsa_flash2_xmx(
                 const float4 o1 = *reinterpret_cast<const float4*>(&sh.sOut[qr][d8 + 4]);
                 float4 g0, g1;
                 if (qfull_fp16) {
-                    const uint4 gu = *reinterpret_cast<const uint4*>(qfull_fp16 + (size_t(qt) * 16 + h) * 512 + 256 + d8);
+                    const uint4 gu = *reinterpret_cast<const uint4*>(qfull_fp16 + (size_t(qt) * n_qh + h) * 512 + 256 + d8);
                     __half2 h0, h1, h2, h3;
                     std::memcpy(&h0, &gu.x, 4); std::memcpy(&h1, &gu.y, 4);
                     std::memcpy(&h2, &gu.z, 4); std::memcpy(&h3, &gu.w, 4);
@@ -1282,7 +1298,7 @@ inline void k_qsa_flash2_xmx(
                     g0 = float4{f0.x, f0.y, f1.x, f1.y};
                     g1 = float4{f2.x, f2.y, f3.x, f3.y};
                 } else {
-                    const size_t goff = (size_t(qt) * 16 + h) * 256 + d8;
+                    const size_t goff = (size_t(qt) * n_qh + h) * 256 + d8;
                     g0 = *reinterpret_cast<const float4*>(attn_gate + goff);
                     g1 = *reinterpret_cast<const float4*>(attn_gate + goff + 4);
                 }
@@ -1294,7 +1310,7 @@ inline void k_qsa_flash2_xmx(
                 const float r5 = o1.y * inv / (1.0f + sycl::native::exp(-g1.y));
                 const float r6 = o1.z * inv / (1.0f + sycl::native::exp(-g1.z));
                 const float r7 = o1.w * inv / (1.0f + sycl::native::exp(-g1.w));
-                const size_t off = (size_t(qt) * 16 + h) * 256 + d8;
+                const size_t off = (size_t(qt) * n_qh + h) * 256 + d8;
                 if constexpr (std::is_same_v<OT, __half>) {
                     __half2 oh[4] = {
                         __floats2half2_rn(r0, r1), __floats2half2_rn(r2, r3),

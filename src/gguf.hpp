@@ -19,6 +19,7 @@ enum GGMLType : uint32_t {
     GGML_F32       = 0,
     GGML_F16       = 1,
     GGML_Q4_0      = 2,
+    GGML_Q5_1      = 7,
     GGML_Q8_0      = 8,
     GGML_Q4_K      = 12,
     GGML_Q5_K      = 13,
@@ -43,6 +44,12 @@ inline bool ggml_uses_q8_1(uint32_t t) {
 #pragma pack(push, 1)
 struct block_q4_0 {
     uint16_t d;
+    uint8_t  qs[16];
+};
+struct block_q5_1 {
+    uint16_t d;
+    uint16_t m;
+    uint8_t  qh[4];
     uint8_t  qs[16];
 };
 struct block_q8_0 {
@@ -75,6 +82,7 @@ struct block_iq4_nl {
 #pragma pack(pop)
 
 static_assert(sizeof(block_q4_0)   == 18,  "block_q4_0 size");
+static_assert(sizeof(block_q5_1)   == 24,  "block_q5_1 size");
 static_assert(sizeof(block_q8_0)   == 34,  "block_q8_0 size");
 static_assert(sizeof(block_q4_K)   == 144, "block_q4_K size");
 static_assert(sizeof(block_q5_K)   == 176, "block_q5_K size");
@@ -87,6 +95,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_F16:    return 1;
         case GGML_BF16:   return 1;
         case GGML_Q4_0:      return 32;
+        case GGML_Q5_1:      return 32;
         case GGML_Q8_0:      return 32;
         case GGML_IQ4_NL:    return 32;
         case GGML_HALO_Q4_1:    return 32;
@@ -107,6 +116,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_F16:    return 2;
         case GGML_BF16:   return 2;
         case GGML_Q4_0:      return sizeof(block_q4_0);
+        case GGML_Q5_1:      return sizeof(block_q5_1);
         case GGML_Q8_0:      return sizeof(block_q8_0);
         case GGML_IQ4_NL:    return sizeof(block_iq4_nl);
         case GGML_HALO_Q4_1:    return 20;
@@ -188,6 +198,70 @@ inline void dequant_row_iq4_nl_host(const void* src, float* dst, int64_t k) {
     }
 }
 
+inline void dequant_row_q5_1_host(const void* src, float* dst, int64_t k) {
+    const auto* b = reinterpret_cast<const block_q5_1*>(src);
+    int64_t nb = k / 32;
+    for (int64_t i = 0; i < nb; ++i) {
+        float d = fp16_to_fp32_host(b[i].d);
+        float m = fp16_to_fp32_host(b[i].m);
+        uint32_t qh = 0;
+        std::memcpy(&qh, b[i].qh, 4);
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q = b[i].qs[j];
+            int x0 = int(q & 0x0Fu) | (int((qh >> j) & 1u) << 4);
+            int x1 = int(q >> 4)    | (int((qh >> (j + 16)) & 1u) << 4);
+            dst[i * 32 + j]      = d * float(x0) + m;
+            dst[i * 32 + j + 16] = d * float(x1) + m;
+        }
+    }
+}
+
+inline void dequant_row_bf16_host(const void* src, float* dst, int64_t k) {
+    const auto* b = reinterpret_cast<const uint16_t*>(src);
+    for (int64_t i = 0; i < k; ++i) {
+        uint32_t u = uint32_t(b[i]) << 16;
+        std::memcpy(dst + i, &u, 4);
+    }
+}
+
+inline uint16_t fp32_to_fp16_host(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = int((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant = (mant | 0x00800000u) >> (1 - exp);
+        return uint16_t(sign | ((mant + 0x00001000u) >> 13));
+    } else if (exp >= 31) {
+        return uint16_t(sign | 0x7C00u);
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+inline void quantize_row_q8_0_host(const float* src, void* dst, int64_t k) {
+    auto* out = reinterpret_cast<block_q8_0*>(dst);
+    int64_t nb = k / 32;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float* x = src + i * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float a = std::fabs(x[j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        out[i].d = fp32_to_fp16_host(d);
+        for (int j = 0; j < 32; ++j) {
+            int q = int(std::lrintf(x[j] * id));
+            if (q < -127) q = -127;
+            if (q >  127) q =  127;
+            out[i].qs[j] = int8_t(q);
+        }
+    }
+}
+
 struct TensorView {
     std::string name;
     uint32_t    type = 0;
@@ -199,12 +273,21 @@ struct TensorView {
 };
 
 struct GGUFFile {
+    struct MappedPart {
+        int    fd = -1;
+        void*  mapped = nullptr;
+        size_t file_size = 0;
+        size_t data_offset = 0;
+        std::string path;
+    };
+
     int    fd = -1;
     void*  mapped = nullptr;
     size_t file_size = 0;
     const uint8_t* data_base = nullptr;
     size_t data_offset = 0;
     size_t alignment = 32;
+    std::vector<MappedPart> parts;
 
     std::unordered_map<std::string, uint64_t> kv_u64;
     std::unordered_map<std::string, int64_t>  kv_i64;
@@ -218,28 +301,59 @@ struct GGUFFile {
 
     GGUFFile() = default;
     ~GGUFFile() {
-        if (mapped && mapped != MAP_FAILED) munmap(mapped, file_size);
-        if (fd >= 0) close(fd);
+        close_all();
     }
     GGUFFile(const GGUFFile&) = delete;
     GGUFFile& operator=(const GGUFFile&) = delete;
 
-    void open(const std::string& path, bool load_vocab = false, bool map_data = true) {
-        fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("Cannot open GGUF: " + path);
+    void close_all() {
+        for (auto& pt : parts) {
+            if (pt.mapped && pt.mapped != MAP_FAILED) munmap(pt.mapped, pt.file_size);
+            if (pt.fd >= 0) close(pt.fd);
+            pt.mapped = nullptr;
+            pt.fd = -1;
+        }
+        parts.clear();
+        mapped = nullptr;
+        fd = -1;
+        data_base = nullptr;
+    }
+
+    void release_data_mmaps() {
+        for (auto& pt : parts) {
+            if (pt.mapped && pt.mapped != MAP_FAILED) {
+                munmap(pt.mapped, pt.file_size);
+                pt.mapped = nullptr;
+            }
+        }
+        mapped = nullptr;
+        data_base = nullptr;
+    }
+
+    static std::string make_split_path(const std::string& first_path, int part_idx, int split_count) {
+        char pat[32], rep[32];
+        std::snprintf(pat, sizeof(pat), "-00001-of-%05d.gguf", split_count);
+        std::snprintf(rep, sizeof(rep), "-%05d-of-%05d.gguf", part_idx + 1, split_count);
+        size_t pos = first_path.rfind(pat);
+        if (pos == std::string::npos) return "";
+        return first_path.substr(0, pos) + rep + first_path.substr(pos + std::strlen(pat));
+    }
+
+    void open_one_file(const std::string& path, bool load_vocab, bool map_data, bool merge_kv, bool skip_ple_only_shard = false) {
+        int pfd = ::open(path.c_str(), O_RDONLY);
+        if (pfd < 0) throw std::runtime_error("Cannot open GGUF: " + path);
         struct stat st{};
-        if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed: " + path);
-        file_size = size_t(st.st_size);
-        size_t map_len = map_data ? file_size : std::min<size_t>(file_size, 64ULL << 20);
-        void* hdr_map = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (hdr_map == MAP_FAILED) throw std::runtime_error("mmap failed: " + path);
-        mapped = map_data ? hdr_map : nullptr;
+        if (fstat(pfd, &st) != 0) { close(pfd); throw std::runtime_error("fstat failed: " + path); }
+        size_t psize = size_t(st.st_size);
+        size_t map_len = map_data ? psize : std::min<size_t>(psize, 64ULL << 20);
+        void* hdr_map = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, pfd, 0);
+        if (hdr_map == MAP_FAILED) { close(pfd); throw std::runtime_error("mmap failed: " + path); }
 
         const uint8_t* base = reinterpret_cast<const uint8_t*>(hdr_map);
         const uint8_t* p = base;
         const uint8_t* end = base + map_len;
         auto read_bytes = [&](void* dst, size_t n) {
-            if (p + n > end) throw std::runtime_error("Unexpected EOF in GGUF");
+            if (p + n > end) throw std::runtime_error("Unexpected EOF in GGUF: " + path);
             std::memcpy(dst, p, n);
             p += n;
         };
@@ -247,7 +361,7 @@ struct GGUFFile {
         auto read_u64 = [&]() { uint64_t v; read_bytes(&v, 8); return v; };
         auto read_str = [&]() {
             uint64_t len = read_u64();
-            if (p + len > end) throw std::runtime_error("String past EOF");
+            if (p + len > end) throw std::runtime_error("String past EOF: " + path);
             std::string s(reinterpret_cast<const char*>(p), len);
             p += len;
             return s;
@@ -255,11 +369,12 @@ struct GGUFFile {
 
         char magic[4];
         read_bytes(magic, 4);
-        if (std::memcmp(magic, "GGUF", 4) != 0) throw std::runtime_error("Bad GGUF magic");
+        if (std::memcmp(magic, "GGUF", 4) != 0) throw std::runtime_error("Bad GGUF magic: " + path);
         uint32_t version = read_u32();
-        if (version < 2 || version > 3) throw std::runtime_error("Unsupported GGUF version");
+        if (version < 2 || version > 3) throw std::runtime_error("Unsupported GGUF version: " + path);
         uint64_t n_tensors = read_u64();
         uint64_t n_kv      = read_u64();
+        size_t part_align  = 32;
 
         auto skip_scalar = [&](uint32_t vt) -> double {
             switch (vt) {
@@ -304,7 +419,7 @@ struct GGUFFile {
                         else { uint8_t t; read_bytes(&t, 1); v = t; }
                         if (cnt <= 1024) arr.push_back(v);
                     }
-                    if (cnt <= 1024) kv_u64_arr[key] = std::move(arr);
+                    if (cnt <= 1024 && merge_kv) kv_u64_arr[key] = std::move(arr);
                 } else if (et == 5 || et == 11) {
                     std::vector<int64_t> arr;
                     if (cnt <= 1024) arr.reserve(cnt);
@@ -314,7 +429,7 @@ struct GGUFFile {
                         else { int32_t t; read_bytes(&t, 4); v = t; }
                         if (cnt <= 1024) arr.push_back(v);
                     }
-                    if (cnt <= 1024) kv_i64_arr[key] = std::move(arr);
+                    if (cnt <= 1024 && merge_kv) kv_i64_arr[key] = std::move(arr);
                 } else {
                     for (uint64_t j = 0; j < cnt; ++j) skip_scalar(et);
                 }
@@ -324,24 +439,29 @@ struct GGUFFile {
                 else if (vt == 4) { uint32_t t; read_bytes(&t, 4); v = t; }
                 else if (vt == 2) { uint16_t t; read_bytes(&t, 2); v = t; }
                 else { uint8_t t; read_bytes(&t, 1); v = t; }
-                kv_u64[key] = v;
-                kv_i64[key] = int64_t(v);
-                kv_f64[key] = double(v);
-                if (key == "general.alignment") alignment = size_t(v);
+                if (key == "general.alignment") part_align = size_t(v);
+                if (merge_kv) {
+                    kv_u64[key] = v;
+                    kv_i64[key] = int64_t(v);
+                    kv_f64[key] = double(v);
+                    if (key == "general.alignment") alignment = size_t(v);
+                }
             } else if (vt == 11 || vt == 5 || vt == 3 || vt == 1) {
                 int64_t v = 0;
                 if (vt == 11) read_bytes(&v, 8);
                 else if (vt == 5) { int32_t t; read_bytes(&t, 4); v = t; }
                 else if (vt == 3) { int16_t t; read_bytes(&t, 2); v = t; }
                 else { int8_t t; read_bytes(&t, 1); v = t; }
-                kv_i64[key] = v;
-                kv_u64[key] = uint64_t(v);
-                kv_f64[key] = double(v);
+                if (merge_kv) {
+                    kv_i64[key] = v;
+                    kv_u64[key] = uint64_t(v);
+                    kv_f64[key] = double(v);
+                }
             } else if (vt == 6 || vt == 12) {
                 double v = 0;
                 if (vt == 6) { float t; read_bytes(&t, 4); v = t; }
                 else read_bytes(&v, 8);
-                kv_f64[key] = v;
+                if (merge_kv) kv_f64[key] = v;
             } else {
                 skip_scalar(vt);
             }
@@ -349,6 +469,7 @@ struct GGUFFile {
 
         std::vector<TensorView> list;
         list.reserve(n_tensors);
+        bool only_ple = (n_tensors > 0);
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorView tv;
             tv.name = read_str();
@@ -358,25 +479,88 @@ struct GGUFFile {
             tv.offset = size_t(read_u64());
             int64_t rows = tv.ne[1] * tv.ne[2] * tv.ne[3];
             tv.nbytes = ggml_row_bytes(tv.type, tv.ne[0]) * size_t(rows);
+            if (tv.name != "per_layer_token_embd.weight") only_ple = false;
             list.push_back(std::move(tv));
         }
 
+        if (skip_ple_only_shard && only_ple) {
+            munmap(hdr_map, map_len);
+            close(pfd);
+            return;
+        }
+
         size_t pos = size_t(p - base);
-        data_offset = ((pos + alignment - 1) / alignment) * alignment;
+        size_t p_data_off = ((pos + part_align - 1) / part_align) * part_align;
         if (map_data) {
-            data_base = base + data_offset;
+            const uint8_t* p_data_base = base + p_data_off;
             for (auto& tv : list) {
-                tv.data = data_base + tv.offset;
+                if (skip_ple_only_shard && tv.name == "per_layer_token_embd.weight") continue;
+                tv.data = p_data_base + tv.offset;
                 tensors[tv.name] = tv;
             }
+            MappedPart mp;
+            mp.fd = pfd;
+            mp.mapped = hdr_map;
+            mp.file_size = psize;
+            mp.data_offset = p_data_off;
+            mp.path = path;
+            if (parts.empty()) {
+                fd = pfd;
+                mapped = hdr_map;
+                data_base = p_data_base;
+                data_offset = p_data_off;
+            }
+            file_size += psize;
+            parts.push_back(std::move(mp));
         } else {
-            data_base = nullptr;
             for (auto& tv : list) {
                 tv.data = nullptr;
                 tensors[tv.name] = tv;
             }
+            if (parts.empty()) {
+                fd = pfd;
+                data_offset = p_data_off;
+                file_size = psize;
+            }
             munmap(hdr_map, map_len);
+            MappedPart mp;
+            mp.fd = pfd;
+            mp.mapped = nullptr;
+            mp.file_size = psize;
+            mp.data_offset = p_data_off;
+            mp.path = path;
+            parts.push_back(std::move(mp));
         }
+    }
+
+    void open(const std::string& path, bool load_vocab = false, bool map_data = true, bool skip_ple_shard = false) {
+        close_all();
+        file_size = 0;
+        open_one_file(path, load_vocab, map_data, true, false);
+        int split_count = kv_u64.count("split.count") ? int(kv_u64["split.count"]) : 1;
+        if (split_count > 1 && map_data) {
+            for (int idx = 1; idx < split_count; ++idx) {
+                std::string sp = make_split_path(path, idx, split_count);
+                if (sp.empty()) break;
+                struct stat st{};
+                if (stat(sp.c_str(), &st) != 0) {
+                    if (skip_ple_shard) {
+                        fprintf(stderr, "[helios-gguf] Skipping absent split shard %s (using external --ple)\n", sp.c_str());
+                        continue;
+                    }
+                    throw std::runtime_error("Missing split GGUF shard: " + sp);
+                }
+                open_one_file(sp, false, map_data, false, skip_ple_shard);
+            }
+        }
+    }
+
+    void open_merge(const std::string& path) {
+        open_one_file(path, false, true, false, false);
+    }
+
+    bool has(const std::string& name) const {
+        return tensors.find(name) != tensors.end();
     }
 
     const TensorView& get(const std::string& name) const {

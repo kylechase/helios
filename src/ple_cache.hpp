@@ -132,6 +132,12 @@ public:
     inline void dequant_row(const uint8_t* src, float* dst) const {
         if (row_type == GGML_Q4_0) {
             dequant_row_q4_0_host(src, dst, head_dim);
+        } else if (row_type == GGML_Q5_1) {
+            dequant_row_q5_1_host(src, dst, head_dim);
+        } else if (row_type == GGML_IQ4_NL) {
+            dequant_row_iq4_nl_host(src, dst, head_dim);
+        } else if (row_type == GGML_BF16) {
+            dequant_row_bf16_host(src, dst, head_dim);
         } else {
             dequant_row_q8_0_host(src, dst, head_dim);
         }

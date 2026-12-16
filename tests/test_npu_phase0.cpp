@@ -2131,6 +2131,125 @@ static void test_dflash_config_conv_and_candidate_selector() {
     fprintf(stderr, "[PASS] test_dflash_config_conv_and_candidate_selector (config JSON, +1 taps, grouped conv, CandidateSelector greedy/sampled)\n");
 }
 
+static void test_q5_1_q8_0_and_multipart_gguf() {
+    // 1. Q5_1 host dequant parity (32 elements, testing both low 4 bits and high 5th bit in qh)
+    halo::block_q5_1 blk{};
+    blk.d = halo::fp32_to_fp16_host(0.25f);
+    blk.m = halo::fp32_to_fp16_host(-1.5f);
+    uint32_t qh = 0;
+    float expected[32];
+    for (int i = 0; i < 16; ++i) {
+        int q_lo = (i * 3 + 1) & 31;
+        int q_hi = (i * 5 + 7) & 31;
+        blk.qs[i] = uint8_t((q_lo & 0xF) | ((q_hi & 0xF) << 4));
+        if (q_lo & 16) qh |= (1u << i);
+        if (q_hi & 16) qh |= (1u << (i + 16));
+        expected[i]      = 0.25f * float(q_lo) - 1.5f;
+        expected[i + 16] = 0.25f * float(q_hi) - 1.5f;
+    }
+    std::memcpy(blk.qh, &qh, 4);
+    float out_q5[32] = {};
+    halo::dequant_row_q5_1_host(&blk, out_q5, 32);
+    for (int i = 0; i < 32; ++i) {
+        assert(std::fabs(out_q5[i] - expected[i]) < 1e-5f);
+    }
+
+    // 2. Q8_0 host quantize -> dequant round-trip
+    float src_q8[64];
+    for (int i = 0; i < 64; ++i) src_q8[i] = std::sin(float(i) * 0.23f) * 1.75f;
+    std::vector<uint8_t> q8_bytes(halo::ggml_row_bytes(halo::GGML_Q8_0, 64));
+    halo::quantize_row_q8_0_host(src_q8, q8_bytes.data(), 64);
+    float dec_q8[64] = {};
+    halo::dequant_row_q8_0_host(q8_bytes.data(), dec_q8, 64);
+    float max_q8_err = 0.0f;
+    for (int i = 0; i < 64; ++i) max_q8_err = std::max(max_q8_err, std::fabs(src_q8[i] - dec_q8[i]));
+    assert(max_q8_err < 0.02f);
+
+    // 3. BF16 host dequant exactness
+    uint16_t bf16_in[4] = {0x3F80u, 0xC000u, 0x3FC0u, 0x0000u}; // 1.0, -2.0, 1.5, 0.0
+    float bf16_out[4] = {};
+    halo::dequant_row_bf16_host(bf16_in, bf16_out, 4);
+    assert(bf16_out[0] == 1.0f && bf16_out[1] == -2.0f && bf16_out[2] == 1.5f && bf16_out[3] == 0.0f);
+
+    // 4. Multi-part split GGUF auto-discovery + skip_ple_shard + open_merge sidecar MTP
+    auto write_tiny_gguf = [](const fs::path& path,
+                              const std::vector<std::pair<std::string, uint64_t>>& u64_kvs,
+                              const std::vector<std::pair<std::string, std::vector<float>>>& tensors) {
+        fs::create_directories(path.parent_path());
+        std::ofstream f(path, std::ios::binary);
+        assert(f.is_open());
+        auto wu32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
+        auto wu64 = [&](uint64_t v) { f.write(reinterpret_cast<const char*>(&v), 8); };
+        auto wstr = [&](const std::string& s) { wu64(s.size()); f.write(s.data(), s.size()); };
+        wu32(0x46554747u); // "GGUF"
+        wu32(3u);          // version 3
+        wu64(tensors.size());
+        wu64(u64_kvs.size());
+        for (const auto& kv : u64_kvs) {
+            wstr(kv.first);
+            wu32(4u); // UINT32
+            wu32(uint32_t(kv.second));
+        }
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+            wstr(t.first);
+            wu32(1u); // n_dims = 1
+            wu64(t.second.size());
+            wu32(halo::GGML_F32);
+            wu64(off);
+            off += t.second.size() * sizeof(float);
+            off = (off + 31ULL) & ~31ULL;
+        }
+        uint64_t pos = uint64_t(f.tellp());
+        uint64_t pad = ((pos + 31ULL) & ~31ULL) - pos;
+        std::vector<char> z(32, 0);
+        if (pad) f.write(z.data(), pad);
+        for (const auto& t : tensors) {
+            f.write(reinterpret_cast<const char*>(t.second.data()), t.second.size() * sizeof(float));
+            size_t nb = t.second.size() * sizeof(float);
+            size_t tpad = ((nb + 31ULL) & ~31ULL) - nb;
+            if (tpad) f.write(z.data(), tpad);
+        }
+        f.close();
+    };
+
+    fs::path tmp = fs::temp_directory_path() / "helios_multipart_gguf_test";
+    fs::remove_all(tmp);
+    fs::path p1  = tmp / "q38-00001-of-00003.gguf";
+    fs::path p2  = tmp / "q38-00002-of-00003.gguf";
+    fs::path p3  = tmp / "q38-00003-of-00003.gguf";
+    fs::path mtp = tmp / "mtp-q38.gguf";
+    write_tiny_gguf(p1,  {{"qwen4exp.embedding_length", 2560}, {"split.count", 3}}, {{"blk.0.w", {1.25f, 2.5f, 3.75f, 4.0f}}});
+    write_tiny_gguf(p2,  {}, {{"blk.1.w", {9.0f, -8.5f, 7.25f, 6.0f}}});
+    write_tiny_gguf(p3,  {}, {{"per_layer_token_embd.weight", {42.0f, 43.0f}}});
+    write_tiny_gguf(mtp, {}, {{"blk.48.nextn.eh_proj.weight", {-1.0f, 0.5f, 2.0f, -3.5f}}});
+
+    halo::GGUFFile gf;
+    gf.open(p1.string(), true, true, /*skip_ple_shard=*/true);
+    assert(gf.parts.size() == 2); // skipped shard 3 (PLE-only)!
+    assert(gf.has("blk.0.w") && gf.has("blk.1.w"));
+    assert(!gf.has("per_layer_token_embd.weight"));
+    assert(gf.kv_u64.at("qwen4exp.embedding_length") == 2560);
+
+    gf.open_merge(mtp.string());
+    assert(gf.parts.size() == 3);
+    assert(gf.has("blk.48.nextn.eh_proj.weight"));
+    const float* d0 = reinterpret_cast<const float*>(gf.get("blk.0.w").data);
+    const float* d1 = reinterpret_cast<const float*>(gf.get("blk.1.w").data);
+    const float* dm = reinterpret_cast<const float*>(gf.get("blk.48.nextn.eh_proj.weight").data);
+    assert(d0[0] == 1.25f && d0[3] == 4.0f);
+    assert(d1[0] == 9.0f  && d1[1] == -8.5f);
+    assert(dm[0] == -1.0f && dm[3] == -3.5f);
+    assert(gf.file_size == fs::file_size(p1) + fs::file_size(p2) + fs::file_size(mtp));
+
+    gf.release_data_mmaps();
+    for (const auto& pt : gf.parts) {
+        assert(pt.mapped == nullptr);
+    }
+    fs::remove_all(tmp);
+    fprintf(stderr, "[PASS] test_q5_1_q8_0_and_multipart_gguf (Q5_1, Q8_0, BF16, split GGUF + skip_ple_shard + open_merge)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--child-worker") {
         halo::npu::NpuManager mgr;
@@ -2181,6 +2300,7 @@ int main(int argc, char** argv) {
     test_lora_safetensors_and_gguf_loader();
     test_qwen3_tts_pipeline_and_speech_api();
     test_dflash_config_conv_and_candidate_selector();
-    fprintf(stderr, "ALL 29 NPU + SERVER + OFFLOAD + DFLASH2 UNIT TESTS PASSED!\n");
+    test_q5_1_q8_0_and_multipart_gguf();
+    fprintf(stderr, "ALL 30 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF UNIT TESTS PASSED!\n");
     return 0;
 }

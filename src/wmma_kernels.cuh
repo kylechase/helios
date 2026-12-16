@@ -1508,53 +1508,60 @@ __global__ void __launch_bounds__(256, 2) k_hc_up_gated_mean_wmma_q4_tiled(
 // 3. Zero-Sync Parallel Grouped Fused HALO_Q4 MoE Prefill WMMA Kernels (128-Token Tasks!)
 // ============================================================================
 
-// Pass 1: Parallel 64-block histogram of top_idx[0..8*T-1] into g_cnt[0..255] (~5 us vs 982 us!)
+// Pass 1: Parallel 64-block histogram of top_idx[0..top_k*T-1] into g_cnt[0..n_experts-1] (~5 us!)
 __global__ void k_moe_hist_64(
-    const int32_t* __restrict__ top_idx, int32_t* __restrict__ g_cnt, int total)
+    const int32_t* __restrict__ top_idx, int32_t* __restrict__ g_cnt, int total, int n_experts = 256)
 {
-    __shared__ int s_h[256];
+    __shared__ int s_h[512];
     int tid = threadIdx.x;
-    s_h[tid] = 0;
+    for (int e = tid; e < n_experts; e += blockDim.x) s_h[e] = 0;
     __syncthreads();
     int stride = gridDim.x * blockDim.x;
     for (int i = blockIdx.x * blockDim.x + tid; i < total; i += stride) {
         atomicAdd(&s_h[top_idx[i]], 1);
     }
     __syncthreads();
-    if (s_h[tid] > 0) atomicAdd(&g_cnt[tid], s_h[tid]);
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        if (s_h[e] > 0) atomicAdd(&g_cnt[e], s_h[e]);
+    }
 }
 
-// Pass 2: Prefix sum + MoETask list build + reset g_cnt[0..255] to 0 (~3 us!)
+// Pass 2: Prefix sum + MoETask list build + reset g_cnt[0..n_experts-1] to 0 (~3 us!)
 __global__ void k_moe_prefix_and_tasks(
     int32_t* __restrict__ g_cnt, int32_t* __restrict__ g_cur,
-    MoETask* __restrict__ tasks, int32_t* __restrict__ n_tasks_out)
+    MoETask* __restrict__ tasks, int32_t* __restrict__ n_tasks_out, int n_experts = 256)
 {
-    int e = threadIdx.x;
-    int cnt = g_cnt[e];
-    g_cnt[e] = 0; // reset for next layer (zero hipMemsetAsync!)
-    int n_t = (cnt + 127) >> 7;
-    __shared__ int s_cnt[256], s_off[257], s_nt[256], s_toff[257];
-    s_cnt[e] = cnt;
-    s_nt[e]  = n_t;
+    int tid = threadIdx.x;
+    __shared__ int s_cnt[512], s_off[513], s_nt[512], s_toff[513];
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        int cnt = g_cnt[e];
+        g_cnt[e] = 0; // reset for next layer (zero hipMemsetAsync!)
+        s_cnt[e] = cnt;
+        s_nt[e]  = (cnt + 127) >> 7;
+    }
     __syncthreads();
-    if (e == 0) {
+    if (tid == 0) {
         int acc = 0, tacc = 0;
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; i < n_experts; ++i) {
             s_off[i] = acc; acc += s_cnt[i];
             s_toff[i] = tacc; tacc += s_nt[i];
         }
-        s_off[256] = acc;
-        s_toff[256] = tacc;
+        s_off[n_experts] = acc;
+        s_toff[n_experts] = tacc;
         n_tasks_out[0] = tacc;
     }
     __syncthreads();
-    int base = s_off[e];
-    g_cur[e] = base;
-    int tbase = s_toff[e];
-    for (int k = 0; k < n_t; ++k) {
-        int st = base + k * 128;
-        int len = min(128, cnt - k * 128);
-        tasks[tbase + k] = {e, st, len, 0};
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        int cnt = s_cnt[e];
+        int n_t = s_nt[e];
+        int base = s_off[e];
+        g_cur[e] = base;
+        int tbase = s_toff[e];
+        for (int k = 0; k < n_t; ++k) {
+            int st = base + k * 128;
+            int len = min(128, cnt - k * 128);
+            tasks[tbase + k] = {e, st, len, 0};
+        }
     }
 }
 
@@ -1586,13 +1593,14 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
     const __half* __restrict__ X_fp16,
     const int32_t* __restrict__ pad_to_pair,
     const MoETask* __restrict__ tasks, const int32_t* __restrict__ n_tasks_ptr,
-    __half* __restrict__ inter_pad_fp16)
+    __half* __restrict__ inter_pad_fp16,
+    int D = 2048, int FF = 512, int top_k = 8)
 {
     constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 128;
     constexpr int BK = 2;
-    constexpr int NB = 2048 >> 5; // 64
-    constexpr size_t SC_OFF = NB * 16;
+    const int NB = D >> 5;
+    const size_t SC_OFF = size_t(NB) * 16;
     constexpr int ACT_STRIDE = BN + 1;           // 129 uint4
     constexpr int ACT_U4 = BK * 4 * ACT_STRIDE;  // 16,512 B
     constexpr int EPI_STRIDE = 64 + 8;           // 72 halfs
@@ -1616,7 +1624,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
     } sh;
 
     if (tid < 128) {
-        s_tok[tid] = (tid < m) ? (pad_to_pair[t0 + tid] >> 3) : -1;
+        s_tok[tid] = (tid < m) ? (pad_to_pair[t0 + tid] / top_k) : -1;
     }
     __syncthreads();
 
@@ -1653,7 +1661,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
         for (int i = 0; i < 4; ++i) {
             int tk_i = tok_idx[i];
             a_data[i] = (tk_i >= 0)
-                ? *reinterpret_cast<const uint4*>(X_fp16 + size_t(tk_i) * 2048 + x_koff)
+                ? *reinterpret_cast<const uint4*>(X_fp16 + size_t(tk_i) * D + x_koff)
                 : make_uint4(0, 0, 0, 0);
         }
     };
@@ -1721,7 +1729,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_pair_wmma_128(
         int tr = flat >> 3;        // 0..127
         int c8 = (flat & 7) * 8;   // 0..56 step 8
         if (tr < m) {
-            *reinterpret_cast<uint4*>(inter_pad_fp16 + size_t(t0 + tr) * 512 + bn + c8) =
+            *reinterpret_cast<uint4*>(inter_pad_fp16 + size_t(t0 + tr) * FF + bn + c8) =
                 *reinterpret_cast<const uint4*>(sh.s_out + tr * EPI_STRIDE + c8);
         }
     }
@@ -1734,13 +1742,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
     const uint8_t* __restrict__ W_down, size_t rb, size_t exp_stride,
     const __half* __restrict__ inter_pad_fp16,
     const MoETask* __restrict__ tasks, const int32_t* __restrict__ n_tasks_ptr,
-    __half* __restrict__ down_pad_fp16)
+    __half* __restrict__ down_pad_fp16,
+    int D = 2048, int FF = 512)
 {
     constexpr bool IS_Q4_1 = (QMODE == 1 || QMODE == 2);
     constexpr int BN = 128;
     constexpr int BK = 2;
-    constexpr int NB = 512 >> 5; // 16
-    constexpr size_t SC_OFF = NB * 16;
+    const int NB = FF >> 5;
+    const size_t SC_OFF = size_t(NB) * 16;
     constexpr int ACT_STRIDE = BN + 1;
     constexpr int ACT_U4 = BK * 4 * ACT_STRIDE; // 16,512 B
     constexpr int EPI_TOKENS = 64;
@@ -1790,7 +1799,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
         for (int i = 0; i < 4; ++i) {
             int tr = x_t0 + i * 32;
             a_data[i] = (tr < m)
-                ? *reinterpret_cast<const uint4*>(inter_pad_fp16 + size_t(t0 + tr) * 512 + x_koff)
+                ? *reinterpret_cast<const uint4*>(inter_pad_fp16 + size_t(t0 + tr) * FF + x_koff)
                 : make_uint4(0, 0, 0, 0);
         }
     };
@@ -1859,7 +1868,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_wmma(
             int c8 = (flat & 15) * 8;  // 0..120 step 8
             int lt = part * 64 + tr;
             if (lt < m) {
-                *reinterpret_cast<uint4*>(down_pad_fp16 + size_t(t0 + lt) * 2048 + bn + c8) =
+                *reinterpret_cast<uint4*>(down_pad_fp16 + size_t(t0 + lt) * D + bn + c8) =
                     *reinterpret_cast<const uint4*>(sh.s_out + tr * EPI_STRIDE + c8);
             }
         }
@@ -2251,15 +2260,15 @@ __global__ void __launch_bounds__(128, 2) k_gdn_phase2_wmma(
 // ============================================================================
 template<bool Z_IS_FP16 = false>
 __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
-    const void*  __restrict__ qkv_conv_raw, // [T, 8192] float (or __half when Z_IS_FP16=true): Q, K, V
-    const void*  __restrict__ qkvz_raw,     // [T, 12288] float (or __half when Z_IS_FP16=true): Z at +8192
-    const float* __restrict__ ba,           // [T, 64]: beta_raw[0..31], alpha_raw[32..63]
-    const float* __restrict__ ssm_a,        // [32]
-    const float* __restrict__ ssm_dt,       // [32]
+    const void*  __restrict__ qkv_conv_raw, // [T, qkv_dim] float (or __half when Z_IS_FP16=true): Q, K, V
+    const void*  __restrict__ qkvz_raw,     // [T, qkvz_dim] float (or __half when Z_IS_FP16=true): Z at +qkv_dim
+    const float* __restrict__ ba,           // [T, 2*n_vh]: beta_raw[0..n_vh-1], alpha_raw[n_vh..2*n_vh-1]
+    const float* __restrict__ ssm_a,        // [n_vh]
+    const float* __restrict__ ssm_dt,       // [n_vh]
     const float* __restrict__ ssm_norm,     // [128]
     StateSlot* __restrict__ slot,
-    __half* __restrict__ out_fp16,          // [T, 4096] direct FP16 output for ssm_out!
-    int T, float eps)
+    __half* __restrict__ out_fp16,          // [T, z_dim] direct FP16 output for ssm_out!
+    int T, float eps, int n_vh = 32)
 {
     constexpr int D = 128;
     constexpr int K_ROWS = 2;       // 2 state rows per lane -> 8 waves * 16 = 128 rows
@@ -2268,6 +2277,10 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
     constexpr int K_W = 4;          // 4 tokens per window
     constexpr int K_AHEAD = 3;      // 3 windows prefetched ahead
     constexpr float Q_SCALE = 0.08838834764831845f; // 1/sqrt(128)
+    const size_t z_dim    = size_t(n_vh) * D;
+    const size_t qkv_dim  = 4096 + z_dim;
+    const size_t qkvz_dim = qkv_dim + z_dim;
+    const size_t ba_dim   = size_t(n_vh) * 2;
 
     const int hv = blockIdx.x;
     const int hk = hv & 15;
@@ -2303,10 +2316,10 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
     const size_t k_off    = size_t(2048 + hk * D) + lane * 4;
     const float*  qkv_f32 = reinterpret_cast<const float*>(qkv_conv_raw);
     const __half* qkv_f16 = reinterpret_cast<const __half*>(qkv_conv_raw);
-    const float*  z_f32   = reinterpret_cast<const float*>(qkvz_raw) + 8192 + hv * D + lane * 4;
-    const __half* z_f16   = reinterpret_cast<const __half*>(qkvz_raw) + 8192 + hv * D + lane * 4;
-    // Even lanes load alpha_raw (col 32+hv), odd lanes load beta_raw (col hv)
-    const float* gate_src = ba + hv + ((lane & 1) == 0 ? 32 : 0);
+    const float*  z_f32   = reinterpret_cast<const float*>(qkvz_raw) + qkv_dim + hv * D + lane * 4;
+    const __half* z_f16   = reinterpret_cast<const __half*>(qkvz_raw) + qkv_dim + hv * D + lane * 4;
+    // Even lanes load alpha_raw (col n_vh+hv), odd lanes load beta_raw (col hv)
+    const float* gate_src = ba + hv + ((lane & 1) == 0 ? n_vh : 0);
     const float a_h = ssm_a[hv];
     const float dt_h = ssm_dt[hv];
     const int qk_slot = ((lane & 7) * K_LANES) + (lane >> 3);
@@ -2325,15 +2338,15 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
     auto load_win = [&](int w, Win& r) {
         size_t t = size_t(min(w * K_W + load_tok, last));
         if constexpr (Z_IS_FP16) {
-            r.x0 = *reinterpret_cast<const uint2*>(qkv_f16 + t * 8192 + src0_off);
-            if (qk_wave) r.x1 = *reinterpret_cast<const uint2*>(qkv_f16 + t * 8192 + k_off);
-            else         r.x1 = *reinterpret_cast<const uint2*>(z_f16   + t * 12288);
+            r.x0 = *reinterpret_cast<const uint2*>(qkv_f16 + t * qkv_dim + src0_off);
+            if (qk_wave) r.x1 = *reinterpret_cast<const uint2*>(qkv_f16 + t * qkv_dim + k_off);
+            else         r.x1 = *reinterpret_cast<const uint2*>(z_f16   + t * qkvz_dim);
         } else {
-            r.x0 = *reinterpret_cast<const float4*>(qkv_f32 + t * 8192 + src0_off);
-            if (qk_wave) r.x1 = *reinterpret_cast<const float4*>(qkv_f32 + t * 8192 + k_off);
-            else         r.x1 = *reinterpret_cast<const float4*>(z_f32   + t * 12288);
+            r.x0 = *reinterpret_cast<const float4*>(qkv_f32 + t * qkv_dim + src0_off);
+            if (qk_wave) r.x1 = *reinterpret_cast<const float4*>(qkv_f32 + t * qkv_dim + k_off);
+            else         r.x1 = *reinterpret_cast<const float4*>(z_f32   + t * qkvz_dim);
         }
-        r.gate = gate_src[t * 64];
+        r.gate = gate_src[t * ba_dim];
     };
 
     auto commit_win = [&](const Win& r, int lds, int zslot) {
@@ -2396,7 +2409,7 @@ __global__ void __launch_bounds__(256) k_gdn_prefill_fused_fp16(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) ss += wmma_xor_lane_f(ss, off);
         float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
-        __half* dst = out_fp16 + size_t(t) * 4096 + hv * 128;
+        __half* dst = out_fp16 + size_t(t) * z_dim + hv * 128;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             int idx = r * 32 + lane;
@@ -2525,13 +2538,17 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     int pos0, int T,
     const __half* __restrict__ k_scales = nullptr,
     const __half* __restrict__ v_scales = nullptr,
-    const __half* __restrict__ qfull_fp16 = nullptr)
+    const __half* __restrict__ qfull_fp16 = nullptr,
+    int n_qh = 16)
 {
     const __half* k_cache = reinterpret_cast<const __half*>(k_cache_v);
     const __half* v_cache = reinterpret_cast<const __half*>(v_cache_v);
     const int8_t* k_q8    = reinterpret_cast<const int8_t*>(k_cache_v);
     const int8_t* v_q8    = reinterpret_cast<const int8_t*>(v_cache_v);
-    int qb = blockIdx.x, hq = blockIdx.y, hk = hq >> 3;
+    const int gqa = n_qh >> 1;
+    const size_t q_dim = size_t(n_qh) * 256;
+    const size_t q_full_dim = size_t(n_qh) * 512;
+    int qb = blockIdx.x, hq = blockIdx.y, hk = hq / gqa;
     int q0 = qb * 32;
     int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     int ln15 = lane & 15, hi = lane >> 4;
@@ -2553,7 +2570,7 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
     // 128 threads load 32 rows -> 4 threads per row, each loads 64 floats (16 float4)!
     int qr = tid >> 2, qc4 = (tid & 3) * 64;
     if (q0 + qr < T) {
-        const float4* qs = reinterpret_cast<const float4*>(q_all + size_t(q0 + qr) * 4096 + hq * 256 + qc4);
+        const float4* qs = reinterpret_cast<const float4*>(q_all + size_t(q0 + qr) * q_dim + hq * 256 + qc4);
         __half2* qd = reinterpret_cast<__half2*>(&sQ[qr][qc4]);
         #pragma unroll
         for (int i = 0; i < 16; ++i) {
@@ -2775,9 +2792,9 @@ __global__ void __launch_bounds__(128, 2) k_qsa_flash2_wmma(
         int q = q0 + r;
         if (q < T) {
             float inv_l = (s_l[r] > 0.0f) ? (1.0f / s_l[r]) : 0.0f;
-            const float* gr   = gate_all   ? (gate_all   + size_t(q) * 4096 + hq * 256 + w_d)       : nullptr;
-            const __half* grh = qfull_fp16 ? (qfull_fp16 + size_t(q) * 8192 + hq * 512 + 256 + w_d) : nullptr;
-            OT* out_r       = attn_out + size_t(q) * 4096 + hq * 256 + w_d;
+            const float* gr   = gate_all   ? (gate_all   + size_t(q) * q_dim + hq * 256 + w_d)       : nullptr;
+            const __half* grh = qfull_fp16 ? (qfull_fp16 + size_t(q) * q_full_dim + hq * 512 + 256 + w_d) : nullptr;
+            OT* out_r       = attn_out + size_t(q) * q_dim + hq * 256 + w_d;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int d = j * 16 + ln15;
