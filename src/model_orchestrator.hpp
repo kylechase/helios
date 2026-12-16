@@ -108,6 +108,7 @@ struct ManagedModelSlot {
     std::string   load_stage;
     std::string   last_error;
     double        observed_rss_gb = 0.0;
+    double        observed_gpu_delta_gb = 0.0;
     int64_t       last_used_ms = 0;
     int64_t       loaded_at_ms = 0;
     int           active_requests = 0;
@@ -117,6 +118,13 @@ struct ManagedModelSlot {
     std::string   last_memory_json;
     double        last_decode_tps = 0.0;
     double        last_draft_accept = 0.0;
+    uint64_t      prev_gen_toks = 0;
+    double        prev_decode_sec = 0.0;
+    uint64_t      prev_draft_tot = 0;
+    uint64_t      prev_draft_acc = 0;
+    uint64_t      disk_cache_entries = 0;
+    uint64_t      disk_cache_hits = 0;
+    double        disk_cache_gb = 0.0;
 
     std::thread   log_reader_thr;
 };
@@ -435,6 +443,7 @@ public:
             return false;
         }
 
+        double mem_used_before = mem_reader().used_gb;
         std::vector<std::string> argv_str = build_worker_argv(prof, port);
         pid_t pid = ::fork();
         if (pid < 0) {
@@ -512,18 +521,21 @@ public:
         }
 
         double rss = read_pid_rss_gb(pid);
+        double delta_gb = std::max(0.0, mem_reader().used_gb - mem_used_before);
+        double footprint_gb = std::max(rss, delta_gb);
         {
             std::lock_guard<std::mutex> lk2(mu_);
             auto& s = *slots_[id];
             s.state = ModelRunState::READY;
             s.load_pct = 100;
             s.load_stage = "Ready";
-            s.observed_rss_gb = rss;
-            if (rss > 0.5) s.profile.estimated_ram_gb = rss;
+            s.observed_gpu_delta_gb = delta_gb;
+            s.observed_rss_gb = footprint_gb;
+            if (footprint_gb > 1.0) s.profile.estimated_ram_gb = footprint_gb;
             s.loaded_at_ms = now_ms();
             s.last_used_ms = s.loaded_at_ms;
         }
-        logs.push("hub", "[helios-hub] Model '" + id + "' READY (pid=" + std::to_string(pid) + ", rss=" + fmt_gb(rss) + " GiB)");
+        logs.push("hub", "[helios-hub] Model '" + id + "' READY (pid=" + std::to_string(pid) + ", footprint=" + fmt_gb(footprint_gb) + " GiB, rss=" + fmt_gb(rss) + " GiB)");
         cv_.notify_all();
         notify_ui();
         return true;
@@ -568,6 +580,13 @@ public:
                 s.port = 0;
                 s.upstream_port = 0;
                 s.observed_rss_gb = 0.0;
+                s.observed_gpu_delta_gb = 0.0;
+                s.last_decode_tps = 0.0;
+                s.last_draft_accept = 0.0;
+                s.prev_gen_toks = 0;
+                s.prev_decode_sec = 0.0;
+                s.prev_draft_tot = 0;
+                s.prev_draft_acc = 0;
                 s.state = ModelRunState::UNLOADED;
                 s.load_pct = 0;
                 s.load_stage.clear();
@@ -687,6 +706,11 @@ public:
                 << ",\"kv_quant\":\"" << json_escape(s.profile.kv_quant) << "\""
                 << ",\"ple_mode\":\"" << json_escape(s.profile.ple_mode) << "\""
                 << ",\"reasoning_effort\":\"" << json_escape(s.profile.reasoning_effort) << "\""
+                << ",\"decode_tps\":" << s.last_decode_tps
+                << ",\"draft_accept_pct\":" << s.last_draft_accept
+                << ",\"disk_cache_entries\":" << s.disk_cache_entries
+                << ",\"disk_cache_hits\":" << s.disk_cache_hits
+                << ",\"disk_cache_gb\":" << s.disk_cache_gb
                 << ",\"aliases\":[";
             for (size_t i = 0; i < s.profile.aliases.size(); ++i) {
                 if (i) oss << ",";
@@ -935,7 +959,7 @@ private:
                             changed = true;
                             continue;
                         }
-                        s.observed_rss_gb = read_pid_rss_gb(s.pid);
+                        s.observed_rss_gb = std::max(read_pid_rss_gb(s.pid), s.observed_gpu_delta_gb);
                         if (s.profile.runner == "helios" && s.upstream_port > 0) {
                             poll_mem.push_back({s.profile.id, s.upstream_port});
                         }
@@ -948,13 +972,61 @@ private:
                 }
             }
 
-            // Poll /v1/memory on running native Helios workers outside lock
+            // Poll /v1/memory & /metrics on running native Helios workers outside lock
+            auto parse_prom_metric = [](const std::string& text, const char* name, double& out_val) -> bool {
+                size_t nlen = std::strlen(name);
+                size_t pos = 0;
+                while (pos < text.size()) {
+                    size_t nl = text.find('\n', pos);
+                    if (nl == std::string::npos) nl = text.size();
+                    if (nl - pos > nlen + 1 && text[pos] != '#' &&
+                        text.compare(pos, nlen, name) == 0 &&
+                        (text[pos + nlen] == ' ' || text[pos + nlen] == '\t')) {
+                        out_val = std::strtod(text.c_str() + pos + nlen + 1, nullptr);
+                        return true;
+                    }
+                    pos = nl + 1;
+                }
+                return false;
+            };
             for (const auto& pm : poll_mem) {
                 auto mr = http_request_simple("GET", "http://127.0.0.1:" + std::to_string(pm.second) + "/v1/memory", "", 1000);
-                if (mr.ok && !mr.body.empty()) {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    auto it = slots_.find(pm.first);
-                    if (it != slots_.end()) it->second->last_memory_json = mr.body;
+                auto pr = http_request_simple("GET", "http://127.0.0.1:" + std::to_string(pm.second) + "/metrics", "", 1000);
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = slots_.find(pm.first);
+                if (it == slots_.end()) continue;
+                auto& s = *it->second;
+                if (mr.ok && !mr.body.empty()) s.last_memory_json = mr.body;
+                if (pr.ok && !pr.body.empty()) {
+                    double gen_toks = 0, dec_s = 0, dr_tot = 0, dr_acc = 0, dc_ent = 0, dc_bytes = 0, dc_hits = 0;
+                    bool has_g = parse_prom_metric(pr.body, "helios_generated_tokens_total", gen_toks);
+                    bool has_s = parse_prom_metric(pr.body, "helios_generation_seconds_total", dec_s);
+                    if (has_g && has_s) {
+                        uint64_t gt = uint64_t(std::max(0.0, gen_toks));
+                        double dt = dec_s - s.prev_decode_sec;
+                        if (gt > s.prev_gen_toks && dt > 1e-4) {
+                            s.last_decode_tps = double(gt - s.prev_gen_toks) / dt;
+                        } else if (gt > 0 && dec_s > 1e-4 && s.last_decode_tps <= 0.0) {
+                            s.last_decode_tps = double(gt) / dec_s;
+                        }
+                        s.prev_gen_toks = gt;
+                        s.prev_decode_sec = dec_s;
+                    }
+                    if (parse_prom_metric(pr.body, "helios_speculative_draft_tokens_total", dr_tot) &&
+                        parse_prom_metric(pr.body, "helios_speculative_draft_accepted_total", dr_acc)) {
+                        uint64_t dtn = uint64_t(std::max(0.0, dr_tot));
+                        uint64_t dan = uint64_t(std::max(0.0, dr_acc));
+                        if (dtn > s.prev_draft_tot) {
+                            s.last_draft_accept = 100.0 * double(dan - s.prev_draft_acc) / double(dtn - s.prev_draft_tot);
+                        } else if (dtn > 0 && s.last_draft_accept <= 0.0) {
+                            s.last_draft_accept = 100.0 * double(dan) / double(dtn);
+                        }
+                        s.prev_draft_tot = dtn;
+                        s.prev_draft_acc = dan;
+                    }
+                    if (parse_prom_metric(pr.body, "helios_disk_cache_entries", dc_ent)) s.disk_cache_entries = uint64_t(std::max(0.0, dc_ent));
+                    if (parse_prom_metric(pr.body, "helios_disk_cache_hits_total", dc_hits)) s.disk_cache_hits = uint64_t(std::max(0.0, dc_hits));
+                    if (parse_prom_metric(pr.body, "helios_disk_cache_bytes", dc_bytes)) s.disk_cache_gb = dc_bytes / (1024.0 * 1024.0 * 1024.0);
                 }
             }
 

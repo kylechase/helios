@@ -1,11 +1,13 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Cpu,
   Layers,
   MessageSquare,
+  Moon,
   Search,
   Sliders,
   Sparkles,
+  Sun,
   Terminal,
   Zap,
 } from 'lucide-react';
@@ -38,6 +40,16 @@ export const AppShell: React.FC<AppShellProps> = ({
   models,
   children,
 }) => {
+  const [lightMode, setLightMode] = useState<boolean>(() => {
+    try { return localStorage.getItem('helios_theme') === 'light'; } catch { return false; }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('light', lightMode);
+    document.documentElement.classList.toggle('dark', !lightMode);
+    try { localStorage.setItem('helios_theme', lightMode ? 'light' : 'dark'); } catch {}
+  }, [lightMode]);
+
   const readyCount = models.filter((m) => m.state === 'ready').length;
   const loadingCount = models.filter((m) => m.state === 'loading' || m.state === 'evicting' || m.state === 'compacting').length;
   const backendLabel =
@@ -68,9 +80,16 @@ export const AppShell: React.FC<AppShellProps> = ({
                   {system?.hub_mode ? 'HUB' : 'NODE'}
                 </span>
               </div>
-              <p className="text-[11px] text-slate-400 truncate max-w-[140px]">{backendLabel}</p>
+              <p className="text-[11px] text-slate-400 truncate max-w-[120px]">{backendLabel}</p>
             </div>
           </div>
+          <button
+            onClick={() => setLightMode((v) => !v)}
+            title={lightMode ? 'Switch to dark theme' : 'Switch to light theme'}
+            className="rounded-lg border border-white/[0.08] bg-white/[0.03] p-1.5 text-slate-400 hover:text-amber-300 transition"
+          >
+            {lightMode ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
+          </button>
         </div>
 
         {/* Cmd+K Search Trigger */}

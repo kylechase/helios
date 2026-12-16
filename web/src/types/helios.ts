@@ -86,6 +86,11 @@ export interface ManagedModel {
   kv_quant: string;
   ple_mode: string;
   reasoning_effort: string;
+  decode_tps?: number;
+  draft_accept_pct?: number;
+  disk_cache_entries?: number;
+  disk_cache_hits?: number;
+  disk_cache_gb?: number;
   aliases: string[];
   capabilities: ModelCapabilities;
   memory?: Record<string, unknown>;

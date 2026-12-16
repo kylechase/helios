@@ -5,7 +5,9 @@ import {
   Code2,
   Copy,
   Cpu,
+  Database,
   Flame,
+  Gauge,
   Layers,
   Loader2,
   Power,
@@ -313,6 +315,90 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
             {system?.npu?.enabled ? 'NPU sidecar suite online' : 'GPU-only inference profile'}
           </div>
         </div>
+      </section>
+
+      {/* Inference & Cache Diagnostics Row */}
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {(() => {
+          const activeHelios = models.find((m) => m.state === 'ready' && m.runner === 'helios');
+          const curTps = activeHelios?.decode_tps || 0;
+          const curDraft = activeHelios?.draft_accept_pct || 0;
+          const engMem = (activeHelios?.memory as { engine?: Record<string, unknown> } | undefined)?.engine;
+          const pleInfo = engMem?.ple as { mode?: string; hit_rate?: number; cache_mb?: number; nvme_reads?: number } | undefined;
+          const dcEntries = activeHelios?.disk_cache_entries ?? 0;
+          const dcHits = activeHelios?.disk_cache_hits ?? 0;
+          const dcGb = activeHelios?.disk_cache_gb ?? 0;
+          return (
+            <>
+              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-400">Live Decode Throughput</span>
+                  <Gauge className="h-4 w-4 text-cyan-400" />
+                </div>
+                <div className="mt-2 flex items-baseline justify-between">
+                  <span className="text-2xl font-semibold font-mono tabular-nums text-white">
+                    {curTps > 0 ? `${curTps.toFixed(1)}` : '—'}
+                    <span className="text-xs text-slate-500 font-normal ml-1">tok/s</span>
+                  </span>
+                  <span className="font-mono text-xs text-emerald-300 tabular-nums">
+                    {curDraft > 0 ? `draft ${curDraft.toFixed(0)}%` : activeHelios ? activeHelios.id : 'idle'}
+                  </span>
+                </div>
+                <div className="mt-2">
+                  <Sparkline values={history.map((h) => h.decodeTps)} max={120} color="#22d3ee" />
+                </div>
+                <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
+                  {activeHelios ? `${activeHelios.quant_profile} · kv=${activeHelios.kv_quant}` : 'Start a Helios model to monitor tok/s'}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-400">Speculative Draft Accept</span>
+                  <Sparkles className="h-4 w-4 text-emerald-400" />
+                </div>
+                <div className="mt-2 flex items-baseline justify-between">
+                  <span className="text-2xl font-semibold font-mono tabular-nums text-white">
+                    {curDraft > 0 ? `${curDraft.toFixed(1)}%` : '—'}
+                  </span>
+                  <span className="font-mono text-xs text-slate-400">MTP / DFlash2</span>
+                </div>
+                <div className="mt-2">
+                  <Sparkline values={history.map((h) => h.draftAcceptPct)} max={100} color="#34d399" />
+                </div>
+                <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
+                  Real-time acceptance ratio from worker /metrics
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-400">NVMe Prefix & PLE Caches</span>
+                  <Database className="h-4 w-4 text-amber-400" />
+                </div>
+                <div className="mt-2.5 space-y-1.5 text-xs font-mono tabular-nums">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Prefix DiskStore</span>
+                    <span className="text-slate-200">{dcEntries} ckpts · {dcGb.toFixed(2)} GiB</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Prefix Restore Hits</span>
+                    <span className="text-emerald-300">{dcHits}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">PLE Engram Cache</span>
+                    <span className="text-sky-300">
+                      {pleInfo?.mode ? `${pleInfo.mode} (${pleInfo.cache_mb ?? 512} MiB)` : activeHelios?.ple_mode || '—'}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-2 text-[11px] font-mono text-slate-500 truncate">
+                  {activeHelios ? `Worker #${activeHelios.pid} · port ${activeHelios.port}` : 'No active native worker'}
+                </div>
+              </div>
+            </>
+          );
+        })()}
       </section>
 
       {showRawTelemetry && system && (

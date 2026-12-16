@@ -1,0 +1,57 @@
+# Helios Hub All-In-One Image (extends lean helios:main with external runners)
+#
+# Keeps `Dockerfile` (`helios:main`) lean for pure Helios GPU+NPU deployments, while
+# `Dockerfile.hub` compiles a glibc-2.39-matched static Vulkan `llama-server` on
+# Ubuntu 24.04 and copies `sd-server` + CPU `fermion` (Phonon ASR) from an existing
+# runner image so a single `helios:hub` container replaces `llama-swap`.
+#
+# Build (after building helios:main):
+#   docker build -f Dockerfile.hub -t helios:hub .
+
+ARG HELIOS_BASE=helios:main
+ARG RUNNERS_IMAGE=llama-swap-llama-swap:latest
+ARG LLAMA_REF=b12977
+ARG MARCH=znver4
+
+FROM ubuntu:24.04 AS llama-builder
+ARG LLAMA_REF
+ARG MARCH
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential cmake ninja-build \
+        libvulkan-dev glslc spirv-headers spirv-tools libshaderc-dev glslang-tools \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src-llama
+RUN git clone --depth 1 --branch "${LLAMA_REF}" https://github.com/ggml-org/llama.cpp .
+RUN cmake -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_FLAGS="-march=${MARCH} -mtune=${MARCH}" \
+      -DCMAKE_CXX_FLAGS="-march=${MARCH} -mtune=${MARCH}" \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DGGML_VULKAN=ON \
+      -DGGML_NATIVE=OFF \
+      -DGGML_OPENMP=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+      -DLLAMA_BUILD_EXAMPLES=OFF \
+      -DLLAMA_BUILD_SERVER=ON \
+    && cmake --build build -j"$(nproc)" --target llama-server \
+    && strip build/bin/llama-server
+
+FROM ${RUNNERS_IMAGE} AS runners
+FROM ${HELIOS_BASE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Vulkan runtime for static Vulkan llama-server + sd-server (ROCm HIP & XRT already in helios:main)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libvulkan1 mesa-vulkan-drivers libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Native Ubuntu 24.04 (glibc 2.39) static Vulkan llama-server + sd-server + Phonon ASR
+COPY --from=llama-builder /src-llama/build/bin/llama-server /usr/local/bin/llama-server
+COPY --from=runners /app/sd-server /usr/local/bin/sd-server
+COPY --from=runners /sd.cpp /sd.cpp
+COPY --from=runners /opt/uv-python /opt/uv-python
+COPY --from=runners /opt/phonon /opt/phonon
+
+ENV PATH="/usr/local/bin:/opt/phonon/bin:${PATH}"

@@ -515,14 +515,17 @@ public:
             return false;
         }
 
-        // Extract "model" from JSON body (if JSON); otherwise fall through to local NPU (e.g. multipart audio)
+        // Extract "model" from JSON body OR multipart form-data (e.g. /v1/audio/transcriptions for phonon-2.5-en)
         std::string req_model;
-        if (!body.empty() && body[0] == '{') {
+        bool is_json_body = (!body.empty() && body[0] == '{');
+        if (is_json_body) {
             JsonParser jp{body, 0};
             JsonVal root = jp.parse();
             if (root.type == JsonVal::J_OBJ && root.has("model") && root.at("model").type == JsonVal::J_STR) {
                 req_model = root.at("model").str;
             }
+        } else if (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") {
+            req_model = OpenAIServer::extract_multipart_field(body, "model");
         }
         // If no model specified on chat/completions, default to the first ready/configured helios/command model
         if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
@@ -557,6 +560,36 @@ public:
         const auto* prof = cfg.find_by_id_or_alias(resolved);
         if (prof && prof->runner == "npu") return false;
 
+        // Apply optional request rewrites (use_model_name / strip_params / override_params)
+        std::string fwd_body = body;
+        if (prof && (!prof->use_model_name.empty() || !prof->strip_params.empty() || !prof->override_params.empty())) {
+            if (is_json_body) {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                if (root.type == JsonVal::J_OBJ) {
+                    if (!prof->use_model_name.empty()) {
+                        JsonVal mv; mv.type = JsonVal::J_STR; mv.str = prof->use_model_name;
+                        root.obj["model"] = std::move(mv);
+                    }
+                    for (const auto& k : prof->strip_params) root.obj.erase(k);
+                    for (const auto& kv : prof->override_params) root.obj[kv.first] = kv.second;
+                    fwd_body = json_stringify(root);
+                }
+            } else if (!prof->use_model_name.empty() && !req_model.empty() && req_model != prof->use_model_name) {
+                // Rewrite multipart model field value in place
+                size_t p = fwd_body.find("name=\"model\"");
+                if (p != std::string::npos) {
+                    size_t sep = fwd_body.find("\r\n\r\n", p);
+                    if (sep != std::string::npos) {
+                        size_t val_pos = fwd_body.find(req_model, sep + 4);
+                        if (val_pos != std::string::npos && val_pos < sep + 64) {
+                            fwd_body.replace(val_pos, req_model.size(), prof->use_model_name);
+                        }
+                    }
+                }
+            }
+        }
+
         // Acquire upstream (auto-loads + smart eviction + coalescing)
         auto lease = orchestrator->acquire(resolved);
         if (!lease.ok) {
@@ -564,7 +597,7 @@ public:
             return true;
         }
 
-        bool ok = http_proxy_stream(fd, lease.host, lease.port, method, path, headers_lower, body);
+        bool ok = http_proxy_stream(fd, lease.host, lease.port, method, path, headers_lower, fwd_body);
         orchestrator->release(lease.model_id);
         if (!ok) {
             send_api_json(fd, 502, "{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}");

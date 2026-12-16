@@ -21,6 +21,7 @@ import {
   PanelLeft,
   PanelRight,
   Plus,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Square,
@@ -103,7 +104,11 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [topK, setTopK] = useState(20);
   const [minP, setMinP] = useState(0.0);
   const [maxTokens, setMaxTokens] = useState(4096);
-  const [responseFormat, setResponseFormat] = useState<'text' | 'json_object'>('text');
+  const [responseFormat, setResponseFormat] = useState<'text' | 'json_object' | 'json_schema'>('text');
+  const [jsonSchemaStr, setJsonSchemaStr] = useState(
+    '{\n  "type": "object",\n  "properties": {\n    "answer": { "type": "string" }\n  },\n  "required": ["answer"]\n}'
+  );
+  const [toolsJsonStr, setToolsJsonStr] = useState('');
   const [loras, setLoras] = useState<{ id: string }[]>([]);
   const [selectedLora, setSelectedLora] = useState('');
 
@@ -237,19 +242,10 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     setStreaming(false);
   };
 
-  const sendMessage = async () => {
-    const text = input.trim();
-    if ((!text && attachments.length === 0) || streaming) return;
+  const runCompletion = async (convoBefore: ChatMessageItem[]) => {
     const modelId = selectedModel || chatModels[0]?.id || 'helios';
     setErrorMsg(null);
 
-    const userMsg: ChatMessageItem = {
-      id: `m-${Date.now()}-u`,
-      role: 'user',
-      content: text,
-      images: attachments.length > 0 ? [...attachments] : undefined,
-      createdAt: Date.now(),
-    };
     const asstId = `m-${Date.now()}-a`;
     const asstMsg: ChatMessageItem = {
       id: asstId,
@@ -259,15 +255,10 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       model: modelId,
       createdAt: Date.now(),
     };
-
-    const convoBefore = [...messages, userMsg];
     const withAsst = [...convoBefore, asstMsg];
     setMessages(withAsst);
-    setInput('');
-    setAttachments([]);
     setStreaming(true);
 
-    // Build OpenAI messages payload
     const apiMessages: Record<string, unknown>[] = [];
     if (systemPrompt.trim()) {
       apiMessages.push({ role: 'system', content: systemPrompt.trim() });
@@ -297,7 +288,30 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       reasoning_effort: effort,
       chat_template_kwargs: { enable_thinking: effort !== 'off', reasoning_effort: effort },
     };
-    if (responseFormat === 'json_object') body.response_format = { type: 'json_object' };
+    if (responseFormat === 'json_object') {
+      body.response_format = { type: 'json_object' };
+    } else if (responseFormat === 'json_schema') {
+      try {
+        body.response_format = {
+          type: 'json_schema',
+          json_schema: { name: 'helios_schema', strict: true, schema: JSON.parse(jsonSchemaStr) },
+        };
+      } catch {
+        setErrorMsg('Invalid JSON Schema syntax in Params drawer');
+        setStreaming(false);
+        return;
+      }
+    }
+    if (toolsJsonStr.trim()) {
+      try {
+        const parsedTools = JSON.parse(toolsJsonStr);
+        if (Array.isArray(parsedTools) && parsedTools.length > 0) body.tools = parsedTools;
+      } catch {
+        setErrorMsg('Invalid Tools JSON array in Params drawer');
+        setStreaming(false);
+        return;
+      }
+    }
     if (selectedLora) body.lora = selectedLora;
 
     const ac = new AbortController();
@@ -410,6 +424,29 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       setStreaming(false);
       abortRef.current = null;
     }
+  };
+
+  const sendMessage = async () => {
+    const text = input.trim();
+    if ((!text && attachments.length === 0) || streaming) return;
+    const userMsg: ChatMessageItem = {
+      id: `m-${Date.now()}-u`,
+      role: 'user',
+      content: text,
+      images: attachments.length > 0 ? [...attachments] : undefined,
+      createdAt: Date.now(),
+    };
+    setInput('');
+    setAttachments([]);
+    await runCompletion([...messages, userMsg]);
+  };
+
+  const regenerateLast = async () => {
+    if (streaming || messages.length === 0) return;
+    let cut = messages.length;
+    while (cut > 0 && messages[cut - 1].role === 'assistant') cut--;
+    if (cut === 0) return;
+    await runCompletion(messages.slice(0, cut));
   };
 
   return (
@@ -718,17 +755,29 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                           )}
                           {m.stats?.pred_n !== undefined && <span>{m.stats.pred_n} tok</span>}
                         </div>
-                        <button
-                          onClick={() => {
-                            navigator.clipboard.writeText(m.content);
-                            setCopiedId(m.id);
-                            setTimeout(() => setCopiedId(null), 1500);
-                          }}
-                          className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition"
-                        >
-                          {copiedId === m.id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                          {copiedId === m.id ? 'Copied' : 'Copy'}
-                        </button>
+                        <div className="flex items-center gap-3">
+                          {!streaming && messages[messages.length - 1]?.id === m.id && (
+                            <button
+                              onClick={regenerateLast}
+                              className="inline-flex items-center gap-1 text-slate-400 hover:text-sky-300 transition"
+                              title="Regenerate response"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            onClick={() => {
+                              navigator.clipboard.writeText(m.content);
+                              setCopiedId(m.id);
+                              setTimeout(() => setCopiedId(null), 1500);
+                            }}
+                            className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition"
+                          >
+                            {copiedId === m.id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                            {copiedId === m.id ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -915,12 +964,38 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             <span className="text-slate-400">Response Format</span>
             <select
               value={responseFormat}
-              onChange={(e) => setResponseFormat(e.target.value as 'text' | 'json_object')}
+              onChange={(e) => setResponseFormat(e.target.value as 'text' | 'json_object' | 'json_schema')}
               className="w-full rounded-lg border border-white/[0.1] bg-[#0c111d] px-2.5 py-1.5 text-slate-100"
             >
               <option value="text">Text / Markdown</option>
               <option value="json_object">Strict JSON Object</option>
+              <option value="json_schema">Custom JSON Schema</option>
             </select>
+          </label>
+
+          {responseFormat === 'json_schema' && (
+            <label className="block space-y-1">
+              <span className="text-slate-400">JSON Schema</span>
+              <textarea
+                rows={5}
+                value={jsonSchemaStr}
+                onChange={(e) => setJsonSchemaStr(e.target.value)}
+                spellCheck={false}
+                className="w-full rounded-xl border border-white/[0.08] bg-black/30 p-2 font-mono text-[11px] text-sky-200 outline-none focus:border-sky-400/50"
+              />
+            </label>
+          )}
+
+          <label className="block space-y-1">
+            <span className="text-slate-400">Tools (OpenAI JSON array)</span>
+            <textarea
+              rows={4}
+              value={toolsJsonStr}
+              onChange={(e) => setToolsJsonStr(e.target.value)}
+              placeholder='[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]'
+              spellCheck={false}
+              className="w-full rounded-xl border border-white/[0.08] bg-black/30 p-2 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-400/50"
+            />
           </label>
 
           {loras.length > 0 && (

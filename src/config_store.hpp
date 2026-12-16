@@ -82,6 +82,11 @@ struct ModelProfile {
     std::string  health_path = "/health";
     HttpHookSpec start_hook;
     HttpHookSpec evict_hook;
+
+    // Request rewriting & sampling overrides (llama-swap parity: useModelName / stripParams / setParams)
+    std::string use_model_name;
+    std::vector<std::string> strip_params;
+    std::map<std::string, JsonVal> override_params;
 };
 
 struct HubConfig {
@@ -241,6 +246,13 @@ inline JsonVal model_profile_to_json(const ModelProfile& m) {
     o.obj["health_path"] = jstr(m.health_path);
     if (m.start_hook.active()) o.obj["start_hook"] = hook_to_json(m.start_hook);
     if (m.evict_hook.active()) o.obj["evict_hook"] = hook_to_json(m.evict_hook);
+    if (!m.use_model_name.empty()) o.obj["use_model_name"] = jstr(m.use_model_name);
+    if (!m.strip_params.empty()) o.obj["strip_params"] = jarr(m.strip_params);
+    if (!m.override_params.empty()) {
+        JsonVal ov; ov.type = JsonVal::J_OBJ;
+        for (const auto& kv : m.override_params) ov.obj[kv.first] = kv.second;
+        o.obj["override_params"] = ov;
+    }
     return o;
 }
 
@@ -319,6 +331,11 @@ inline ModelProfile model_profile_from_json(const JsonVal& o) {
     m.health_path = gs("health_path", "/health");
     if (o.has("start_hook")) m.start_hook = hook_from_json(o.at("start_hook"));
     if (o.has("evict_hook")) m.evict_hook = hook_from_json(o.at("evict_hook"));
+    m.use_model_name = gs("use_model_name");
+    m.strip_params = ga("strip_params");
+    if (o.has("override_params") && o.at("override_params").type == JsonVal::J_OBJ) {
+        m.override_params = o.at("override_params").obj;
+    }
     return m;
 }
 
@@ -655,6 +672,7 @@ inline HubConfig import_llama_swap_yaml(const std::string& yaml_text) {
 
         if (key == "aliases") { in_aliases = true; }
         else if (key == "proxy") { cur.proxy_url = unquote(val); }
+        else if (key == "useModelName") { cur.use_model_name = unquote(val); }
         else if (key == "ttl") { try { cur.ttl_seconds = std::stoi(val); } catch (...) {} }
         else if (key == "checkEndpoint") { cur.health_path = unquote(val); }
         else if (key == "context") { try { cur.context_length = std::stoi(val); } catch (...) {} }

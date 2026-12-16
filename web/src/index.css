@@ -124,6 +124,17 @@
 .hljs-type, .hljs-class .hljs-title { color: #fb923c; }
 .hljs-punctuation, .hljs-operator { color: #94a3b8; }
 
+/* High-craft Light Theme override via CSS filter inversion with hue preservation */
+html.light {
+  color-scheme: light;
+  filter: invert(0.92) hue-rotate(180deg);
+}
+html.light img,
+html.light canvas,
+html.light video {
+  filter: invert(1) hue-rotate(180deg);
+}
+
 @keyframes pulse-bar {
   0%, 100% { opacity: 0.7; }
   50% { opacity: 1; }

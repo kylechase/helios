@@ -8,6 +8,8 @@ export interface TelemetryPoint {
   gpuBusy: number;
   cpuPct: number;
   gpuTemp: number;
+  decodeTps: number;
+  draftAcceptPct: number;
 }
 
 export interface HeliosLiveState {
@@ -27,6 +29,7 @@ export function useHeliosEvents(): HeliosLiveState {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const esRef = useRef<EventSource | null>(null);
+  const modelsRef = useRef<ManagedModel[]>([]);
 
   const refreshNow = async () => {
     try {
@@ -68,12 +71,17 @@ export function useHeliosEvents(): HeliosLiveState {
           const data = JSON.parse((ev as MessageEvent).data) as SystemTelemetry;
           setSystem(data);
           setHistory((prev) => {
+            const curMods = modelsRef.current;
+            const maxTps = curMods.reduce((mx, m) => Math.max(mx, m.decode_tps || 0), 0);
+            const maxDraft = curMods.reduce((mx, m) => Math.max(mx, m.draft_accept_pct || 0), 0);
             const pt: TelemetryPoint = {
               ts: data.ts_ms || Date.now(),
               ramUsedGb: data.memory?.used_gb ?? 0,
               gpuBusy: Math.max(0, data.gpu?.busy_pct ?? 0),
               cpuPct: data.cpu?.percent ?? 0,
               gpuTemp: Math.max(0, data.gpu?.temp_c ?? 0),
+              decodeTps: maxTps,
+              draftAcceptPct: maxDraft,
             };
             const next = [...prev, pt];
             return next.length > 90 ? next.slice(next.length - 90) : next;
@@ -87,7 +95,10 @@ export function useHeliosEvents(): HeliosLiveState {
         if (!alive) return;
         try {
           const data = JSON.parse((ev as MessageEvent).data) as { models?: ManagedModel[] };
-          if (Array.isArray(data.models)) setModels(data.models);
+          if (Array.isArray(data.models)) {
+            modelsRef.current = data.models;
+            setModels(data.models);
+          }
         } catch {
           // ignore
         }

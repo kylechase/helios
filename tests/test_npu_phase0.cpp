@@ -2340,6 +2340,10 @@ static void test_hub_config_roundtrip_scan_and_llama_swap_import() {
     p.mmproj_path = (tmp / "models" / "qwen3.8-flash-next" / "mmproj-qwen3.8-BF16.gguf").string();
     p.cap_vision = true;
     p.evict_hook = {"POST", "http://127.0.0.1:8188/free", "{\"unload_models\":true}"};
+    p.use_model_name = "qwen3.8-canonical";
+    p.strip_params = {"temperature"};
+    halo::JsonVal ovt; ovt.type = halo::JsonVal::J_NUM; ovt.num = 1.0;
+    p.override_params["temperature"] = ovt;
     cfg.models.push_back(p);
 
     std::string err;
@@ -2353,6 +2357,8 @@ static void test_hub_config_roundtrip_scan_and_llama_swap_import() {
     assert(loaded.find_by_id_or_alias("flash") != nullptr);
     assert(loaded.models[0].context_length == 262144);
     assert(loaded.models[0].evict_hook.active() && loaded.models[0].evict_hook.method == "POST");
+    assert(loaded.models[0].use_model_name == "qwen3.8-canonical");
+    assert(loaded.models[0].strip_params.size() == 1 && loaded.models[0].override_params.count("temperature") == 1);
 
     // Import llama-swap YAML
     std::string yaml =
