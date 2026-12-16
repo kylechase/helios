@@ -50,7 +50,7 @@ export const AppShell: React.FC<AppShellProps> = ({
     : 0;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#07090e] text-slate-100">
+    <div className="fixed inset-0 flex h-[100dvh] w-full overflow-hidden bg-[#07090e] text-slate-100">
       {/* Sidebar */}
       <aside className="hidden md:flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0d15]/95 backdrop-blur-xl">
         {/* Brand Header */}
@@ -164,9 +164,9 @@ export const AppShell: React.FC<AppShellProps> = ({
       </aside>
 
       {/* Mobile Top Nav + Main Content */}
-      <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
+      <div className="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden">
         {/* Compact mobile nav bar */}
-        <header className="flex md:hidden items-center justify-between border-b border-white/[0.07] bg-[#0a0d15] px-3 py-2.5">
+        <header className="flex md:hidden shrink-0 items-center justify-between border-b border-white/[0.07] bg-[#0a0d15] px-3 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
           <div className="flex items-center gap-2">
             <Zap className="h-4 w-4 text-sky-400" />
             <span className="font-semibold text-sm">Helios</span>
@@ -193,7 +193,9 @@ export const AppShell: React.FC<AppShellProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto">{children}</main>
+        <main className={`flex-1 min-h-0 ${activeTab === 'playground' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'}`}>
+          {children}
+        </main>
       </div>
     </div>
   );

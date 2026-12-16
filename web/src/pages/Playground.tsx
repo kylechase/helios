@@ -107,8 +107,10 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [loras, setLoras] = useState<{ id: string }[]>([]);
   const [selectedLora, setSelectedLora] = useState('');
 
-  // UI toggles
-  const [showHistory, setShowHistory] = useState(true);
+  // UI toggles (default history closed on mobile, open on desktop lg+)
+  const [showHistory, setShowHistory] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [showParams, setShowParams] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
@@ -411,52 +413,72 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   };
 
   return (
-    <div className="flex h-full overflow-hidden">
-      {/* Left History Drawer */}
+    <div className="relative flex flex-1 min-h-0 w-full overflow-hidden">
+      {/* Left History Drawer (slide-over on mobile, docked on lg+) */}
       {showHistory && (
-        <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0e16]/90">
-          <div className="flex items-center justify-between px-3.5 py-3 border-b border-white/[0.06]">
-            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Conversations</span>
-            <button
-              onClick={createNewSession}
-              className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 border border-sky-400/30 px-2 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
-            >
-              <Plus className="h-3.5 w-3.5" /> New
-            </button>
-          </div>
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {sessions.map((s) => (
-              <div
-                key={s.id}
-                onClick={() => openSession(s)}
-                className={`group flex items-center justify-between rounded-xl px-3 py-2 cursor-pointer transition ${
-                  s.id === activeId
-                    ? 'bg-sky-500/15 border border-sky-400/25 text-white'
-                    : 'border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-medium">{s.title}</div>
-                  <div className="truncate font-mono text-[10px] text-slate-500">{s.model}</div>
-                </div>
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+            onClick={() => setShowHistory(false)}
+          />
+          <aside className="fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0e16]/98 backdrop-blur-xl lg:static lg:z-auto">
+            <div className="flex items-center justify-between px-3.5 py-3 border-b border-white/[0.06]">
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Conversations</span>
+              <div className="flex items-center gap-1.5">
                 <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeSession(s.id);
+                  onClick={() => {
+                    createNewSession();
+                    if (window.innerWidth < 1024) setShowHistory(false);
                   }}
-                  className="opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-rose-400 transition"
+                  className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 border border-sky-400/30 px-2 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Plus className="h-3.5 w-3.5" /> New
+                </button>
+                <button
+                  onClick={() => setShowHistory(false)}
+                  className="lg:hidden rounded-lg p-1 text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            ))}
-          </div>
-        </aside>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2 space-y-1">
+              {sessions.map((s) => (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    openSession(s);
+                    if (window.innerWidth < 1024) setShowHistory(false);
+                  }}
+                  className={`group flex items-center justify-between rounded-xl px-3 py-2 cursor-pointer transition ${
+                    s.id === activeId
+                      ? 'bg-sky-500/15 border border-sky-400/25 text-white'
+                      : 'border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-medium">{s.title}</div>
+                    <div className="truncate font-mono text-[10px] text-slate-500">{s.model}</div>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeSession(s.id);
+                    }}
+                    className="opacity-70 lg:opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-rose-400 transition"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </aside>
+        </>
       )}
 
       {/* Main Chat Pane */}
       <div
-        className="flex flex-1 flex-col min-w-0 overflow-hidden"
+        className="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
@@ -464,24 +486,24 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         }}
       >
         {/* Top Toolbar */}
-        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0b0f18]/90 px-4 py-2.5 backdrop-blur-md">
-          <div className="flex items-center gap-2">
+        <header className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0b0f18]/90 px-3 sm:px-4 py-2 backdrop-blur-md">
+          <div className="flex items-center gap-2 min-w-0 max-w-full">
             <button
               onClick={() => setShowHistory((v) => !v)}
-              className="hidden lg:inline-flex rounded-lg border border-white/[0.08] p-1.5 text-slate-400 hover:text-white"
-              title="Toggle history"
+              className="inline-flex shrink-0 rounded-lg border border-white/[0.08] p-1.5 text-slate-400 hover:text-white"
+              title="Toggle conversations"
             >
               <PanelLeft className="h-4 w-4" />
             </button>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
               <select
                 value={selectedModel}
                 onChange={(e) => {
                   setSelectedModel(e.target.value);
                   onModelSelected?.(e.target.value);
                 }}
-                className="rounded-xl border border-white/[0.1] bg-[#0f1523] px-3 py-1.5 text-xs font-medium text-white outline-none focus:border-sky-400/50"
+                className="min-w-0 max-w-[200px] sm:max-w-xs truncate rounded-xl border border-white/[0.1] bg-[#0f1523] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-white outline-none focus:border-sky-400/50"
               >
                 {chatModels.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -724,7 +746,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         </div>
 
         {/* Composer */}
-        <div className="border-t border-white/[0.07] bg-[#0a0e17]/95 px-4 py-3">
+        <div className="shrink-0 border-t border-white/[0.07] bg-[#0a0e17]/95 px-3 sm:px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <div className="mx-auto max-w-3xl space-y-2">
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2">
@@ -798,9 +820,14 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         </div>
       </div>
 
-      {/* Right Parameters Drawer */}
+      {/* Right Parameters Drawer (slide-over on mobile, docked on lg+) */}
       {showParams && (
-        <aside className="w-72 shrink-0 border-l border-white/[0.07] bg-[#0a0e16]/95 p-4 overflow-y-auto space-y-4 text-xs">
+        <>
+          <div
+            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+            onClick={() => setShowParams(false)}
+          />
+          <aside className="fixed inset-y-0 right-0 z-40 w-72 max-w-[85vw] shrink-0 border-l border-white/[0.07] bg-[#0a0e16]/98 backdrop-blur-xl p-4 overflow-y-auto space-y-4 text-xs lg:static lg:z-auto">
           <div className="flex items-center justify-between">
             <span className="font-semibold uppercase tracking-wider text-slate-300">Inference Controls</span>
             <button onClick={() => setShowParams(false)} className="text-slate-500 hover:text-white">
@@ -913,7 +940,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               </select>
             </label>
           )}
-        </aside>
+          </aside>
+        </>
       )}
     </div>
   );
