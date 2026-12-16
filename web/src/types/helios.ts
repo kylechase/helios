@@ -169,4 +169,4 @@ export interface DiscoveredBundle {
   profile: ModelProfile;
 }
 
-export type WorkspaceTab = 'command' | 'playground' | 'studio' | 'registry';
+export type WorkspaceTab = 'models' | 'playground' | 'studio' | 'registry' | 'diagnostics';

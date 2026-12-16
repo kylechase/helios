@@ -1,11 +1,12 @@
 import React from 'react';
 import {
-  Activity,
   Cpu,
+  Layers,
   MessageSquare,
   Search,
   Sliders,
   Sparkles,
+  Terminal,
   Zap,
 } from 'lucide-react';
 import type { ManagedModel, SystemTelemetry, WorkspaceTab } from '../types/helios';
@@ -21,10 +22,11 @@ interface AppShellProps {
 }
 
 const NAV_ITEMS: { id: WorkspaceTab; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'command', label: 'Command Center', sub: 'Fleet, Memory & Telemetry', icon: Activity },
+  { id: 'models', label: 'Models', sub: 'Fleet & Hot-Swap Manager', icon: Layers },
   { id: 'playground', label: 'Chat Playground', sub: 'Streaming, Vision & Think', icon: MessageSquare },
   { id: 'studio', label: 'NPU & Media Studio', sub: 'Flux2, ASR, TTS, Mirage', icon: Sparkles },
-  { id: 'registry', label: 'Models & Registry', sub: 'Scanner, Profiles & YAML', icon: Sliders },
+  { id: 'registry', label: 'Registry & Config', sub: 'Scanner, Profiles & YAML', icon: Sliders },
+  { id: 'diagnostics', label: 'Console & Diagnostics', sub: 'Telemetry, Logs & System', icon: Terminal },
 ];
 
 export const AppShell: React.FC<AppShellProps> = ({
@@ -111,7 +113,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <div className="text-[13px] font-medium leading-tight">{item.label}</div>
                   <div className="text-[11px] text-slate-500 truncate">{item.sub}</div>
                 </div>
-                {item.id === 'command' && loadingCount > 0 && (
+                {item.id === 'models' && loadingCount > 0 && (
                   <span className="h-2 w-2 rounded-full bg-amber-400 animate-ping" />
                 )}
               </button>

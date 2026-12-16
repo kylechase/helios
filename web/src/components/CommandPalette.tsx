@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   Cpu,
+  Layers,
   MessageSquare,
   Play,
   Power,
   Search,
   Sliders,
   Sparkles,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import type { ManagedModel, WorkspaceTab } from '../types/helios';
@@ -60,10 +61,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const actions = useMemo<PaletteAction[]>(() => {
     const list: PaletteAction[] = [
-      { id: 'nav-cmd', group: 'Navigate', label: 'Command Center', hint: 'Fleet & Telemetry', icon: Activity, run: () => onNavigate('command') },
+      { id: 'nav-models', group: 'Navigate', label: 'Models', hint: 'Fleet & Hot-Swap Manager', icon: Layers, run: () => onNavigate('models') },
       { id: 'nav-chat', group: 'Navigate', label: 'Chat & Reasoning Playground', hint: 'Stream, Think & Vision', icon: MessageSquare, run: () => onNavigate('playground') },
       { id: 'nav-studio', group: 'Navigate', label: 'Multimodal & NPU Studio', hint: 'Flux2, ASR, TTS, Mirage', icon: Sparkles, run: () => onNavigate('studio') },
-      { id: 'nav-reg', group: 'Navigate', label: 'Models & Config Registry', hint: 'Scanner & YAML import', icon: Sliders, run: () => onNavigate('registry') },
+      { id: 'nav-reg', group: 'Navigate', label: 'Registry & Config', hint: 'Scanner & YAML import', icon: Sliders, run: () => onNavigate('registry') },
+      { id: 'nav-diag', group: 'Navigate', label: 'Console & Diagnostics', hint: 'Telemetry, Logs & System', icon: Terminal, run: () => onNavigate('diagnostics') },
     ];
 
     for (const m of models) {

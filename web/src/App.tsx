@@ -3,7 +3,8 @@ import { AppShell } from './components/AppShell';
 import { CommandPalette } from './components/CommandPalette';
 import { useHeliosEvents } from './hooks/useHeliosEvents';
 import { heliosApi } from './lib/api';
-import { CommandCenter } from './pages/CommandCenter';
+import { Diagnostics } from './pages/Diagnostics';
+import { ModelsPage } from './pages/ModelsPage';
 import { Playground } from './pages/Playground';
 import { Registry } from './pages/Registry';
 import { Studio } from './pages/Studio';
@@ -11,7 +12,7 @@ import type { ManagedModel, WorkspaceTab } from './types/helios';
 
 export const App: React.FC = () => {
   const { connected, system, models, logs, history, refreshNow, clearLogsLocal } = useHeliosEvents();
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('command');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('models');
   const [chatModel, setChatModel] = useState<string>('');
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -56,20 +57,16 @@ export const App: React.FC = () => {
       system={system}
       models={models}
     >
-      {activeTab === 'command' && (
-        <CommandCenter
+      {activeTab === 'models' && (
+        <ModelsPage
           system={system}
           models={models}
-          logs={logs}
-          history={history}
           onLoadModel={handleLoad}
           onUnloadModel={handleUnload}
           onTogglePin={handleTogglePin}
           onChatWithModel={handleChatWith}
           onUnloadAll={handleUnloadAll}
-          onCompact={handleCompact}
           onRefresh={refreshNow}
-          onClearLogs={clearLogsLocal}
         />
       )}
       {activeTab === 'playground' && (
@@ -82,6 +79,18 @@ export const App: React.FC = () => {
       {activeTab === 'studio' && <Studio />}
       {activeTab === 'registry' && (
         <Registry hubMode={!!system?.hub_mode} onConfigSaved={refreshNow} />
+      )}
+      {activeTab === 'diagnostics' && (
+        <Diagnostics
+          system={system}
+          models={models}
+          logs={logs}
+          history={history}
+          onUnloadAll={handleUnloadAll}
+          onCompact={handleCompact}
+          onRefresh={refreshNow}
+          onClearLogs={clearLogsLocal}
+        />
       )}
 
       <CommandPalette
