@@ -22,7 +22,9 @@ interface StudioProps {
 }
 
 function cosineSim(a: number[], b: number[]): number {
-  let dot = 0, na = 0, nb = 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) {
     dot += a[i] * b[i];
@@ -54,18 +56,18 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Image Generation (auto-selects installed sd-server or flux2 model)
+  // Image Generation (defaults to 4 steps for distilled Flux2-klein-4B)
   const [imgModel, setImgModel] = useState('');
   const [imgPrompt, setImgPrompt] = useState(
-    'A sleek obsidian glass supercomputer glowing with cyan light rays, studio photography, 8k'
+    'Brushed aluminum espresso machine on a walnut counter, morning window light, 50mm lens'
   );
   const [imgSize, setImgSize] = useState('512x512');
-  const [imgSteps, setImgSteps] = useState(8);
+  const [imgSteps, setImgSteps] = useState(4);
   const [gallery, setGallery] = useState<{ src: string; prompt: string; model: string; ms: number }[]>([]);
 
   // Audio (ASR + TTS)
   const [asrModel, setAsrModel] = useState('');
-  const [ttsText, setTtsText] = useState('Helios unified inference control plane is online and ready.');
+  const [ttsText, setTtsText] = useState('Helios local speech synthesis on the XDNA2 NPU is online.');
   const [ttsVoice, setTtsVoice] = useState('default');
   const [voices, setVoices] = useState<string[]>(['default']);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -79,8 +81,8 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [visionRes, setVisionRes] = useState<Record<string, unknown> | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Embed & Semantic Similarity / Rerank
-  const [rerankQuery, setRerankQuery] = useState('How does Helios achieve zero-leak model swapping?');
+  // Embed & Rank
+  const [rerankQuery, setRerankQuery] = useState('How does Helios reclaim GPU memory when swapping models?');
   const [rerankDocs, setRerankDocs] = useState(
     'Helios isolates each GPU LLM inside a child worker process so SIGTERM reclaims 100% of GTT and VRAM.\nFresh sourdough bread needs flour, water, salt, and starter.\nAMD Strix Halo unifies 128 GB of LPDDR5X across 40 RDNA 3.5 CUs and an XDNA2 NPU.'
   );
@@ -90,7 +92,11 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [embedSummary, setEmbedSummary] = useState<string>('');
 
   useEffect(() => {
-    if (!imgModel && imageModels.length > 0) setImgModel(imageModels[0].id);
+    if (!imgModel && imageModels.length > 0) {
+      const first = imageModels[0].id;
+      setImgModel(first);
+      setImgSteps(first.includes('flux2') ? 4 : 8);
+    }
   }, [imageModels, imgModel]);
 
   useEffect(() => {
@@ -115,7 +121,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   }, [hasTts]);
 
   const runImageGen = async () => {
-    const model = imgModel || imageModels[0]?.id || 'qwen-image-2.1';
+    const model = imgModel || imageModels[0]?.id || 'flux2-klein-4b';
     setBusy(true);
     setError(null);
     const t0 = performance.now();
@@ -126,11 +132,11 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         size: imgSize,
         steps: imgSteps,
       });
-      const b64 = res.data?.[0]?.b64_json;
-      const url = res.data?.[0]?.url;
-      const src = b64 ? `data:image/png;base64,${b64}` : url || '';
-      if (!src) throw new Error('No image returned from backend');
-      setGallery((prev) => [{ src, prompt: imgPrompt, model, ms: performance.now() - t0 }, ...prev]);
+      const ms = performance.now() - t0;
+      const item = res.data?.[0];
+      if (!item) throw new Error('No image returned from backend');
+      const src = item.b64_json ? `data:image/png;base64,${item.b64_json}` : item.url || '';
+      setGallery((prev) => [{ src, prompt: imgPrompt, model, ms }, ...prev]);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -146,6 +152,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         model: 'qwen3-tts',
         input: ttsText,
         voice: ttsVoice,
+        response_format: 'wav',
       });
       if (audioUrl) URL.revokeObjectURL(audioUrl);
       setAudioUrl(URL.createObjectURL(blob));
@@ -156,8 +163,8 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     }
   };
 
-  const handleAudioUpload = async (file: File | Blob) => {
-    const model = asrModel || asrModels[0]?.id || 'phonon-2.5-en';
+  const handleAudioUpload = async (file: File) => {
+    const model = asrModel || asrModels[0]?.id || 'qwen3-asr-0.6b';
     setBusy(true);
     setError(null);
     try {
@@ -177,19 +184,29 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       return;
     }
     try {
+      const model = asrModel || asrModels[0]?.id || 'qwen3-asr-0.6b';
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const rec = new MediaRecorder(stream);
+      const mr = new MediaRecorder(stream);
       chunksRef.current = [];
-      rec.ondataavailable = (ev) => {
+      mr.ondataavailable = (ev) => {
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
-      rec.onstop = () => {
+      mr.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
-        handleAudioUpload(blob);
+        setBusy(true);
+        setError(null);
+        try {
+          const res = await heliosApi.transcribeAudio(blob, model);
+          setAsrText(res.text || JSON.stringify(res));
+        } catch (e) {
+          setError(e instanceof Error ? e.message : String(e));
+        } finally {
+          setBusy(false);
+        }
       };
-      recorderRef.current = rec;
-      rec.start();
+      mr.start();
+      recorderRef.current = mr;
       setRecording(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Microphone access denied');
@@ -232,13 +249,13 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
       const visionObj = (res.vision || {}) as Record<string, unknown>;
-      const dets = ((visionObj.objects || res.detections || res.objects || []) as Array<{
+      const dets = (visionObj.objects || res.detections || res.objects || []) as Array<{
         bbox?: number[];
         box?: number[];
         name?: string;
         label?: string;
         score?: number;
-      }>);
+      }>;
       const isNorm1000 = Boolean(visionObj.objects);
       const scaleBox = (b: number[]) =>
         isNorm1000
@@ -250,16 +267,16 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
             ]
           : b;
       ctx.lineWidth = Math.max(2, img.width / 320);
-      ctx.font = `600 ${Math.max(13, img.width / 45)}px Inter, sans-serif`;
+      ctx.font = `600 ${Math.max(13, img.width / 45)}px system-ui, sans-serif`;
       dets.forEach((d, idx) => {
         const rawB = d.bbox || d.box;
         if (!rawB || rawB.length < 4) return;
         const [x1, y1, x2, y2] = scaleBox(rawB);
-        const color = idx % 2 === 0 ? '#38bdf8' : '#34d399';
+        const color = idx % 2 === 0 ? '#e5a00d' : '#22c55e';
         ctx.strokeStyle = color;
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
         const tag = `${d.name || d.label || 'obj'} ${d.score ? `${Math.round(d.score * 100)}%` : ''}`;
-        ctx.fillStyle = 'rgba(7,9,14,0.82)';
+        ctx.fillStyle = 'rgba(9,9,11,0.84)';
         const tw = ctx.measureText(tag).width + 10;
         ctx.fillRect(x1, Math.max(0, y1 - 22), tw, 22);
         ctx.fillStyle = color;
@@ -269,7 +286,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       texts.forEach((t) => {
         if (!t.bbox || t.bbox.length < 4) return;
         const [x1, y1, x2, y2] = scaleBox(t.bbox);
-        ctx.strokeStyle = '#fbbf24';
+        ctx.strokeStyle = '#f5b942';
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       });
     };
@@ -288,7 +305,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       const emb = await heliosApi.embeddings(embedModel, [rerankQuery, ...docs]);
       const ms = performance.now() - t0;
       const dims = emb.data?.[0]?.embedding?.length || 0;
-      setEmbedSummary(`Embedded ${emb.data.length} texts × ${dims} dims on ${embedModel} in ${ms.toFixed(0)}ms`);
+      setEmbedSummary(`Embedded ${emb.data.length} texts × ${dims}d on ${embedModel} in ${ms.toFixed(0)} ms`);
 
       if (hasReranker) {
         try {
@@ -299,21 +316,21 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 index: r.index,
                 score: r.relevance_score,
                 mode: 'reranker' as const,
-                text: docs[r.index] || r.document?.text || '',
+                text: docs[r.index] || '',
               }))
               .sort((a, b) => b.score - a.score)
           );
           return;
         } catch {
-          // fall back seamlessly to cosine similarity from live NPU embeddings
+          // Fall back to cosine similarity
         }
       }
 
-      const qVec = emb.data[0].embedding;
+      const qVec = emb.data?.[0]?.embedding || [];
       const scored = docs
         .map((text, idx) => ({
           index: idx,
-          score: cosineSim(qVec, emb.data[idx + 1]?.embedding || []),
+          score: cosineSim(qVec, emb.data?.[idx + 1]?.embedding || []),
           mode: 'cosine' as const,
           text,
         }))
@@ -327,43 +344,60 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   };
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 sm:px-6 py-6 space-y-5">
+    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-5">
+      {/* Header & Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white">Multimodal & NPU Studio</h1>
-          <p className="mt-1 text-xs sm:text-sm text-slate-400">
-            Generate images, transcribe speech, run Mirage GPU Vision detection/OCR, and score semantic embeddings on NPU.
+          <h1 className="text-[20px] font-semibold tracking-tight">Studio</h1>
+          <p className="mt-0.5 text-[13px]" style={{ color: 'var(--ink-secondary)' }}>
+            XDNA2 NPU image generation, speech, embeddings, reranking, and GPU Mirage Vision
           </p>
         </div>
 
-        <div className="inline-flex flex-wrap rounded-xl border border-white/[0.08] bg-white/[0.03] p-1 text-xs">
+        <div
+          className="inline-flex flex-wrap rounded-md border p-0.5"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
           {(
             [
-              ['image', 'Image Gen', ImageIcon],
-              ['audio', 'Audio ASR/TTS', AudioLines],
+              ['image', 'Images', ImageIcon],
+              ['audio', 'Audio', AudioLines],
               ['vision', 'Mirage Vision', Eye],
               ['embed', 'Embed & Rank', Layers],
             ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              onClick={() => {
-                setTab(id);
-                setError(null);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition ${
-                tab === id ? 'bg-sky-500/20 text-sky-200 font-medium' : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
-          ))}
+          ).map(([id, label, Icon]) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                onClick={() => {
+                  setTab(id);
+                  setError(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                  color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+                }}
+              >
+                <Icon className="h-3.5 w-3.5" style={{ color: active ? 'var(--accent-text)' : undefined }} />
+                {label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+        <div
+          role="alert"
+          className="rounded-[10px] border px-4 py-2.5 text-[13px]"
+          style={{
+            backgroundColor: 'var(--status-err-soft)',
+            borderColor: 'var(--status-err-border)',
+            color: 'var(--status-err-text)',
+          }}
+        >
           {error}
         </div>
       )}
@@ -371,38 +405,50 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       {/* IMAGE GEN */}
       {tab === 'image' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-4 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-4 text-xs">
-            <label className="block space-y-1">
-              <span className="text-slate-400">Image Model</span>
+          <div className="lg:col-span-4 h-panel p-4 space-y-4">
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                Model
+              </span>
               <select
                 value={imgModel}
-                onChange={(e) => setImgModel(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.1] bg-[#0a0e17] px-3 py-2 text-slate-100"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setImgModel(v);
+                  setImgSteps(v.includes('flux2') ? 4 : 8);
+                }}
+                className="h-input w-full px-3 py-2"
               >
                 {imageModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.display_name || m.id} ({m.state})
+                    {m.display_name || m.id}
                   </option>
                 ))}
-                {imageModels.length === 0 && <option value="qwen-image-2.1">qwen-image-2.1</option>}
+                {imageModels.length === 0 && <option value="flux2-klein-4b">flux2-klein-4b</option>}
               </select>
             </label>
-            <label className="block space-y-1">
-              <span className="text-slate-400">Prompt</span>
+
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                Prompt
+              </span>
               <textarea
                 rows={4}
                 value={imgPrompt}
                 onChange={(e) => setImgPrompt(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.1] bg-black/35 p-3 text-slate-100 outline-none focus:border-sky-400/50"
+                className="h-input w-full p-2.5 resize-y"
               />
             </label>
+
             <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1">
-                <span className="text-slate-400">Resolution</span>
+              <label className="space-y-1.5">
+                <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                  Resolution
+                </span>
                 <select
                   value={imgSize}
                   onChange={(e) => setImgSize(e.target.value)}
-                  className="w-full rounded-xl border border-white/[0.1] bg-[#0a0e17] px-2.5 py-2 text-slate-100"
+                  className="h-input w-full px-2.5 py-2"
                 >
                   <option value="256x256">256 × 256</option>
                   <option value="512x512">512 × 512</option>
@@ -410,47 +456,62 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                   <option value="1024x1024">1024 × 1024</option>
                 </select>
               </label>
-              <label className="space-y-1">
-                <span className="text-slate-400">Steps</span>
+              <label className="space-y-1.5">
+                <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                  Steps
+                </span>
                 <input
                   type="number"
                   min={1}
                   max={50}
                   value={imgSteps}
                   onChange={(e) => setImgSteps(Number(e.target.value))}
-                  className="w-full rounded-xl border border-white/[0.1] bg-black/35 px-2.5 py-2 font-mono text-slate-100"
+                  className="h-input w-full px-2.5 py-2 font-mono tabular-nums"
                 />
               </label>
             </div>
+
             <button
               onClick={runImageGen}
               disabled={busy}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              className="h-btn h-btn-primary w-full py-2.5"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              Generate Image
+              Generate image
             </button>
           </div>
 
-          <div className="lg:col-span-8 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5">
+          <div className="lg:col-span-8 h-panel p-4">
             {gallery.length === 0 ? (
-              <div className="flex h-80 flex-col items-center justify-center text-slate-500 text-xs gap-2">
-                <ImageIcon className="h-8 w-8 opacity-40" />
-                Generated images appear here with latency & download links.
+              <div
+                className="flex h-80 flex-col items-center justify-center gap-2 text-[13px]"
+                style={{ color: 'var(--ink-muted)' }}
+              >
+                <ImageIcon className="h-7 w-7 opacity-40" />
+                <span>Generated images appear here.</span>
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {gallery.map((g, i) => (
-                  <div key={i} className="rounded-xl border border-white/[0.08] bg-black/30 overflow-hidden">
-                    <img src={g.src} alt={g.prompt} className="w-full aspect-square object-contain bg-black" />
-                    <div className="p-3 flex items-center justify-between gap-2 text-[11px]">
-                      <span className="truncate text-slate-300">{g.prompt}</span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-sky-400">{(g.ms / 1000).toFixed(1)}s</span>
+                  <div
+                    key={i}
+                    className="rounded-md border overflow-hidden"
+                    style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+                  >
+                    <img src={g.src} alt={g.prompt} className="w-full aspect-square object-contain bg-black/80" />
+                    <div className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
+                      <span className="truncate" style={{ color: 'var(--ink-secondary)' }}>
+                        {g.model}
+                      </span>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="font-mono tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                          {(g.ms / 1000).toFixed(1)}s
+                        </span>
                         <a
                           href={g.src}
                           download={`helios-${g.model}-${i}.png`}
-                          className="rounded p-1 bg-white/[0.06] text-slate-200 hover:bg-sky-500/20"
+                          aria-label="Download image"
+                          className="h-btn h-btn-ghost p-1"
                         >
                           <Download className="h-3.5 w-3.5" />
                         </a>
@@ -466,41 +527,37 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
 
       {/* AUDIO ASR / TTS */}
       {tab === 'audio' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* ASR */}
-          <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-4">
+          <div className="h-panel p-4 space-y-4">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Mic className="h-4 w-4 text-emerald-400" /> Speech-to-Text (ASR)
-              </div>
+              <h2 className="text-[14px] font-semibold">Speech-to-Text</h2>
               <select
                 value={asrModel}
                 onChange={(e) => setAsrModel(e.target.value)}
-                className="rounded-lg border border-white/[0.1] bg-[#0a0e17] px-2.5 py-1 text-xs text-slate-100"
+                aria-label="ASR model"
+                className="h-input px-2.5 py-1.5 text-[12px] font-mono"
               >
                 {asrModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.display_name || m.id}
                   </option>
                 ))}
-                {asrModels.length === 0 && <option value="phonon-2.5-en">phonon-2.5-en</option>}
+                {asrModels.length === 0 && <option value="qwen3-asr-0.6b">qwen3-asr-0.6b</option>}
               </select>
             </div>
-            <div className="flex flex-wrap gap-3">
+
+            <div className="flex flex-wrap gap-2.5">
               <button
                 onClick={toggleMic}
-                className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 font-semibold transition ${
-                  recording
-                    ? 'bg-rose-500 text-white animate-pulse'
-                    : 'bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/30'
-                }`}
+                className={`h-btn px-3.5 py-2 ${recording ? 'h-btn-danger' : 'h-btn-primary'}`}
               >
                 {recording ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-3.5 w-3.5" />}
-                {recording ? 'Stop & Transcribe' : 'Record Microphone'}
+                {recording ? 'Stop & transcribe' : 'Record mic'}
               </button>
-              <label className="inline-flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.04] px-4 py-2 text-slate-200 cursor-pointer hover:bg-white/[0.08]">
+              <label className="h-btn h-btn-secondary px-3.5 py-2">
                 <Upload className="h-3.5 w-3.5" />
-                Upload WAV/MP3
+                Upload audio
                 <input
                   type="file"
                   accept="audio/*"
@@ -509,35 +566,46 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 />
               </label>
             </div>
-            <div className="min-h-[160px] rounded-xl border border-white/[0.08] bg-black/35 p-3.5 font-mono text-slate-200 whitespace-pre-wrap">
-              {asrText || '// Transcription output appears here.'}
+
+            <div
+              className="min-h-[160px] rounded-md border p-3.5 font-mono text-[13px] whitespace-pre-wrap"
+              style={{
+                backgroundColor: 'var(--code-bg)',
+                borderColor: 'var(--border-subtle)',
+                color: asrText ? 'var(--ink)' : 'var(--ink-muted)',
+              }}
+            >
+              {asrText || 'Transcription output appears here.'}
             </div>
           </div>
 
           {/* TTS */}
-          <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-4">
+          <div className="h-panel p-4 space-y-4">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Volume2 className="h-4 w-4 text-sky-400" /> Text-to-Speech (Qwen3-TTS)
-              </div>
-              {!hasTts && (
-                <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-slate-400">
-                  Weights optional
-                </span>
-              )}
+              <h2 className="text-[14px] font-semibold">Text-to-Speech</h2>
+              <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                {hasTts ? 'qwen3-tts' : 'Not mounted'}
+              </span>
             </div>
+
             {!hasTts ? (
-              <div className="rounded-xl border border-dashed border-white/[0.1] bg-black/25 p-6 text-slate-400 leading-relaxed">
-                No TTS voice weights are mounted yet. Place Qwen3-TTS safetensors under <code>/models/npu/qwen3-tts</code> and add <code>qwen3-tts</code> to <code>HELIOS_NPU_MODELS</code> to enable local speech synthesis.
+              <div
+                className="rounded-md border border-dashed p-5 text-[13px] leading-relaxed"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--ink-secondary)' }}
+              >
+                Mount Qwen3-TTS weights under <code>/models/npu/qwen3-tts</code> and add{' '}
+                <code>qwen3-tts</code> to <code>HELIOS_NPU_MODELS</code> to enable local speech synthesis.
               </div>
             ) : (
               <>
-                <label className="block space-y-1">
-                  <span className="text-slate-400">Voice</span>
+                <label className="block space-y-1.5">
+                  <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                    Voice
+                  </span>
                   <select
                     value={ttsVoice}
                     onChange={(e) => setTtsVoice(e.target.value)}
-                    className="w-full rounded-xl border border-white/[0.1] bg-[#0a0e17] px-3 py-2 text-slate-100"
+                    className="h-input w-full px-3 py-2"
                   >
                     {voices.map((v) => (
                       <option key={v} value={v}>
@@ -550,18 +618,19 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                   rows={4}
                   value={ttsText}
                   onChange={(e) => setTtsText(e.target.value)}
-                  className="w-full rounded-xl border border-white/[0.1] bg-black/35 p-3 text-slate-100 outline-none focus:border-sky-400/50"
+                  aria-label="Text to synthesize"
+                  className="h-input w-full p-2.5"
                 />
                 <button
                   onClick={runTts}
                   disabled={busy}
-                  className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                  className="h-btn h-btn-primary px-4 py-2"
                 >
                   {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
-                  Synthesize Speech
+                  Synthesize WAV
                 </button>
                 {audioUrl && (
-                  <div className="pt-2">
+                  <div className="pt-1">
                     <audio controls src={audioUrl} className="w-full" />
                   </div>
                 )}
@@ -573,21 +642,21 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
 
       {/* MIRAGE VISION */}
       {tab === 'vision' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-          <div className="lg:col-span-7 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-4">
-            <div className="flex items-center justify-between">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-7 h-panel p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold text-white">Cactus Mirage 51M Overlay</span>
+                <h2 className="text-[14px] font-semibold">Cactus Mirage 54.1M</h2>
                 <span
-                  className={`rounded-full px-2 py-0.5 text-[10px] font-mono ${
-                    hasMirage ? 'bg-emerald-500/15 text-emerald-300' : 'bg-white/[0.06] text-slate-400'
-                  }`}
+                  className="font-mono text-[12px]"
+                  style={{ color: hasMirage ? 'var(--status-ok-text)' : 'var(--ink-muted)' }}
                 >
-                  {hasMirage ? 'GPU Ready' : 'Not Mounted'}
+                  {hasMirage ? 'GPU ready' : 'Not mounted'}
                 </span>
               </div>
-              <label className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-1.5 font-semibold text-slate-950 cursor-pointer hover:bg-sky-400">
-                <Upload className="h-3.5 w-3.5" /> Select Image
+              <label className="h-btn h-btn-primary px-3 py-1.5">
+                <Upload className="h-3.5 w-3.5" />
+                Select image
                 <input
                   type="file"
                   accept="image/*"
@@ -596,87 +665,119 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 />
               </label>
             </div>
-            <div className="flex min-h-[340px] items-center justify-center rounded-xl border border-white/[0.08] bg-black/40 overflow-hidden p-2">
+            <div
+              className="flex min-h-[340px] items-center justify-center rounded-md border overflow-hidden p-2"
+              style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-subtle)' }}
+            >
               {visionImgUrl ? (
-                <canvas ref={canvasRef} className="max-h-[460px] max-w-full rounded-lg" />
+                <canvas ref={canvasRef} className="max-h-[460px] max-w-full rounded" />
               ) : (
-                <span className="text-slate-500">Upload an image to run GPU bounding-box detection, masks, and OCR.</span>
+                <span className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                  Select an image to run object detection, masks, scene graph, and OCR.
+                </span>
               )}
             </div>
           </div>
-          <div className="lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-3">
-            <div className="text-sm font-semibold text-white">Detection JSON</div>
-            <pre className="h-[380px] overflow-auto rounded-xl border border-white/[0.08] bg-black/40 p-3 font-mono text-[11px] text-sky-200">
-              {visionRes ? JSON.stringify(visionRes, null, 2) : '// Detections, OCR lines, and timings appear here.'}
+
+          <div className="lg:col-span-5 h-panel p-4 space-y-3">
+            <h2 className="text-[14px] font-semibold">Detection payload</h2>
+            <pre
+              className="h-[380px] overflow-auto rounded-md border p-3 font-mono text-[12px]"
+              style={{
+                backgroundColor: 'var(--code-bg)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              {visionRes ? JSON.stringify(visionRes, null, 2) : 'Detections, OCR lines, and timings appear here.'}
             </pre>
           </div>
         </div>
       )}
 
-      {/* EMBED & SEMANTIC RANK */}
+      {/* EMBED & RANK */}
       {tab === 'embed' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 text-xs">
-          <div className="lg:col-span-5 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-4">
-            <label className="block space-y-1">
-              <span className="text-slate-400">Query</span>
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 h-panel p-4 space-y-4">
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                Query
+              </span>
               <input
                 value={rerankQuery}
                 onChange={(e) => setRerankQuery(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.1] bg-black/35 px-3 py-2 text-slate-100"
+                className="h-input w-full px-3 py-2"
               />
             </label>
-            <label className="block space-y-1">
-              <span className="text-slate-400">Candidate Documents (one per line)</span>
+            <label className="block space-y-1.5">
+              <span className="text-[12px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                Candidate documents (one per line)
+              </span>
               <textarea
                 rows={6}
                 value={rerankDocs}
                 onChange={(e) => setRerankDocs(e.target.value)}
-                className="w-full rounded-xl border border-white/[0.1] bg-black/35 p-3 text-slate-100"
+                className="h-input w-full p-2.5"
               />
             </label>
             <button
               onClick={runEmbedAndScore}
               disabled={busy}
-              className="inline-flex items-center gap-2 rounded-xl bg-sky-500 px-4 py-2 font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              className="h-btn h-btn-primary px-4 py-2"
             >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Layers className="h-3.5 w-3.5" />}
-              Run NPU Embeddings & Score
+              Embed & rank
             </button>
-            {embedSummary && <div className="font-mono text-emerald-300">{embedSummary}</div>}
+            {embedSummary && (
+              <div className="font-mono text-[12px]" style={{ color: 'var(--status-ok-text)' }}>
+                {embedSummary}
+              </div>
+            )}
           </div>
 
-          <div className="lg:col-span-7 rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-5 space-y-3">
+          <div className="lg:col-span-7 h-panel p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-sm font-semibold text-white">Semantic Relevance Ranking</span>
-              <span className="font-mono text-[11px] text-slate-400">
-                {hasReranker ? 'NPU Reranker + Embeddings' : `Cosine Similarity (${embedModel})`}
+              <h2 className="text-[14px] font-semibold">Ranked results</h2>
+              <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                {hasReranker ? 'qwen3-reranker-0.6b' : embedModel}
               </span>
             </div>
+
             {rankedResults.length === 0 ? (
-              <div className="py-16 text-center text-slate-500">
-                Click Run to embed and rank candidate documents on the XDNA2 NPU.
+              <div className="py-16 text-center text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                Run to score candidate documents on the XDNA2 NPU.
               </div>
             ) : (
               <div className="space-y-3">
                 {rankedResults.map((r, idx) => {
                   const pct = Math.max(0, Math.min(100, r.score * 100));
                   return (
-                    <div key={idx} className="rounded-xl border border-white/[0.08] bg-black/30 p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-slate-400">
-                          Rank #{idx + 1} (doc {r.index}) · {r.mode}
+                    <div
+                      key={idx}
+                      className="rounded-md border p-3 space-y-2"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                        <span style={{ color: 'var(--ink-muted)' }}>
+                          #{idx + 1} · doc {r.index} · {r.mode}
                         </span>
-                        <span className="font-mono font-semibold text-sky-300 tabular-nums">
+                        <span className="font-semibold tabular-nums" style={{ color: 'var(--accent-text)' }}>
                           {r.score.toFixed(4)}
                         </span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                      <div
+                        className="h-1.5 w-full overflow-hidden rounded-full"
+                        style={{ backgroundColor: 'var(--bg-canvas)' }}
+                      >
                         <div
-                          className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400"
-                          style={{ width: `${pct}%` }}
+                          className="h-full rounded-full"
+                          style={{ width: `${pct}%`, backgroundColor: 'var(--accent)' }}
                         />
                       </div>
-                      <p className="text-slate-200">{r.text}</p>
+                      <p className="text-[13.5px] leading-relaxed">{r.text}</p>
                     </div>
                   );
                 })}

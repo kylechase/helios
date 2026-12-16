@@ -27,7 +27,6 @@ import {
   Square,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
 import {
@@ -83,11 +82,15 @@ interface PlaygroundProps {
 
 const EFFORTS = ['off', 'low', 'medium', 'high', 'xhigh'] as const;
 
+function isChatModel(m: ManagedModel): boolean {
+  if (m.runner === 'proxy') return false;
+  if (m.capabilities.image_gen || m.capabilities.audio || m.capabilities.embed) return false;
+  if (m.id.includes('mirage') || m.id.includes('decider')) return false;
+  return true;
+}
+
 export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, onModelSelected }) => {
-  const chatModels = useMemo(
-    () => models.filter((m) => m.runner !== 'npu' || m.capabilities.reasoning || m.id.includes('qwen3.5')),
-    [models]
-  );
+  const chatModels = useMemo(() => models.filter(isChatModel), [models]);
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState<string>('');
@@ -112,7 +115,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [loras, setLoras] = useState<{ id: string }[]>([]);
   const [selectedLora, setSelectedLora] = useState('');
 
-  // UI toggles (default history closed on mobile, open on desktop lg+)
+  // Drawers
   const [showHistory, setShowHistory] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
@@ -125,6 +128,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (initialModel) setSelectedModel(initialModel);
@@ -159,14 +163,22 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, streaming]);
 
+  // Auto-resize composer textarea cleanly
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(160, Math.max(36, el.scrollHeight))}px`;
+  }, [input]);
+
   const activeModelObj = models.find((m) => m.id === selectedModel);
 
   const createNewSession = () => {
     const id = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const s: ChatSession = {
       id,
-      title: 'New Conversation',
-      model: selectedModel || chatModels[0]?.id || 'helios',
+      title: 'New conversation',
+      model: selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next',
       systemPrompt: '',
       messages: [],
       updatedAt: Date.now(),
@@ -206,7 +218,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
 
   const persistMessages = (nextMsgs: ChatMessageItem[], modelUsed: string) => {
     const firstUser = nextMsgs.find((m) => m.role === 'user');
-    const title = firstUser ? firstUser.content.slice(0, 42) || 'Image prompt' : 'New Conversation';
+    const title = firstUser ? firstUser.content.slice(0, 42) || 'Image prompt' : 'New conversation';
     const sess: ChatSession = {
       id: activeId || `sess-${Date.now()}`,
       title,
@@ -243,7 +255,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   };
 
   const runCompletion = async (convoBefore: ChatMessageItem[]) => {
-    const modelId = selectedModel || chatModels[0]?.id || 'helios';
+    const modelId = selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next';
     setErrorMsg(null);
 
     const asstId = `m-${Date.now()}-a`;
@@ -297,7 +309,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
           json_schema: { name: 'helios_schema', strict: true, schema: JSON.parse(jsonSchemaStr) },
         };
       } catch {
-        setErrorMsg('Invalid JSON Schema syntax in Params drawer');
+        setErrorMsg('Invalid JSON Schema syntax in Params drawer.');
         setStreaming(false);
         return;
       }
@@ -307,7 +319,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         const parsedTools = JSON.parse(toolsJsonStr);
         if (Array.isArray(parsedTools) && parsedTools.length > 0) body.tools = parsedTools;
       } catch {
-        setErrorMsg('Invalid Tools JSON array in Params drawer');
+        setErrorMsg('Invalid Tools JSON array in Params drawer.');
         setStreaming(false);
         return;
       }
@@ -451,69 +463,84 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
 
   return (
     <div className="relative flex flex-1 min-h-0 w-full overflow-hidden">
-      {/* Left History Drawer (slide-over on mobile, docked on lg+) */}
+      {/* Left History Drawer */}
       {showHistory && (
         <>
           <div
-            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+            className="fixed inset-0 z-30 bg-black/55 backdrop-blur-xs lg:hidden"
             onClick={() => setShowHistory(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0e16]/98 backdrop-blur-xl lg:static lg:z-auto">
-            <div className="flex items-center justify-between px-3.5 py-3 border-b border-white/[0.06]">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">Conversations</span>
+          <aside
+            aria-label="Conversation history"
+            className="fixed inset-y-0 left-0 z-40 flex w-60 shrink-0 flex-col border-r lg:static lg:z-auto"
+            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5 border-b"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <span className="text-[13px] font-semibold">History</span>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => {
                     createNewSession();
                     if (window.innerWidth < 1024) setShowHistory(false);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 border border-sky-400/30 px-2 py-1 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                  className="h-btn h-btn-secondary px-2 py-1 text-[12px]"
                 >
                   <Plus className="h-3.5 w-3.5" /> New
                 </button>
                 <button
                   onClick={() => setShowHistory(false)}
-                  className="lg:hidden rounded-lg p-1 text-slate-400 hover:text-white"
+                  aria-label="Close history"
+                  className="lg:hidden h-btn h-btn-ghost p-1"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
-            <div className="flex-1 overflow-y-auto p-2 space-y-1">
-              {sessions.map((s) => (
-                <div
-                  key={s.id}
-                  onClick={() => {
-                    openSession(s);
-                    if (window.innerWidth < 1024) setShowHistory(false);
-                  }}
-                  className={`group flex items-center justify-between rounded-xl px-3 py-2 cursor-pointer transition ${
-                    s.id === activeId
-                      ? 'bg-sky-500/15 border border-sky-400/25 text-white'
-                      : 'border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-medium">{s.title}</div>
-                    <div className="truncate font-mono text-[10px] text-slate-500">{s.model}</div>
-                  </div>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeSession(s.id);
+
+            <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+              {sessions.map((s) => {
+                const active = s.id === activeId;
+                return (
+                  <div
+                    key={s.id}
+                    onClick={() => {
+                      openSession(s);
+                      if (window.innerWidth < 1024) setShowHistory(false);
                     }}
-                    className="opacity-70 lg:opacity-0 group-hover:opacity-100 p-1 text-slate-500 hover:text-rose-400 transition"
+                    className="group flex items-center justify-between rounded-md px-2.5 py-2 cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+                    }}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-medium">{s.title}</div>
+                      <div className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                        {s.model}
+                      </div>
+                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeSession(s.id);
+                      }}
+                      aria-label={`Delete conversation ${s.title}`}
+                      className="opacity-70 lg:opacity-0 group-hover:opacity-100 h-btn h-btn-ghost p-1"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </aside>
         </>
       )}
 
-      {/* Main Chat Pane */}
+      {/* Main Chat Column */}
       <div
         className="flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"
         onDragOver={(e) => e.preventDefault()}
@@ -522,13 +549,17 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
           if (e.dataTransfer.files?.length) addImageFiles(e.dataTransfer.files);
         }}
       >
-        {/* Top Toolbar */}
-        <header className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0b0f18]/90 px-3 sm:px-4 py-2 backdrop-blur-md">
-          <div className="flex items-center gap-2 min-w-0 max-w-full">
+        {/* Compact Single-Row Toolbar */}
+        <header
+          className="shrink-0 flex items-center justify-between gap-2 border-b px-3 sm:px-4 py-2"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <button
               onClick={() => setShowHistory((v) => !v)}
-              className="inline-flex shrink-0 rounded-lg border border-white/[0.08] p-1.5 text-slate-400 hover:text-white"
-              title="Toggle conversations"
+              aria-label="Toggle conversation history"
+              title="Conversations"
+              className="h-btn h-btn-secondary p-1.5 shrink-0"
             >
               <PanelLeft className="h-4 w-4" />
             </button>
@@ -536,123 +567,171 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <select
                 value={selectedModel}
+                aria-label="Select chat model"
                 onChange={(e) => {
                   setSelectedModel(e.target.value);
                   onModelSelected?.(e.target.value);
                 }}
-                className="min-w-0 max-w-[200px] sm:max-w-xs truncate rounded-xl border border-white/[0.1] bg-[#0f1523] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-white outline-none focus:border-sky-400/50"
+                className="h-input min-w-0 max-w-[210px] sm:max-w-xs truncate px-2.5 py-1.5 font-medium"
               >
                 {chatModels.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.display_name || m.id} ({m.state})
+                    {m.display_name || m.id}
                   </option>
                 ))}
-                {chatModels.length === 0 && <option value="helios">helios</option>}
+                {chatModels.length === 0 && <option value="qwen3.8-flash-next">qwen3.8-flash-next</option>}
               </select>
 
               {activeModelObj && (
                 <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-mono uppercase ${
-                    activeModelObj.state === 'ready'
-                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                      : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
-                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
-                        : 'border-white/[0.1] bg-white/[0.04] text-slate-400'
-                  }`}
+                  className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[12px] shrink-0"
+                  style={{
+                    color:
+                      activeModelObj.state === 'ready'
+                        ? 'var(--status-ok-text)'
+                        : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
+                          ? 'var(--accent-text)'
+                          : 'var(--ink-muted)',
+                  }}
                 >
                   <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      activeModelObj.state === 'ready'
-                        ? 'bg-emerald-400'
-                        : activeModelObj.state === 'loading'
-                          ? 'bg-amber-400 animate-ping'
-                          : 'bg-slate-500'
-                    }`}
+                    className="h-2 w-2 rounded-full"
+                    style={{
+                      backgroundColor:
+                        activeModelObj.state === 'ready'
+                          ? 'var(--status-ok)'
+                          : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
+                            ? 'var(--accent)'
+                            : 'var(--ink-muted)',
+                    }}
                   />
                   {activeModelObj.state === 'loading'
-                    ? `Loading ${activeModelObj.load_pct}%`
+                    ? `${activeModelObj.load_pct}%`
                     : activeModelObj.state === 'unloaded'
-                      ? 'Auto-swap on send'
-                      : activeModelObj.state}
+                      ? 'Auto-swap'
+                      : 'Ready'}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Reasoning Effort Pill */}
-            <div className="flex items-center gap-1 rounded-xl border border-white/[0.08] bg-black/30 p-0.5 text-[11px]">
-              <Brain className="ml-1.5 h-3.5 w-3.5 text-violet-400" />
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Compact Effort select on mobile, segmented control on sm+ */}
+            <select
+              value={effort}
+              aria-label="Reasoning effort"
+              onChange={(e) => setEffort(e.target.value as (typeof EFFORTS)[number])}
+              className="sm:hidden h-input px-2 py-1.5 text-[12px] font-mono capitalize"
+            >
               {EFFORTS.map((ef) => (
-                <button
-                  key={ef}
-                  onClick={() => setEffort(ef)}
-                  className={`rounded-lg px-2 py-1 capitalize transition ${
-                    effort === ef ? 'bg-violet-500/25 text-violet-200 font-medium' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {ef}
-                </button>
+                <option key={ef} value={ef}>
+                  Think: {ef}
+                </option>
               ))}
+            </select>
+
+            <div
+              className="hidden sm:inline-flex items-center gap-0.5 rounded-md border p-0.5 text-[12px]"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
+              role="group"
+              aria-label="Reasoning effort"
+            >
+              <Brain className="mx-1.5 h-3.5 w-3.5" style={{ color: 'var(--ink-muted)' }} />
+              {EFFORTS.map((ef) => {
+                const active = effort === ef;
+                return (
+                  <button
+                    key={ef}
+                    onClick={() => setEffort(ef)}
+                    className="rounded px-2 py-1 capitalize transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {ef}
+                  </button>
+                );
+              })}
             </div>
 
             <button
               onClick={() => setShowParams((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+              aria-label="Toggle inference parameters"
+              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
+              style={
                 showParams
-                  ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                  : 'border-white/[0.08] bg-white/[0.03] text-slate-300 hover:text-white'
-              }`}
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }
+                  : undefined
+              }
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Params</span>
+              <span className="hidden md:inline">Params</span>
             </button>
           </div>
         </header>
 
-        {/* Inline Hot-Swap Load Progress Bar */}
-        {activeModelObj && (activeModelObj.state === 'loading' || activeModelObj.state === 'evicting' || activeModelObj.state === 'compacting') && (
-          <div className="border-b border-amber-500/20 bg-amber-500/[0.07] px-4 py-2 text-xs">
-            <div className="flex items-center justify-between text-amber-200 mb-1">
-              <span className="flex items-center gap-2">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Hot-swapping <strong>{activeModelObj.display_name || activeModelObj.id}</strong> — {activeModelObj.load_stage}
-              </span>
-              <span className="font-mono tabular-nums">{activeModelObj.load_pct}%</span>
+        {/* Inline Hot-Swap Progress */}
+        {activeModelObj &&
+          (activeModelObj.state === 'loading' ||
+            activeModelObj.state === 'evicting' ||
+            activeModelObj.state === 'compacting') && (
+            <div
+              className="border-b px-4 py-2 text-[12px]"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                borderColor: 'var(--accent-border)',
+                color: 'var(--accent-text)',
+              }}
+            >
+              <div className="flex items-center justify-between mb-1">
+                <span className="flex items-center gap-2">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Loading <strong>{activeModelObj.display_name || activeModelObj.id}</strong> — {activeModelObj.load_stage}
+                </span>
+                <span className="font-mono tabular-nums">{activeModelObj.load_pct}%</span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{ width: `${Math.max(6, activeModelObj.load_pct)}%`, backgroundColor: 'var(--accent)' }}
+                />
+              </div>
             </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-white/10">
-              <div
-                className="h-full bg-gradient-to-r from-amber-400 to-sky-400 transition-all duration-300"
-                style={{ width: `${Math.max(6, activeModelObj.load_pct)}%` }}
-              />
-            </div>
-          </div>
-        )}
+          )}
 
-        {/* Message List */}
+        {/* Messages */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-          <div className="mx-auto max-w-3xl space-y-6">
+          <div className="mx-auto max-w-[720px] space-y-5">
             {messages.length === 0 && (
-              <div className="py-16 text-center space-y-4">
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-400/25 bg-sky-500/10 shadow-[0_0_40px_rgba(56,189,248,0.18)]">
-                  <Zap className="h-5 w-5 text-sky-400" />
-                </div>
+              <div className="py-12 space-y-5">
                 <div>
-                  <h2 className="text-lg font-semibold text-white">Helios Reasoning Playground</h2>
-                  <p className="mt-1 text-xs text-slate-400">
-                    Native streaming inference with live thinking tokens, Vision drag-and-drop, and per-turn tok/s & draft telemetry.
+                  <h2 className="text-[18px] font-semibold tracking-tight">
+                    {activeModelObj?.display_name || selectedModel || 'Start a conversation'}
+                  </h2>
+                  <p className="mt-1 text-[13px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                    {activeModelObj
+                      ? `${activeModelObj.id} · ${Math.round(activeModelObj.context_length / 1024)}K ctx · reasoning ${effort}`
+                      : 'Local OpenAI-compatible streaming chat'}
                   </p>
                 </div>
-                <div className="flex flex-wrap justify-center gap-2 pt-2">
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {[
-                    'Explain how Gated DeltaNet + sparse attention achieves 262K context on unified memory',
-                    'Write a fast lock-free ring buffer in C++20 with unit tests',
-                    'Compare Qwen4-35B-A3B and Qwen3.8-Flash-Next architectures',
+                    'Write a lock-free ring buffer in C++20 with unit tests',
+                    'Explain Gated DeltaNet vs full attention memory scaling at 262K ctx',
+                    'Review a SQL query for index usage and locking bottlenecks',
                   ].map((prompt) => (
                     <button
                       key={prompt}
                       onClick={() => setInput(prompt)}
-                      className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-xs text-slate-300 hover:border-sky-400/35 hover:bg-sky-500/10 hover:text-white transition text-left max-w-xs"
+                      className="h-panel p-3 text-left text-[13px] leading-snug transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+                      style={{ color: 'var(--ink-secondary)' }}
                     >
                       {prompt}
                     </button>
@@ -667,11 +746,20 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               return (
                 <div key={m.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                   <div
-                    className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-4 py-3 ${
-                      isUser
-                        ? 'bg-gradient-to-br from-sky-500/22 to-sky-600/15 border border-sky-400/30 text-slate-100'
-                        : 'bg-[#0e131e]/95 border border-white/[0.08] text-slate-100 w-full'
+                    className={`rounded-[10px] border px-4 py-3 ${
+                      isUser ? 'max-w-[88%] sm:max-w-[78%]' : 'w-full'
                     }`}
+                    style={
+                      isUser
+                        ? {
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-surface)',
+                            borderColor: 'var(--border-subtle)',
+                          }
+                    }
                   >
                     {/* Vision thumbnails */}
                     {m.images && m.images.length > 0 && (
@@ -681,88 +769,119 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                             key={im.id}
                             src={im.dataUrl}
                             alt={im.name}
-                            className="max-h-48 rounded-xl border border-white/10 object-contain"
+                            className="max-h-48 rounded-md border object-contain"
+                            style={{ borderColor: 'var(--border-subtle)' }}
                           />
                         ))}
                       </div>
                     )}
 
-                    {/* Collapsible Thinking / Reasoning block */}
+                    {/* Reasoning Trace */}
                     {!isUser && m.reasoning && (
-                      <div className="mb-3 rounded-xl border border-violet-400/20 bg-violet-500/[0.06] overflow-hidden">
+                      <div
+                        className="mb-3 rounded-md border overflow-hidden"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                        }}
+                      >
                         <button
                           onClick={() => setExpandedThink((prev) => ({ ...prev, [m.id]: !thinkOpen }))}
-                          className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-medium text-violet-300 hover:bg-violet-500/10 transition"
+                          className="flex w-full items-center justify-between px-3 py-1.5 text-[12px] font-medium cursor-pointer"
+                          style={{ color: 'var(--ink-secondary)' }}
                         >
                           <span className="flex items-center gap-1.5">
-                            <Brain className="h-3.5 w-3.5" />
-                            Reasoning Trace ({m.reasoning.length} chars)
+                            <Brain className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
+                            Reasoning ({m.reasoning.length} chars)
                             {streaming && !m.content && <Loader2 className="h-3 w-3 animate-spin ml-1" />}
                           </span>
                           {thinkOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                         </button>
                         {thinkOpen && (
-                          <div className="border-t border-violet-400/15 px-3 py-2.5 text-xs text-violet-200/80 whitespace-pre-wrap font-mono leading-relaxed max-h-72 overflow-y-auto">
+                          <div
+                            className="border-t px-3 py-2.5 text-[12.5px] whitespace-pre-wrap font-mono leading-relaxed max-h-72 overflow-y-auto"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--ink-secondary)',
+                            }}
+                          >
                             {m.reasoning}
                           </div>
                         )}
                       </div>
                     )}
 
-                    {/* Main message body */}
+                    {/* Body */}
                     {isUser ? (
-                      <div className="whitespace-pre-wrap text-sm leading-relaxed">{m.content}</div>
+                      <div className="whitespace-pre-wrap text-[14.5px] leading-relaxed">{m.content}</div>
                     ) : m.content ? (
                       <div
                         className="helios-prose"
                         dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
                       />
                     ) : streaming ? (
-                      <div className="flex items-center gap-2 text-xs text-slate-400">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                      <div className="flex items-center gap-2 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent-text)' }} />
                         Generating...
                       </div>
                     ) : null}
 
-                    {/* Tool Calls Inspector */}
+                    {/* Tool Calls */}
                     {m.tool_calls && m.tool_calls.length > 0 && (
                       <div className="mt-3 space-y-2">
                         {m.tool_calls.map((tc) => (
-                          <div key={tc.id} className="rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-2.5 font-mono text-xs">
-                            <div className="text-amber-300 font-semibold">tool_call: {tc.function.name}</div>
-                            <pre className="mt-1 text-[11px] text-slate-300 overflow-x-auto">{tc.function.arguments}</pre>
+                          <div
+                            key={tc.id}
+                            className="rounded-md border p-2.5 font-mono text-[12px]"
+                            style={{
+                              backgroundColor: 'var(--bg-elevated)',
+                              borderColor: 'var(--accent-border)',
+                            }}
+                          >
+                            <div className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                              tool_call: {tc.function.name}
+                            </div>
+                            <pre className="mt-1 overflow-x-auto" style={{ color: 'var(--ink-secondary)' }}>
+                              {tc.function.arguments}
+                            </pre>
                           </div>
                         ))}
                       </div>
                     )}
 
-                    {/* Assistant Per-Turn Telemetry Strip */}
+                    {/* Per-turn telemetry footer */}
                     {!isUser && (m.content || m.stats) && (
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[10.5px] font-mono text-slate-500 tabular-nums">
+                      <div
+                        className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-[12px] font-mono tabular-nums"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
+                      >
                         <div className="flex flex-wrap items-center gap-3">
-                          {m.model && <span className="text-slate-400">{m.model}</span>}
+                          {m.model && <span style={{ color: 'var(--ink-secondary)' }}>{m.model}</span>}
                           {m.stats?.tg_tps !== undefined && m.stats.tg_tps > 0 && (
-                            <span className="text-sky-400 font-semibold">{m.stats.tg_tps.toFixed(1)} tok/s</span>
+                            <span className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                              {m.stats.tg_tps.toFixed(1)} tok/s
+                            </span>
                           )}
-                          {m.stats?.ttft_ms !== undefined && <span>TTFT {m.stats.ttft_ms.toFixed(0)}ms</span>}
+                          {m.stats?.ttft_ms !== undefined && <span>TTFT {m.stats.ttft_ms.toFixed(0)} ms</span>}
                           {m.stats?.draft_n !== undefined && m.stats.draft_n > 0 && (
-                            <span className="text-emerald-400">
+                            <span style={{ color: 'var(--status-ok-text)' }}>
                               draft {Math.round(((m.stats.draft_accepted || 0) / m.stats.draft_n) * 100)}%
                             </span>
                           )}
                           {m.stats?.cached_n !== undefined && m.stats.cached_n > 0 && (
-                            <span className="text-amber-300">cached {m.stats.cached_n}t</span>
+                            <span>cached {m.stats.cached_n}t</span>
                           )}
                           {m.stats?.pred_n !== undefined && <span>{m.stats.pred_n} tok</span>}
                         </div>
+
                         <div className="flex items-center gap-3">
                           {!streaming && messages[messages.length - 1]?.id === m.id && (
                             <button
                               onClick={regenerateLast}
-                              className="inline-flex items-center gap-1 text-slate-400 hover:text-sky-300 transition"
+                              className="inline-flex items-center gap-1 hover:text-[var(--ink)] transition-colors cursor-pointer"
                               title="Regenerate response"
                             >
-                              <RotateCcw className="h-3 w-3" />
+                              <RotateCcw className="h-3.5 w-3.5" />
                               Retry
                             </button>
                           )}
@@ -772,9 +891,13 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                               setCopiedId(m.id);
                               setTimeout(() => setCopiedId(null), 1500);
                             }}
-                            className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition"
+                            className="inline-flex items-center gap-1 hover:text-[var(--ink)] transition-colors cursor-pointer"
                           >
-                            {copiedId === m.id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                            {copiedId === m.id ? (
+                              <Check className="h-3.5 w-3.5" style={{ color: 'var(--status-ok-text)' }} />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
                             {copiedId === m.id ? 'Copied' : 'Copy'}
                           </button>
                         </div>
@@ -786,7 +909,15 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             })}
 
             {errorMsg && (
-              <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+              <div
+                role="alert"
+                className="rounded-[10px] border px-4 py-3 text-[13px]"
+                style={{
+                  backgroundColor: 'var(--status-err-soft)',
+                  borderColor: 'var(--status-err-border)',
+                  color: 'var(--status-err-text)',
+                }}
+              >
                 {errorMsg}
               </div>
             )}
@@ -795,16 +926,26 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         </div>
 
         {/* Composer */}
-        <div className="shrink-0 border-t border-white/[0.07] bg-[#0a0e17]/95 px-3 sm:px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-          <div className="mx-auto max-w-3xl space-y-2">
+        <div
+          className="shrink-0 border-t px-3 sm:px-4 pt-2.5 pb-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="mx-auto max-w-[720px] space-y-2">
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {attachments.map((im) => (
-                  <div key={im.id} className="relative group">
-                    <img src={im.dataUrl} alt={im.name} className="h-14 w-14 rounded-lg border border-white/15 object-cover" />
+                  <div key={im.id} className="relative">
+                    <img
+                      src={im.dataUrl}
+                      alt={im.name}
+                      className="h-14 w-14 rounded-md border object-cover"
+                      style={{ borderColor: 'var(--border-strong)' }}
+                    />
                     <button
                       onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== im.id))}
-                      className="absolute -right-1.5 -top-1.5 rounded-full bg-rose-500 p-0.5 text-white shadow"
+                      aria-label={`Remove ${im.name}`}
+                      className="absolute -right-1.5 -top-1.5 rounded-full p-0.5 text-white cursor-pointer"
+                      style={{ backgroundColor: 'var(--status-err)' }}
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -813,7 +954,10 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               </div>
             )}
 
-            <div className="flex items-end gap-2 rounded-2xl border border-white/[0.1] bg-[#0f1522] p-2 focus-within:border-sky-400/45 transition">
+            <div
+              className="flex items-end gap-2 rounded-[10px] border p-2 transition-colors focus-within:border-[var(--accent)]"
+              style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
+            >
               <input
                 ref={fileInputRef}
                 type="file"
@@ -824,13 +968,15 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               />
               <button
                 onClick={() => fileInputRef.current?.click()}
-                title="Attach vision image (or paste / drag-drop)"
-                className="rounded-xl p-2 text-slate-400 hover:bg-white/[0.06] hover:text-sky-300 transition"
+                aria-label="Attach image"
+                title="Attach image (or paste / drag-drop)"
+                className="h-btn h-btn-ghost p-2 shrink-0"
               >
                 <ImagePlus className="h-4 w-4" />
               </button>
 
               <textarea
+                ref={composerRef}
                 rows={1}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -844,22 +990,21 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                     sendMessage();
                   }
                 }}
-                placeholder="Ask anything... (Shift+Enter for newline, paste or drop images)"
-                className="max-h-40 flex-1 resize-none bg-transparent py-1.5 text-sm text-white placeholder-slate-500 outline-none"
+                aria-label="Message input"
+                placeholder="Message... (Shift+Enter for newline, paste or drop images)"
+                className="max-h-40 flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none"
+                style={{ color: 'var(--ink)' }}
               />
 
               {streaming ? (
-                <button
-                  onClick={stopStreaming}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/20 border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/30 transition"
-                >
+                <button onClick={stopStreaming} className="h-btn h-btn-danger px-3 py-2 shrink-0">
                   <Square className="h-3.5 w-3.5 fill-current" /> Stop
                 </button>
               ) : (
                 <button
                   onClick={sendMessage}
                   disabled={!input.trim() && attachments.length === 0}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-40 transition"
+                  className="h-btn h-btn-primary px-3.5 py-2 shrink-0"
                 >
                   <Send className="h-3.5 w-3.5" /> Send
                 </button>
@@ -869,152 +1014,166 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         </div>
       </div>
 
-      {/* Right Parameters Drawer (slide-over on mobile, docked on lg+) */}
+      {/* Right Parameters Drawer */}
       {showParams && (
         <>
           <div
-            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-xs lg:hidden"
+            className="fixed inset-0 z-30 bg-black/55 backdrop-blur-xs lg:hidden"
             onClick={() => setShowParams(false)}
           />
-          <aside className="fixed inset-y-0 right-0 z-40 w-72 max-w-[85vw] shrink-0 border-l border-white/[0.07] bg-[#0a0e16]/98 backdrop-blur-xl p-4 overflow-y-auto space-y-4 text-xs lg:static lg:z-auto">
-          <div className="flex items-center justify-between">
-            <span className="font-semibold uppercase tracking-wider text-slate-300">Inference Controls</span>
-            <button onClick={() => setShowParams(false)} className="text-slate-500 hover:text-white">
-              <PanelRight className="h-4 w-4" />
-            </button>
-          </div>
-
-          <label className="block space-y-1">
-            <span className="text-slate-400">System Prompt</span>
-            <textarea
-              rows={4}
-              value={systemPrompt}
-              onChange={(e) => setSystemPrompt(e.target.value)}
-              placeholder="You are a concise expert assistant..."
-              className="w-full rounded-xl border border-white/[0.08] bg-black/30 p-2.5 text-slate-200 outline-none focus:border-sky-400/50"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Temperature</span>
-              <span className="font-mono text-sky-300">{temperature.toFixed(2)}</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="1.5"
-              step="0.05"
-              value={temperature}
-              onChange={(e) => setTemperature(Number(e.target.value))}
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Top-P</span>
-              <span className="font-mono text-sky-300">{topP.toFixed(2)}</span>
-            </div>
-            <input
-              type="range"
-              min="0.1"
-              max="1"
-              step="0.05"
-              value={topP}
-              onChange={(e) => setTopP(Number(e.target.value))}
-              className="w-full accent-sky-400"
-            />
-          </label>
-
-          <div className="grid grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="text-slate-400">Top-K</span>
-              <input
-                type="number"
-                value={topK}
-                onChange={(e) => setTopK(Number(e.target.value))}
-                className="w-full rounded-lg border border-white/[0.1] bg-black/30 px-2 py-1 font-mono text-slate-100"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-slate-400">Min-P</span>
-              <input
-                type="number"
-                step="0.01"
-                value={minP}
-                onChange={(e) => setMinP(Number(e.target.value))}
-                className="w-full rounded-lg border border-white/[0.1] bg-black/30 px-2 py-1 font-mono text-slate-100"
-              />
-            </label>
-          </div>
-
-          <label className="block space-y-1">
-            <span className="text-slate-400">Max Tokens</span>
-            <input
-              type="number"
-              step="256"
-              value={maxTokens}
-              onChange={(e) => setMaxTokens(Number(e.target.value))}
-              className="w-full rounded-lg border border-white/[0.1] bg-black/30 px-2.5 py-1.5 font-mono text-slate-100"
-            />
-          </label>
-
-          <label className="block space-y-1">
-            <span className="text-slate-400">Response Format</span>
-            <select
-              value={responseFormat}
-              onChange={(e) => setResponseFormat(e.target.value as 'text' | 'json_object' | 'json_schema')}
-              className="w-full rounded-lg border border-white/[0.1] bg-[#0c111d] px-2.5 py-1.5 text-slate-100"
-            >
-              <option value="text">Text / Markdown</option>
-              <option value="json_object">Strict JSON Object</option>
-              <option value="json_schema">Custom JSON Schema</option>
-            </select>
-          </label>
-
-          {responseFormat === 'json_schema' && (
-            <label className="block space-y-1">
-              <span className="text-slate-400">JSON Schema</span>
-              <textarea
-                rows={5}
-                value={jsonSchemaStr}
-                onChange={(e) => setJsonSchemaStr(e.target.value)}
-                spellCheck={false}
-                className="w-full rounded-xl border border-white/[0.08] bg-black/30 p-2 font-mono text-[11px] text-sky-200 outline-none focus:border-sky-400/50"
-              />
-            </label>
-          )}
-
-          <label className="block space-y-1">
-            <span className="text-slate-400">Tools (OpenAI JSON array)</span>
-            <textarea
-              rows={4}
-              value={toolsJsonStr}
-              onChange={(e) => setToolsJsonStr(e.target.value)}
-              placeholder='[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]'
-              spellCheck={false}
-              className="w-full rounded-xl border border-white/[0.08] bg-black/30 p-2 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-400/50"
-            />
-          </label>
-
-          {loras.length > 0 && (
-            <label className="block space-y-1">
-              <span className="text-slate-400">LoRA Adapter</span>
-              <select
-                value={selectedLora}
-                onChange={(e) => setSelectedLora(e.target.value)}
-                className="w-full rounded-lg border border-white/[0.1] bg-[#0c111d] px-2.5 py-1.5 text-slate-100"
+          <aside
+            aria-label="Inference parameters"
+            className="fixed inset-y-0 right-0 z-40 w-72 max-w-[86vw] shrink-0 border-l p-4 overflow-y-auto space-y-4 text-[13px] lg:static lg:z-auto"
+            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Parameters</span>
+              <button
+                onClick={() => setShowParams(false)}
+                aria-label="Close parameters"
+                className="h-btn h-btn-ghost p-1"
               >
-                <option value="">None (Base model)</option>
-                {loras.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.id}
-                  </option>
-                ))}
+                <PanelRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>System prompt</span>
+              <textarea
+                rows={4}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                placeholder="Optional system instructions..."
+                className="h-input w-full p-2"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-[12px]">
+                <span style={{ color: 'var(--ink-secondary)' }}>Temperature</span>
+                <span className="font-mono tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                  {temperature.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="1.5"
+                step="0.05"
+                value={temperature}
+                onChange={(e) => setTemperature(Number(e.target.value))}
+                className="w-full"
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <div className="flex justify-between text-[12px]">
+                <span style={{ color: 'var(--ink-secondary)' }}>Top-P</span>
+                <span className="font-mono tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                  {topP.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min="0.1"
+                max="1"
+                step="0.05"
+                value={topP}
+                onChange={(e) => setTopP(Number(e.target.value))}
+                className="w-full"
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Top-K</span>
+                <input
+                  type="number"
+                  value={topK}
+                  onChange={(e) => setTopK(Number(e.target.value))}
+                  className="h-input w-full px-2 py-1.5 font-mono tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Min-P</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={minP}
+                  onChange={(e) => setMinP(Number(e.target.value))}
+                  className="h-input w-full px-2 py-1.5 font-mono tabular-nums"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Max tokens</span>
+              <input
+                type="number"
+                step="256"
+                value={maxTokens}
+                onChange={(e) => setMaxTokens(Number(e.target.value))}
+                className="h-input w-full px-2.5 py-1.5 font-mono tabular-nums"
+              />
+            </label>
+
+            <label className="block space-y-1">
+              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Response format</span>
+              <select
+                value={responseFormat}
+                onChange={(e) => setResponseFormat(e.target.value as 'text' | 'json_object' | 'json_schema')}
+                className="h-input w-full px-2.5 py-1.5"
+              >
+                <option value="text">Text / Markdown</option>
+                <option value="json_object">Strict JSON object</option>
+                <option value="json_schema">Custom JSON Schema</option>
               </select>
             </label>
-          )}
+
+            {responseFormat === 'json_schema' && (
+              <label className="block space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>JSON Schema</span>
+                <textarea
+                  rows={5}
+                  value={jsonSchemaStr}
+                  onChange={(e) => setJsonSchemaStr(e.target.value)}
+                  spellCheck={false}
+                  className="h-input w-full p-2 font-mono text-[12px]"
+                />
+              </label>
+            )}
+
+            <label className="block space-y-1">
+              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Tools (JSON array)</span>
+              <textarea
+                rows={4}
+                value={toolsJsonStr}
+                onChange={(e) => setToolsJsonStr(e.target.value)}
+                placeholder='[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]'
+                spellCheck={false}
+                className="h-input w-full p-2 font-mono text-[12px]"
+              />
+            </label>
+
+            {loras.length > 0 && (
+              <label className="block space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>LoRA adapter</span>
+                <select
+                  value={selectedLora}
+                  onChange={(e) => setSelectedLora(e.target.value)}
+                  className="h-input w-full px-2.5 py-1.5"
+                >
+                  <option value="">None (Base model)</option>
+                  {loras.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </aside>
         </>
       )}

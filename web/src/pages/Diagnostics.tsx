@@ -1,16 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   Check,
   Code2,
   Copy,
-  Cpu,
-  Database,
-  Flame,
-  Gauge,
-  Layers,
   Loader2,
-  Power,
   RefreshCw,
   Sparkles,
   Terminal,
@@ -30,12 +23,13 @@ interface DiagnosticsProps {
   onClearLogs: () => void;
 }
 
-const Sparkline: React.FC<{ values: number[]; max?: number; color: string; height?: number }> = ({
+const Sparkline: React.FC<{ values: number[]; max?: number; stroke: string; height?: number }> = ({
   values,
   max = 100,
-  color,
-  height = 38,
+  stroke,
+  height = 30,
 }) => {
+  const gid = useId();
   const pts = values.length > 1 ? values : [0, 0];
   const w = 180;
   const ceiling = Math.max(max, ...pts, 1);
@@ -46,15 +40,15 @@ const Sparkline: React.FC<{ values: number[]; max?: number; color: string; heigh
   });
   const area = `0,${height} ${coords.join(' ')} ${w},${height}`;
   return (
-    <svg viewBox={`0 0 ${w} ${height}`} className="w-full overflow-visible" style={{ height }}>
+    <svg viewBox={`0 0 ${w} ${height}`} className="w-full overflow-visible" style={{ height }} aria-hidden="true">
       <defs>
-        <linearGradient id={`dg-${color.replace('#', '')}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.32" />
-          <stop offset="100%" stopColor={color} stopOpacity="0.0" />
+        <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={stroke} stopOpacity="0.22" />
+          <stop offset="100%" stopColor={stroke} stopOpacity="0.0" />
         </linearGradient>
       </defs>
-      <polygon points={area} fill={`url(#dg-${color.replace('#', '')})`} />
-      <polyline fill="none" stroke={color} strokeWidth="1.75" strokeLinejoin="round" points={coords.join(' ')} />
+      <polygon points={area} fill={`url(#${gid})`} />
+      <polyline fill="none" stroke={stroke} strokeWidth="1.5" strokeLinejoin="round" points={coords.join(' ')} />
     </svg>
   );
 };
@@ -73,7 +67,6 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   models,
   logs,
   history,
-  onUnloadAll,
   onCompact,
   onRefresh,
   onClearLogs,
@@ -94,7 +87,9 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
 
   const logSources = useMemo(() => {
     const set = new Set<string>(['all', 'hub']);
-    for (const m of models) set.add(m.id);
+    for (const m of models) {
+      if (m.runner !== 'npu') set.add(m.id);
+    }
     for (const l of logs) set.add(l.source);
     return Array.from(set);
   }, [models, logs]);
@@ -137,59 +132,62 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
     setTimeout(() => setCopiedLogs(false), 1500);
   };
 
+  const activeHelios = models.find((m) => m.state === 'ready' && m.runner === 'helios');
+  const curTps = activeHelios?.decode_tps || 0;
+  const curDraft = activeHelios?.draft_accept_pct || 0;
+  const engMem = (activeHelios?.memory as { engine?: Record<string, unknown> } | undefined)?.engine;
+  const pleInfo = engMem?.ple as { mode?: string; cache_mb?: number } | undefined;
+  const dcEntries = activeHelios?.disk_cache_entries ?? 0;
+  const dcHits = activeHelios?.disk_cache_hits ?? 0;
+  const dcGb = activeHelios?.disk_cache_gb ?? 0;
+
   return (
-    <div className="mx-auto max-w-[1440px] px-4 sm:px-6 py-6 space-y-6">
+    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white">Console & Diagnostics</h1>
-            <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 font-mono">
-              {system?.backend?.toUpperCase() || 'LIVE'}
-            </span>
-          </div>
-          <p className="mt-1 text-xs sm:text-sm text-slate-400">
+          <h1 className="text-[20px] font-semibold tracking-tight">Diagnostics</h1>
+          <p className="mt-0.5 text-[13px] font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
             {system
-              ? `${system.gpu.name || system.backend.toUpperCase()} · ${system.cpu.cores} cores · Uptime ${fmtUptime(system.uptime_s)} · Host ${system.hostname}`
-              : 'Connecting to live hardware telemetry...'}
+              ? `${system.gpu.name || system.backend.toUpperCase()} · ${system.cpu.cores} cores · up ${fmtUptime(system.uptime_s)} · ${system.hostname}`
+              : 'Connecting to telemetry stream...'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => setShowRawTelemetry((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+            className="h-btn h-btn-secondary px-3 py-1.5"
+            style={
               showRawTelemetry
-                ? 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                : 'border-white/[0.1] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
-            }`}
+                ? {
+                    backgroundColor: 'var(--accent-soft)',
+                    borderColor: 'var(--accent-border)',
+                    color: 'var(--accent-text)',
+                  }
+                : undefined
+            }
           >
             <Code2 className="h-3.5 w-3.5" />
             Raw JSON
           </button>
           {hubMode && (
-            <>
-              <button
-                onClick={() => runAction('compact', onCompact, 'Triggered host unified memory compaction')}
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400/40 hover:bg-sky-500/10 disabled:opacity-50 transition"
-              >
-                {busyAction === 'compact' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 text-amber-400" />}
-                Compact RAM
-              </button>
-              <button
-                onClick={() => runAction('unload-all', onUnloadAll, 'Unloaded non-pinned models')}
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 transition"
-              >
-                {busyAction === 'unload-all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
-                Unload All
-              </button>
-            </>
+            <button
+              onClick={() => runAction('compact', onCompact, 'Host memory compaction triggered.')}
+              disabled={busyAction !== null}
+              className="h-btn h-btn-secondary px-3 py-1.5"
+            >
+              {busyAction === 'compact' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
+              )}
+              Compact RAM
+            </button>
           )}
           <button
             onClick={() => runAction('refresh', onRefresh)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/[0.08] transition"
+            className="h-btn h-btn-secondary px-3 py-1.5"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busyAction === 'refresh' ? 'animate-spin' : ''}`} />
             Sync
@@ -199,312 +197,299 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
 
       {banner && (
         <div
-          className={`flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
-            banner.kind === 'err'
-              ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
-              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
-          }`}
+          role="status"
+          className="flex items-center justify-between rounded-[10px] border px-4 py-2.5 text-[13px]"
+          style={{
+            backgroundColor: banner.kind === 'err' ? 'var(--status-err-soft)' : 'var(--status-ok-soft)',
+            borderColor: banner.kind === 'err' ? 'var(--status-err-border)' : 'var(--status-ok-border)',
+            color: banner.kind === 'err' ? 'var(--status-err-text)' : 'var(--status-ok-text)',
+          }}
         >
           <span>{banner.text}</span>
-          <button onClick={() => setBanner(null)} className="text-xs opacity-70 hover:opacity-100">
+          <button onClick={() => setBanner(null)} className="text-[12px] underline cursor-pointer">
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Hardware Telemetry KPI Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">GPU Accelerator</span>
-            <Flame className="h-4 w-4 text-amber-400" />
-          </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-white">
+      {/* Unified Hairline-Divided Instrumentation Panel */}
+      <section className="h-panel overflow-hidden">
+        {/* Row 1: Hardware */}
+        <div
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x border-b"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="p-4 space-y-2">
+            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              <span>GPU</span>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                {system?.gpu?.temp_c && system.gpu.temp_c > 0 ? `${system.gpu.temp_c.toFixed(0)}°C` : ''}
+                {system?.gpu?.power_w && system.gpu.power_w > 0 ? ` · ${system.gpu.power_w.toFixed(0)}W` : ''}
+              </span>
+            </div>
+            <div className="text-[20px] font-semibold font-mono tabular-nums">
               {system?.gpu?.busy_pct !== undefined && system.gpu.busy_pct >= 0
                 ? `${system.gpu.busy_pct}%`
                 : system?.gpu?.freq_mhz && system.gpu.freq_mhz > 0
                   ? `${system.gpu.freq_mhz} MHz`
                   : 'Active'}
-            </span>
-            <span className="font-mono text-xs text-slate-400 tabular-nums">
-              {system?.gpu?.temp_c && system.gpu.temp_c > 0 ? `${system.gpu.temp_c.toFixed(0)}°C` : ''}
-              {system?.gpu?.power_w && system.gpu.power_w > 0 ? ` · ${system.gpu.power_w.toFixed(0)}W` : ''}
-            </span>
+            </div>
+            <Sparkline values={history.map((h) => h.gpuBusy)} max={100} stroke="var(--accent)" />
+            <div className="text-[12px] font-mono truncate" style={{ color: 'var(--ink-muted)' }}>
+              {system?.gpu?.fclk ? `FCLK ${system.gpu.fclk}` : system?.gpu?.name || system?.backend.toUpperCase()}
+            </div>
           </div>
-          <div className="mt-2">
-            <Sparkline values={history.map((h) => h.gpuBusy)} max={100} color="#fbbf24" />
-          </div>
-          <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
-            {system?.gpu?.fclk ? `FCLK ${system.gpu.fclk}` : system?.gpu?.name || system?.backend.toUpperCase()}
-          </div>
-        </div>
 
-        <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">Unified Memory</span>
-            <Activity className="h-4 w-4 text-sky-400" />
-          </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-white">
+          <div className="p-4 space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              <span>Unified memory</span>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                Swap {(system?.memory?.swap_used_gb ?? 0).toFixed(1)}G
+              </span>
+            </div>
+            <div className="text-[20px] font-semibold font-mono tabular-nums">
               {usedRam.toFixed(1)}
-              <span className="text-sm text-slate-500 font-normal"> / {totalRam.toFixed(0)}G</span>
-            </span>
-            <span className="font-mono text-xs text-slate-400 tabular-nums">
-              Swap {(system?.memory?.swap_used_gb ?? 0).toFixed(1)}G
-            </span>
+              <span className="text-[13px] font-normal" style={{ color: 'var(--ink-muted)' }}>
+                {' '}
+                / {totalRam.toFixed(0)} GiB
+              </span>
+            </div>
+            <Sparkline values={history.map((h) => h.ramUsedGb)} max={totalRam} stroke="var(--ink-secondary)" />
+            <div className="text-[12px] font-mono tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+              Avail {(system?.memory?.available_gb ?? 0).toFixed(1)}G · Cache {(system?.memory?.cached_gb ?? 0).toFixed(1)}G
+            </div>
           </div>
-          <div className="mt-2">
-            <Sparkline values={history.map((h) => h.ramUsedGb)} max={totalRam} color="#38bdf8" />
-          </div>
-          <div className="mt-1.5 text-[11px] font-mono text-slate-500">
-            Avail {(system?.memory?.available_gb ?? 0).toFixed(1)}G · Cache {(system?.memory?.cached_gb ?? 0).toFixed(1)}G
-          </div>
-        </div>
 
-        <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">Host CPU</span>
-            <Cpu className="h-4 w-4 text-violet-400" />
-          </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-white">
+          <div className="p-4 space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              <span>Host CPU</span>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                load {(system?.cpu?.load_1m ?? 0).toFixed(2)}
+              </span>
+            </div>
+            <div className="text-[20px] font-semibold font-mono tabular-nums">
               {(system?.cpu?.percent ?? 0).toFixed(1)}%
-            </span>
-            <span className="font-mono text-xs text-slate-400 tabular-nums">
-              load {(system?.cpu?.load_1m ?? 0).toFixed(2)}
-            </span>
+            </div>
+            <Sparkline values={history.map((h) => h.cpuPct)} max={100} stroke="var(--ink-secondary)" />
+            <div className="text-[12px] font-mono truncate" style={{ color: 'var(--ink-muted)' }}>
+              {system?.cpu?.model || `${system?.cpu?.cores ?? 0} logical cores`}
+            </div>
           </div>
-          <div className="mt-2">
-            <Sparkline values={history.map((h) => h.cpuPct)} max={100} color="#a78bfa" />
-          </div>
-          <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
-            {system?.cpu?.model || `${system?.cpu?.cores ?? 0} logical cores`}
+
+          <div className="p-4 space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              <span>Inference engine</span>
+              <span className="font-mono tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                {activeHelios ? `PID ${activeHelios.pid}` : 'Idle'}
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-[20px] font-semibold font-mono tabular-nums">
+                {curTps > 0 ? curTps.toFixed(1) : '—'}
+              </span>
+              <span className="text-[12px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                tok/s
+              </span>
+              {curDraft > 0 && (
+                <span className="ml-auto text-[12px] font-mono tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                  draft {curDraft.toFixed(0)}%
+                </span>
+              )}
+            </div>
+            <Sparkline values={history.map((h) => h.decodeTps)} max={120} stroke="var(--accent)" />
+            <div className="text-[12px] font-mono truncate" style={{ color: 'var(--ink-muted)' }}>
+              {activeHelios
+                ? `${activeHelios.id} · ${activeHelios.quant_profile}`
+                : 'No native worker loaded'}
+            </div>
           </div>
         </div>
 
-        <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">NPU & Worker Health</span>
-            <Layers className="h-4 w-4 text-emerald-400" />
+        {/* Row 2: Compact Cache & NPU Summary Strip */}
+        <div
+          className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x px-1 py-2.5 text-[12px] font-mono tabular-nums"
+          style={{ backgroundColor: 'var(--bg-elevated)' }}
+        >
+          <div className="px-3 py-1 flex items-center justify-between gap-2">
+            <span style={{ color: 'var(--ink-muted)' }}>Prefix cache</span>
+            <span>{dcEntries} ckpts ({dcGb.toFixed(2)}G)</span>
           </div>
-          <div className="mt-2 flex items-baseline justify-between">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-white">
-              {models.filter((m) => m.state === 'ready').length}
-              <span className="text-sm text-slate-500 font-normal"> / {models.length}</span>
+          <div className="px-3 py-1 flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--ink-muted)' }}>Cache hits</span>
+            <span>{dcHits}</span>
+          </div>
+          <div className="px-3 py-1 flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--ink-muted)' }}>PLE engram</span>
+            <span>
+              {pleInfo?.mode ? `${pleInfo.mode} (${pleInfo.cache_mb ?? 512}M)` : activeHelios?.ple_mode || '—'}
             </span>
-            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
-              {models.filter((m) => m.tier === 'cpu_npu').length} NPU
+          </div>
+          <div className="px-3 py-1 flex items-center justify-between gap-2" style={{ borderColor: 'var(--border-subtle)' }}>
+            <span style={{ color: 'var(--ink-muted)' }}>XDNA2 NPU</span>
+            <span style={{ color: system?.npu?.enabled ? 'var(--status-ok-text)' : 'var(--ink-muted)' }}>
+              {system?.npu?.enabled
+                ? system.npu.fclk_mhz
+                  ? `Online (${system.npu.fclk_mhz} MHz)`
+                  : 'Online'
+                : 'Disabled'}
             </span>
-          </div>
-          <div className="mt-3 space-y-1 text-xs text-slate-400">
-            <div className="flex justify-between">
-              <span>Active requests</span>
-              <span className="font-mono text-slate-200 tabular-nums">
-                {models.reduce((s, m) => s + (m.active_requests || 0), 0)}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span>Total served</span>
-              <span className="font-mono text-slate-200 tabular-nums">
-                {models.reduce((s, m) => s + (m.total_requests || 0), 0)}
-              </span>
-            </div>
-          </div>
-          <div className="mt-2 text-[11px] font-mono text-slate-500 truncate">
-            {system?.npu?.enabled ? 'NPU sidecar suite online' : 'GPU-only inference profile'}
           </div>
         </div>
-      </section>
-
-      {/* Inference & Cache Diagnostics Row */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {(() => {
-          const activeHelios = models.find((m) => m.state === 'ready' && m.runner === 'helios');
-          const curTps = activeHelios?.decode_tps || 0;
-          const curDraft = activeHelios?.draft_accept_pct || 0;
-          const engMem = (activeHelios?.memory as { engine?: Record<string, unknown> } | undefined)?.engine;
-          const pleInfo = engMem?.ple as { mode?: string; hit_rate?: number; cache_mb?: number; nvme_reads?: number } | undefined;
-          const dcEntries = activeHelios?.disk_cache_entries ?? 0;
-          const dcHits = activeHelios?.disk_cache_hits ?? 0;
-          const dcGb = activeHelios?.disk_cache_gb ?? 0;
-          return (
-            <>
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-400">Live Decode Throughput</span>
-                  <Gauge className="h-4 w-4 text-cyan-400" />
-                </div>
-                <div className="mt-2 flex items-baseline justify-between">
-                  <span className="text-2xl font-semibold font-mono tabular-nums text-white">
-                    {curTps > 0 ? `${curTps.toFixed(1)}` : '—'}
-                    <span className="text-xs text-slate-500 font-normal ml-1">tok/s</span>
-                  </span>
-                  <span className="font-mono text-xs text-emerald-300 tabular-nums">
-                    {curDraft > 0 ? `draft ${curDraft.toFixed(0)}%` : activeHelios ? activeHelios.id : 'idle'}
-                  </span>
-                </div>
-                <div className="mt-2">
-                  <Sparkline values={history.map((h) => h.decodeTps)} max={120} color="#22d3ee" />
-                </div>
-                <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
-                  {activeHelios ? `${activeHelios.quant_profile} · kv=${activeHelios.kv_quant}` : 'Start a Helios model to monitor tok/s'}
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-400">Speculative Draft Accept</span>
-                  <Sparkles className="h-4 w-4 text-emerald-400" />
-                </div>
-                <div className="mt-2 flex items-baseline justify-between">
-                  <span className="text-2xl font-semibold font-mono tabular-nums text-white">
-                    {curDraft > 0 ? `${curDraft.toFixed(1)}%` : '—'}
-                  </span>
-                  <span className="font-mono text-xs text-slate-400">MTP / DFlash2</span>
-                </div>
-                <div className="mt-2">
-                  <Sparkline values={history.map((h) => h.draftAcceptPct)} max={100} color="#34d399" />
-                </div>
-                <div className="mt-1.5 text-[11px] font-mono text-slate-500 truncate">
-                  Real-time acceptance ratio from worker /metrics
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-400">NVMe Prefix & PLE Caches</span>
-                  <Database className="h-4 w-4 text-amber-400" />
-                </div>
-                <div className="mt-2.5 space-y-1.5 text-xs font-mono tabular-nums">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Prefix DiskStore</span>
-                    <span className="text-slate-200">{dcEntries} ckpts · {dcGb.toFixed(2)} GiB</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Prefix Restore Hits</span>
-                    <span className="text-emerald-300">{dcHits}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">PLE Engram Cache</span>
-                    <span className="text-sky-300">
-                      {pleInfo?.mode ? `${pleInfo.mode} (${pleInfo.cache_mb ?? 512} MiB)` : activeHelios?.ple_mode || '—'}
-                    </span>
-                  </div>
-                </div>
-                <div className="mt-2 text-[11px] font-mono text-slate-500 truncate">
-                  {activeHelios ? `Worker #${activeHelios.pid} · port ${activeHelios.port}` : 'No active native worker'}
-                </div>
-              </div>
-            </>
-          );
-        })()}
       </section>
 
       {showRawTelemetry && system && (
-        <section className="rounded-2xl border border-white/[0.08] bg-[#090c13] p-4">
-          <div className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
-            Raw /api/system Telemetry Snapshot
-          </div>
-          <pre className="max-h-72 overflow-auto rounded-xl border border-white/[0.07] bg-black/40 p-3 font-mono text-[11px] text-sky-200">
+        <section className="h-panel p-4 space-y-2">
+          <div className="text-[13px] font-semibold">Raw /api/system payload</div>
+          <pre
+            className="max-h-72 overflow-auto rounded-md border p-3 font-mono text-[12px]"
+            style={{
+              backgroundColor: 'var(--code-bg)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--ink-secondary)',
+            }}
+          >
             {JSON.stringify(system, null, 2)}
           </pre>
         </section>
       )}
 
-      {/* Full-Size Live Engine Console */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#090c13] overflow-hidden flex flex-col">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] bg-[#0d121d] px-4 py-3">
+      {/* Live Engine Console */}
+      <section className="h-panel overflow-hidden flex flex-col">
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+        >
           <div className="flex flex-wrap items-center gap-2">
-            <Terminal className="h-4 w-4 text-sky-400" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">Live Engine Console</h2>
-            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+            <Terminal className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+            <h2 className="text-[13px] font-semibold">Engine console</h2>
+            <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
               {filteredLogs.length} lines
             </span>
             <div className="flex flex-wrap gap-1 ml-1">
-              {logSources.slice(0, 10).map((src) => (
-                <button
-                  key={src}
-                  onClick={() => setLogSource(src)}
-                  className={`rounded px-2 py-0.5 font-mono text-[11px] transition ${
-                    logSource === src ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {src}
-                </button>
-              ))}
+              {logSources.slice(0, 8).map((src) => {
+                const active = logSource === src;
+                return (
+                  <button
+                    key={src}
+                    onClick={() => setLogSource(src)}
+                    className="rounded px-2 py-0.5 font-mono text-[12px] transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
+                      color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
+                    }}
+                  >
+                    {src}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-md border border-white/[0.08] bg-black/30 p-0.5 text-[10.5px]">
-              {(['all', 'info', 'warn', 'error'] as const).map((lv) => (
-                <button
-                  key={lv}
-                  onClick={() => setLogLevel(lv)}
-                  className={`rounded px-2 py-0.5 uppercase transition ${
-                    logLevel === lv
-                      ? lv === 'error'
-                        ? 'bg-rose-500/25 text-rose-200'
-                        : lv === 'warn'
-                          ? 'bg-amber-500/25 text-amber-200'
-                          : 'bg-sky-500/20 text-sky-200'
-                      : 'text-slate-500 hover:text-slate-200'
-                  }`}
-                >
-                  {lv}
-                </button>
-              ))}
+            <div
+              className="inline-flex rounded-md border p-0.5 text-[12px]"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
+            >
+              {(['all', 'info', 'warn', 'error'] as const).map((lv) => {
+                const active = logLevel === lv;
+                return (
+                  <button
+                    key={lv}
+                    onClick={() => setLogLevel(lv)}
+                    className="rounded px-2 py-0.5 capitalize transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color:
+                        active && lv === 'error'
+                          ? 'var(--status-err-text)'
+                          : active && lv === 'warn'
+                            ? 'var(--accent-text)'
+                            : active
+                              ? 'var(--ink)'
+                              : 'var(--ink-muted)',
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {lv}
+                  </button>
+                );
+              })}
             </div>
             <input
               value={logQuery}
               onChange={(e) => setLogQuery(e.target.value)}
-              placeholder="grep logs..."
-              className="w-36 sm:w-48 rounded-md border border-white/[0.08] bg-black/30 px-2.5 py-1 font-mono text-[11px] text-slate-200 placeholder-slate-500 outline-none focus:border-sky-400/40"
+              aria-label="Filter log lines"
+              placeholder="Filter logs..."
+              className="h-input w-36 sm:w-44 px-2.5 py-1 font-mono text-[12px]"
             />
             <button
               onClick={() => setAutoScroll((v) => !v)}
-              className={`rounded-md border px-2 py-1 text-[11px] transition ${
-                autoScroll ? 'border-sky-400/30 bg-sky-500/15 text-sky-300' : 'border-white/[0.08] text-slate-400'
-              }`}
+              className="h-btn h-btn-secondary px-2.5 py-1 text-[12px]"
+              style={
+                autoScroll
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }
+                  : undefined
+              }
             >
               Follow
             </button>
             <button
               onClick={copyFilteredLogs}
+              aria-label="Copy visible logs"
               title="Copy visible logs"
-              className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+              className="h-btn h-btn-secondary p-1.5"
             >
-              {copiedLogs ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+              {copiedLogs ? (
+                <Check className="h-3.5 w-3.5" style={{ color: 'var(--status-ok-text)' }} />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
             </button>
             <button
               onClick={onClearLogs}
-              title="Clear local console buffer"
-              className="rounded-md border border-white/[0.08] p-1 text-slate-400 hover:text-rose-300"
+              aria-label="Clear console buffer"
+              title="Clear local buffer"
+              className="h-btn h-btn-secondary p-1.5"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
 
-        <div className="h-[52vh] min-h-[340px] overflow-y-auto p-3.5 font-mono text-[11.5px] leading-relaxed space-y-0.5">
+        <div
+          className="h-[54vh] min-h-[340px] overflow-y-auto p-3.5 font-mono text-[12px] leading-relaxed space-y-0.5"
+          style={{ backgroundColor: 'var(--code-bg)' }}
+        >
           {filteredLogs.length === 0 ? (
-            <div className="py-16 text-center text-slate-600">Waiting for engine log events...</div>
+            <div className="py-16 text-center" style={{ color: 'var(--ink-muted)' }}>
+              Waiting for engine log events...
+            </div>
           ) : (
             filteredLogs.map((entry) => (
-              <div key={entry.seq} className="flex gap-2 hover:bg-white/[0.03] px-1.5 rounded">
-                <span className="shrink-0 text-slate-600 tabular-nums">
+              <div key={entry.seq} className="flex gap-2.5 hover:bg-[var(--bg-hover)] px-1.5 rounded">
+                <span className="shrink-0 tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                   {new Date(entry.ts_ms).toLocaleTimeString([], { hour12: false })}
                 </span>
-                <span className="shrink-0 text-sky-400/80 min-w-[78px] truncate">[{entry.source}]</span>
                 <span
-                  className={
-                    entry.level === 'error'
-                      ? 'text-rose-400 break-all'
-                      : entry.level === 'warn'
-                        ? 'text-amber-300 break-all'
-                        : 'text-slate-300 break-all'
-                  }
+                  className="shrink-0 min-w-[80px] truncate"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  [{entry.source}]
+                </span>
+                <span
+                  className="break-all"
+                  style={{
+                    color:
+                      entry.level === 'error'
+                        ? 'var(--status-err-text)'
+                        : entry.level === 'warn'
+                          ? 'var(--accent-text)'
+                          : 'var(--ink-secondary)',
+                  }}
                 >
                   {entry.line}
                 </span>

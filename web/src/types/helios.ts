@@ -35,10 +35,17 @@ export interface SystemTelemetry {
   };
   npu?: {
     enabled?: boolean;
+    device?: string;
+    device_open?: boolean;
     worker_ready?: boolean;
     hardware_ready?: boolean;
     backend?: string;
-    models?: Record<string, unknown>;
+    fw_version?: string;
+    fclk_locked?: boolean;
+    fclk_mhz?: number;
+    circuit_open?: boolean;
+    models?: string[] | Record<string, unknown>;
+    model_states?: Record<string, { loaded: boolean; ttl_sec: number; lazy: boolean; idle_sec: number }>;
   };
 }
 

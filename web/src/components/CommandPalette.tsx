@@ -31,8 +31,15 @@ interface PaletteAction {
   group: string;
   label: string;
   hint?: string;
-  icon: React.ComponentType<{ className?: string }>;
+  icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
   run: () => void;
+}
+
+function isChatModel(m: ManagedModel): boolean {
+  if (m.runner === 'proxy') return false;
+  if (m.capabilities.image_gen || m.capabilities.audio || m.capabilities.embed) return false;
+  if (m.id.includes('mirage') || m.id.includes('decider')) return false;
+  return true;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -61,20 +68,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const actions = useMemo<PaletteAction[]>(() => {
     const list: PaletteAction[] = [
-      { id: 'nav-models', group: 'Navigate', label: 'Models', hint: 'Fleet & Hot-Swap Manager', icon: Layers, run: () => onNavigate('models') },
-      { id: 'nav-chat', group: 'Navigate', label: 'Chat & Reasoning Playground', hint: 'Stream, Think & Vision', icon: MessageSquare, run: () => onNavigate('playground') },
-      { id: 'nav-studio', group: 'Navigate', label: 'Multimodal & NPU Studio', hint: 'Flux2, ASR, TTS, Mirage', icon: Sparkles, run: () => onNavigate('studio') },
-      { id: 'nav-reg', group: 'Navigate', label: 'Registry & Config', hint: 'Scanner & YAML import', icon: Sliders, run: () => onNavigate('registry') },
-      { id: 'nav-diag', group: 'Navigate', label: 'Console & Diagnostics', hint: 'Telemetry, Logs & System', icon: Terminal, run: () => onNavigate('diagnostics') },
+      { id: 'nav-models', group: 'Navigate', label: 'Models', hint: 'Fleet & memory budget', icon: Layers, run: () => onNavigate('models') },
+      { id: 'nav-chat', group: 'Navigate', label: 'Chat', hint: 'Streaming & reasoning', icon: MessageSquare, run: () => onNavigate('playground') },
+      { id: 'nav-studio', group: 'Navigate', label: 'Studio', hint: 'Images, audio, vision & rank', icon: Sparkles, run: () => onNavigate('studio') },
+      { id: 'nav-reg', group: 'Navigate', label: 'Registry', hint: 'Profiles, scanner & YAML', icon: Sliders, run: () => onNavigate('registry') },
+      { id: 'nav-diag', group: 'Navigate', label: 'Diagnostics', hint: 'Telemetry & console logs', icon: Terminal, run: () => onNavigate('diagnostics') },
     ];
 
     for (const m of models) {
-      if (m.runner !== 'npu' || m.capabilities.reasoning) {
+      if (isChatModel(m)) {
         list.push({
           id: `chat-${m.id}`,
           group: 'Chat',
           label: `Chat with ${m.display_name || m.id}`,
-          hint: m.state === 'ready' ? 'Ready' : `Auto-swap (${m.estimated_ram_gb.toFixed(0)} GiB)`,
+          hint: m.state === 'ready' ? 'Ready' : `~${m.estimated_ram_gb.toFixed(0)} GiB`,
           icon: MessageSquare,
           run: () => onChatWithModel(m.id),
         });
@@ -83,18 +90,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         if (m.state === 'unloaded' || m.state === 'error') {
           list.push({
             id: `load-${m.id}`,
-            group: 'Hot-Swap',
+            group: 'Hot-swap',
             label: `Load ${m.display_name || m.id}`,
-            hint: `${m.tier} · ~${m.estimated_ram_gb.toFixed(0)} GiB`,
+            hint: `~${m.estimated_ram_gb.toFixed(0)} GiB`,
             icon: Play,
             run: () => onLoadModel(m.id),
           });
         } else if (m.state === 'ready') {
           list.push({
             id: `unload-${m.id}`,
-            group: 'Hot-Swap',
+            group: 'Hot-swap',
             label: `Unload ${m.display_name || m.id}`,
-            hint: `Free ~${(m.rss_gb || m.estimated_ram_gb).toFixed(1)} GiB`,
+            hint: `Free ${(m.rss_gb || m.estimated_ram_gb).toFixed(1)} GiB`,
             icon: Power,
             run: () => onUnloadModel(m.id),
           });
@@ -104,8 +111,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     if (hubMode) {
       list.push(
-        { id: 'sys-compact', group: 'System', label: 'Compact Unified Host Memory', hint: '/run/halogen-compact', icon: Cpu, run: onCompact },
-        { id: 'sys-unload-all', group: 'System', label: 'Unload All Non-Pinned Models', hint: 'Reclaim GPU GTT/VRAM', icon: Trash2, run: onUnloadAll }
+        { id: 'sys-compact', group: 'System', label: 'Compact host memory', hint: '/run/halogen-compact', icon: Cpu, run: onCompact },
+        { id: 'sys-unload-all', group: 'System', label: 'Unload non-pinned models', hint: 'Reclaim GPU GTT', icon: Trash2, run: onUnloadAll }
       );
     }
     return list;
@@ -130,15 +137,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm pt-[12vh] px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command palette"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-xs pt-[12vh] px-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl overflow-hidden rounded-2xl border border-white/[0.12] bg-[#0e131e] shadow-[0_24px_80px_rgba(0,0,0,0.75)]"
+        className="w-full max-w-xl overflow-hidden rounded-[10px] border"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-strong)',
+          boxShadow: 'var(--shadow-overlay)',
+        }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-3 border-b border-white/[0.08] px-4 py-3.5">
-          <Search className="h-4 w-4 text-sky-400" />
+        <div
+          className="flex items-center gap-3 border-b px-4 py-3"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <Search className="h-4 w-4 shrink-0" style={{ color: 'var(--accent-text)' }} />
           <input
             ref={inputRef}
             value={query}
@@ -160,17 +178,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 onClose();
               }
             }}
-            placeholder="Jump to workspace, load/unload model, or run action..."
-            className="w-full bg-transparent text-sm text-white placeholder-slate-500 outline-none"
+            placeholder="Jump to view, load or unload a model, or run a system action..."
+            className="w-full bg-transparent text-[14px] outline-none"
+            style={{ color: 'var(--ink)' }}
           />
-          <kbd className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            ESC
+          <kbd
+            className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+            style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
+          >
+            Esc
           </kbd>
         </div>
 
-        <div className="max-h-[55vh] overflow-y-auto p-2">
+        <div className="max-h-[55vh] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="py-10 text-center text-sm text-slate-500">No matching commands</div>
+            <div className="py-10 text-center text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+              No matching commands
+            </div>
           ) : (
             filtered.map((item, idx) => {
               const Icon = item.icon;
@@ -183,17 +207,29 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     item.run();
                     onClose();
                   }}
-                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left transition ${
-                    active ? 'bg-sky-500/18 text-white' : 'text-slate-300 hover:bg-white/[0.04]'
-                  }`}
+                  className="flex w-full items-center justify-between rounded-md px-3 py-2 text-left transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                    color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+                  }}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-sky-400' : 'text-slate-500'}`} />
-                    <span className="truncate text-sm font-medium">{item.label}</span>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: active ? 'var(--accent-text)' : 'var(--ink-muted)' }}
+                    />
+                    <span className="truncate text-[13.5px] font-medium">{item.label}</span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0 ml-3">
-                    {item.hint && <span className="text-xs text-slate-500">{item.hint}</span>}
-                    <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-slate-400">
+                  <div className="flex items-center gap-2.5 shrink-0 ml-3">
+                    {item.hint && (
+                      <span className="text-[12px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                        {item.hint}
+                      </span>
+                    )}
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[11px]"
+                      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-muted)' }}
+                    >
                       {item.group}
                     </span>
                   </div>

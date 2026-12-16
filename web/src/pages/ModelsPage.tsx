@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  HardDrive,
+  ExternalLink,
   Loader2,
   MessageSquare,
   Pin,
@@ -10,7 +10,6 @@ import {
   Power,
   RefreshCw,
   Search,
-  Zap,
 } from 'lucide-react';
 import type { ManagedModel, SystemTelemetry } from '../types/helios';
 
@@ -31,7 +30,24 @@ function fmtCtx(ctx: number): string {
   return String(ctx);
 }
 
-const SEGMENT_COLORS = ['#38bdf8', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#22d3ee'];
+function isChatCapable(m: ManagedModel): boolean {
+  if (m.runner === 'proxy') return false;
+  if (m.capabilities.image_gen || m.capabilities.audio || m.capabilities.embed) return false;
+  if (m.id.includes('mirage') || m.id.includes('decider')) return false;
+  return true;
+}
+
+function npuEndpointFor(id: string): string {
+  if (id.includes('mirage')) return '/v1/vision/infer';
+  if (id.includes('flux')) return '/v1/images/generations';
+  if (id.includes('embed')) return '/v1/embeddings';
+  if (id.includes('rerank')) return '/v1/rerank';
+  if (id.includes('asr')) return '/v1/audio/transcriptions';
+  if (id.includes('tts')) return '/v1/audio/speech';
+  if (id.includes('decider')) return '/v1/systemone';
+  if (id.includes('qwen3.5')) return '/v1/chat/completions';
+  return '/v1/*';
+}
 
 export const ModelsPage: React.FC<ModelsPageProps> = ({
   system,
@@ -43,26 +59,38 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   onUnloadAll,
   onRefresh,
 }) => {
-  const [fleetFilter, setFleetFilter] = useState<'all' | 'ready' | 'gpu' | 'npu'>('all');
+  const [fleetFilter, setFleetFilter] = useState<'all' | 'gpu' | 'npu' | 'ready'>('all');
   const [fleetSearch, setFleetSearch] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const hubMode = !!system?.hub_mode;
+  const npuStates = system?.npu?.model_states || {};
 
-  const filteredModels = useMemo(() => {
+  const filtered = useMemo(() => {
     const q = fleetSearch.trim().toLowerCase();
     return models.filter((m) => {
-      if (fleetFilter === 'ready' && m.state !== 'ready') return false;
-      if (fleetFilter === 'gpu' && m.tier === 'cpu_npu') return false;
-      if (fleetFilter === 'npu' && m.tier !== 'cpu_npu') return false;
+      const isSidecar = m.runner === 'npu';
+      const sidecarLoaded = isSidecar
+        ? m.id.includes('mirage')
+          ? true
+          : npuStates[m.id]?.loaded ?? true
+        : m.state === 'ready';
+
+      if (fleetFilter === 'ready' && !sidecarLoaded) return false;
+      if (fleetFilter === 'gpu' && (isSidecar || m.runner === 'proxy')) return false;
+      if (fleetFilter === 'npu' && !isSidecar) return false;
       if (q) {
         const hay = `${m.id} ${m.display_name} ${m.aliases.join(' ')} ${m.runner} ${m.tier}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [models, fleetFilter, fleetSearch]);
+  }, [models, fleetFilter, fleetSearch, npuStates]);
+
+  const gpuModels = useMemo(() => filtered.filter((m) => m.runner !== 'npu' && m.runner !== 'proxy'), [filtered]);
+  const sidecarModels = useMemo(() => filtered.filter((m) => m.runner === 'npu'), [filtered]);
+  const proxyModels = useMemo(() => filtered.filter((m) => m.runner === 'proxy'), [filtered]);
 
   const runAction = async (key: string, fn: () => Promise<void>, okMsg?: string) => {
     setBusyAction(key);
@@ -81,48 +109,52 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   const totalRam = system?.memory?.total_gb || 128;
   const usedRam = system?.memory?.used_gb || 0;
   const availRam = system?.memory?.available_gb || Math.max(0, totalRam - usedRam);
-  const residentModels = models.filter((m) => m.state === 'ready' || m.state === 'loading');
-  const modelSegments = residentModels.map((m, idx) => ({
+
+  const residentGpu = models.filter(
+    (m) => m.runner !== 'npu' && (m.state === 'ready' || m.state === 'loading')
+  );
+  const gpuSegments = residentGpu.map((m) => ({
     id: m.id,
     label: m.display_name || m.id,
-    gb: Math.max(0.2, m.rss_gb > 0.05 ? m.rss_gb : m.estimated_ram_gb),
-    color: m.tier === 'cpu_npu' ? '#34d399' : SEGMENT_COLORS[idx % SEGMENT_COLORS.length],
+    gb: Math.max(0.5, m.rss_gb > 0.05 ? m.rss_gb : m.estimated_ram_gb),
   }));
-  const modelsSumGb = modelSegments.reduce((acc, s) => acc + s.gb, 0);
-  const osOtherGb = Math.max(0, usedRam - modelsSumGb);
+  const gpuSumGb = gpuSegments.reduce((acc, s) => acc + s.gb, 0);
+  const osOtherGb = Math.max(0, usedRam - gpuSumGb);
 
-  const readyCount = models.filter((m) => m.state === 'ready').length;
+  const activeGpuCount = models.filter((m) => m.runner !== 'npu' && m.state === 'ready').length;
+  const loadedNpuCount = models.filter(
+    (m) => m.runner === 'npu' && (m.id.includes('mirage') || (npuStates[m.id]?.loaded ?? false))
+  ).length;
 
   return (
-    <div className="mx-auto max-w-[1440px] px-4 sm:px-6 py-6 space-y-6">
-      {/* Header Row */}
+    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-6">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white">Models</h1>
-            <span className="rounded-full border border-sky-400/25 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-300 font-mono tabular-nums">
-              {readyCount} / {models.length} ready
-            </span>
-          </div>
-          <p className="mt-1 text-xs sm:text-sm text-slate-400">
-            Load, hot-swap, pin, or chat with any configured GPU, proxy, or always-on NPU model.
+          <h1 className="text-[20px] font-semibold tracking-tight">Models</h1>
+          <p className="mt-0.5 text-[13px]" style={{ color: 'var(--ink-secondary)' }}>
+            {activeGpuCount} GPU active · {loadedNpuCount} sidecars resident · {models.length} total configured
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {hubMode && (
+          {hubMode && activeGpuCount > 0 && (
             <button
-              onClick={() => runAction('unload-all', onUnloadAll, 'Unloaded non-pinned models')}
+              onClick={() => runAction('unload-all', onUnloadAll, 'Unloaded non-pinned models.')}
               disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-50 transition"
+              className="h-btn h-btn-danger px-3 py-2"
             >
-              {busyAction === 'unload-all' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
-              Unload All
+              {busyAction === 'unload-all' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Power className="h-3.5 w-3.5" />
+              )}
+              Unload all
             </button>
           )}
           <button
             onClick={() => runAction('refresh', onRefresh)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-white/[0.08] transition"
+            className="h-btn h-btn-secondary px-3 py-2"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busyAction === 'refresh' ? 'animate-spin' : ''}`} />
             Sync
@@ -132,294 +164,520 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
 
       {banner && (
         <div
-          className={`flex items-center justify-between rounded-xl border px-4 py-2.5 text-xs ${
-            banner.kind === 'err'
-              ? 'border-rose-500/35 bg-rose-500/10 text-rose-200'
-              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
-          }`}
+          role="status"
+          className="flex items-center justify-between rounded-[10px] border px-4 py-2.5 text-[13px]"
+          style={{
+            backgroundColor: banner.kind === 'err' ? 'var(--status-err-soft)' : 'var(--status-ok-soft)',
+            borderColor: banner.kind === 'err' ? 'var(--status-err-border)' : 'var(--status-ok-border)',
+            color: banner.kind === 'err' ? 'var(--status-err-text)' : 'var(--status-ok-text)',
+          }}
         >
           <span>{banner.text}</span>
-          <button onClick={() => setBanner(null)} className="text-xs opacity-70 hover:opacity-100">
+          <button onClick={() => setBanner(null)} className="text-[12px] underline cursor-pointer">
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Compact Unified Memory Budget Bar */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#0c1019]/90 p-4 shadow-[0_12px_40px_rgba(0,0,0,0.3)]">
-        <div className="flex flex-wrap items-baseline justify-between gap-2 mb-2.5">
-          <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-sky-400" />
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">Unified Memory Budget</h2>
+      {/* Unified Memory Budget Strip */}
+      <section className="h-panel p-4 space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-[13px] font-semibold">Unified memory</h2>
             {system?.gpu?.gtt_total_gb ? (
-              <span className="rounded bg-white/[0.06] px-2 py-0.5 font-mono text-[10.5px] text-slate-400">
-                GTT {system.gpu.gtt_used_gb.toFixed(1)}/{system.gpu.gtt_total_gb.toFixed(0)} GiB
+              <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                GTT {system.gpu.gtt_used_gb.toFixed(1)} / {system.gpu.gtt_total_gb.toFixed(0)} GiB
               </span>
             ) : null}
           </div>
-          <div className="font-mono text-xs tabular-nums">
-            <span className="text-white font-semibold">{usedRam.toFixed(1)} GiB</span>
-            <span className="text-slate-500"> used · </span>
-            <span className="text-emerald-400 font-semibold">{availRam.toFixed(1)} GiB</span>
-            <span className="text-slate-500"> free / {totalRam.toFixed(0)} GiB</span>
+          <div className="font-mono text-[13px] tabular-nums">
+            <span className="font-semibold">{usedRam.toFixed(1)} GiB</span>
+            <span style={{ color: 'var(--ink-muted)' }}> used · </span>
+            <span style={{ color: 'var(--status-ok-text)' }}>{availRam.toFixed(1)} GiB</span>
+            <span style={{ color: 'var(--ink-muted)' }}> free / {totalRam.toFixed(0)} GiB</span>
           </div>
         </div>
 
-        <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-white/[0.06] p-0.5 gap-0.5">
-          {modelSegments.map((seg) => {
-            const pct = Math.max(1.2, (seg.gb / totalRam) * 100);
-            return (
-              <div
-                key={seg.id}
-                title={`${seg.label}: ${seg.gb.toFixed(1)} GiB`}
-                className="h-full rounded-full transition-all duration-500"
-                style={{ width: `${Math.min(100, pct)}%`, backgroundColor: seg.color }}
-              />
-            );
-          })}
-          {osOtherGb > 0.5 && (
+        <div
+          className="flex h-2.5 w-full overflow-hidden rounded-full gap-0.5"
+          style={{ backgroundColor: 'var(--bg-elevated)' }}
+        >
+          {gpuSegments.map((seg) => (
             <div
-              title={`OS & Buffers: ${osOtherGb.toFixed(1)} GiB`}
-              className="h-full rounded-full bg-slate-600/70 transition-all duration-500"
-              style={{ width: `${Math.min(100, (osOtherGb / totalRam) * 100)}%` }}
+              key={seg.id}
+              title={`${seg.label}: ${seg.gb.toFixed(1)} GiB`}
+              className="h-full transition-all duration-300"
+              style={{
+                width: `${Math.min(100, Math.max(1.5, (seg.gb / totalRam) * 100))}%`,
+                backgroundColor: 'var(--accent)',
+              }}
+            />
+          ))}
+          {osOtherGb > 0.4 && (
+            <div
+              title={`OS, NPU & page cache: ${osOtherGb.toFixed(1)} GiB`}
+              className="h-full transition-all duration-300"
+              style={{
+                width: `${Math.min(100, (osOtherGb / totalRam) * 100)}%`,
+                backgroundColor: 'var(--ink-muted)',
+                opacity: 0.45,
+              }}
             />
           )}
         </div>
 
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-400">
-          {modelSegments.map((seg) => (
-            <span key={seg.id} className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: seg.color }} />
-              <span className="text-slate-200">{seg.label}</span>
-              <span className="text-slate-500">{seg.gb.toFixed(1)}G</span>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] font-mono tabular-nums">
+          {gpuSegments.map((seg) => (
+            <span key={seg.id} className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--accent)' }} />
+              <span>{seg.label}</span>
+              <span style={{ color: 'var(--ink-muted)' }}>{seg.gb.toFixed(1)} GiB</span>
             </span>
           ))}
-          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
-            <span className="h-2 w-2 rounded-full bg-slate-500" />
-            OS & Cache {osOtherGb.toFixed(1)}G
+          <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--ink-secondary)' }}>
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: 'var(--ink-muted)', opacity: 0.6 }}
+            />
+            OS, NPU & cache {osOtherGb.toFixed(1)} GiB
           </span>
         </div>
       </section>
 
-      {/* Filter Bar + Model Fleet Grid */}
-      <section className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Zap className="h-4 w-4 text-sky-400" />
-            <div className="inline-flex rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5 text-xs">
-              {(['all', 'ready', 'gpu', 'npu'] as const).map((f) => (
-                <button
-                  key={f}
-                  onClick={() => setFleetFilter(f)}
-                  className={`rounded-md px-2.5 py-1 capitalize transition ${
-                    fleetFilter === f ? 'bg-sky-500/20 text-sky-200 font-medium' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {f}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-500" />
-            <input
-              value={fleetSearch}
-              onChange={(e) => setFleetSearch(e.target.value)}
-              placeholder="Filter models or aliases..."
-              className="w-full rounded-lg border border-white/[0.08] bg-white/[0.03] pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-sky-400/50"
-            />
-          </div>
+      {/* Filter Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="inline-flex rounded-md border p-0.5"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        >
+          {(
+            [
+              ['all', 'All'],
+              ['gpu', 'GPU fleet'],
+              ['npu', 'NPU & Vision'],
+              ['ready', 'Resident'],
+            ] as const
+          ).map(([id, label]) => {
+            const active = fleetFilter === id;
+            return (
+              <button
+                key={id}
+                onClick={() => setFleetFilter(id)}
+                className="rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                  color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
 
-        {filteredModels.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-white/[0.1] bg-[#0c1019]/50 p-10 text-center text-sm text-slate-400">
-            No models match this filter. Add profiles in <span className="text-sky-300">Registry & Config</span> or scan your <code>/models</code> folder.
+        <div className="relative w-full sm:w-64">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5"
+            style={{ color: 'var(--ink-muted)' }}
+          />
+          <input
+            value={fleetSearch}
+            onChange={(e) => setFleetSearch(e.target.value)}
+            aria-label="Filter models or aliases"
+            placeholder="Filter models or aliases..."
+            className="h-input w-full pl-8 pr-3 py-1.5"
+          />
+        </div>
+      </div>
+
+      {/* Primary GPU Inference Fleet */}
+      {gpuModels.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[14px] font-semibold">GPU inference fleet</h2>
+            <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+              {gpuModels.length} configured
+            </span>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {filteredModels.map((m) => {
-              const isBusy = m.state === 'loading' || m.state === 'evicting' || m.state === 'compacting' || m.state === 'unloading';
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {gpuModels.map((m) => {
+              const isBusy =
+                m.state === 'loading' ||
+                m.state === 'evicting' ||
+                m.state === 'compacting' ||
+                m.state === 'unloading';
               const isReady = m.state === 'ready';
               const isErr = m.state === 'error';
-              const isNpu = m.runner === 'npu';
-
-              const stateBadge = isReady
-                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                : isBusy
-                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                  : isErr
-                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
-                    : 'bg-slate-500/15 text-slate-400 border-white/[0.08]';
-
-              const tierBadge =
-                m.tier === 'heavy'
-                  ? 'text-sky-300 bg-sky-500/12 border-sky-400/25'
-                  : m.tier === 'standard'
-                    ? 'text-violet-300 bg-violet-500/12 border-violet-400/25'
-                    : m.tier === 'cpu_npu'
-                      ? 'text-emerald-300 bg-emerald-500/12 border-emerald-400/25'
-                      : 'text-amber-300 bg-amber-500/12 border-amber-400/25';
 
               return (
-                <div
+                <article
                   key={m.id}
-                  className={`group rounded-2xl border p-4 transition flex flex-col justify-between ${
-                    isReady
-                      ? 'border-emerald-400/20 bg-gradient-to-b from-[#0f1624] to-[#0b0f18] shadow-[0_8px_30px_rgba(16,185,129,0.06)]'
+                  className="h-panel p-4 flex flex-col justify-between gap-4 transition-colors"
+                  style={{
+                    borderColor: isReady
+                      ? 'var(--accent-border)'
                       : isBusy
-                        ? 'border-amber-400/30 bg-[#101421]'
-                        : 'border-white/[0.07] bg-[#0c1019]/80 hover:border-white/[0.15]'
-                  }`}
+                        ? 'var(--border-strong)'
+                        : 'var(--border-subtle)',
+                  }}
                 >
-                  <div>
-                    <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span
-                            className={`h-2 w-2 rounded-full shrink-0 ${
-                              isReady
-                                ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]'
+                            className="h-2 w-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: isReady
+                                ? 'var(--status-ok)'
                                 : isBusy
-                                  ? 'bg-amber-400 animate-ping'
+                                  ? 'var(--accent)'
                                   : isErr
-                                    ? 'bg-rose-500'
-                                    : 'bg-slate-600'
-                            }`}
+                                    ? 'var(--status-err)'
+                                    : 'var(--ink-muted)',
+                            }}
                           />
-                          <h3 className="truncate text-sm font-semibold text-white">{m.display_name || m.id}</h3>
+                          <h3 className="truncate text-[15px] font-semibold">
+                            {m.display_name || m.id}
+                          </h3>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
-                          <span className={`rounded border px-1.5 py-0.5 uppercase ${tierBadge}`}>{m.tier}</span>
-                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-300">{m.runner}</span>
-                          {m.context_length > 0 && (
-                            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-400">
-                              {fmtCtx(m.context_length)} ctx
-                            </span>
+                        <div
+                          className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[12px]"
+                          style={{ color: 'var(--ink-muted)' }}
+                        >
+                          <span>{m.id}</span>
+                          <span>·</span>
+                          <span>{fmtCtx(m.context_length)} ctx</span>
+                          {m.quant_profile && (
+                            <>
+                              <span>·</span>
+                              <span>{m.quant_profile}</span>
+                            </>
                           )}
-                          {m.quant_profile && m.runner === 'helios' && (
-                            <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-slate-400">
-                              {m.quant_profile}
-                            </span>
+                          {m.ple_mode && (
+                            <>
+                              <span>·</span>
+                              <span>PLE {m.ple_mode}</span>
+                            </>
                           )}
                         </div>
                       </div>
-                      <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium uppercase ${stateBadge}`}>
-                        {m.state}
+
+                      <span
+                        className="shrink-0 rounded-md border px-2 py-0.5 font-mono text-[12px]"
+                        style={{
+                          backgroundColor: isReady
+                            ? 'var(--status-ok-soft)'
+                            : isBusy
+                              ? 'var(--accent-soft)'
+                              : isErr
+                                ? 'var(--status-err-soft)'
+                                : 'var(--bg-elevated)',
+                          borderColor: isReady
+                            ? 'var(--status-ok-border)'
+                            : isBusy
+                              ? 'var(--accent-border)'
+                              : isErr
+                                ? 'var(--status-err-border)'
+                                : 'var(--border-subtle)',
+                          color: isReady
+                            ? 'var(--status-ok-text)'
+                            : isBusy
+                              ? 'var(--accent-text)'
+                              : isErr
+                                ? 'var(--status-err-text)'
+                                : 'var(--ink-secondary)',
+                        }}
+                      >
+                        {isReady ? 'Ready' : isBusy ? `${m.load_pct}%` : isErr ? 'Error' : 'Standby'}
                       </span>
                     </div>
 
-                    {m.description && (
-                      <p className="mt-2.5 text-xs text-slate-400 line-clamp-2">{m.description}</p>
-                    )}
-
                     {isBusy && (
-                      <div className="mt-3 space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-amber-300 truncate">{m.load_stage || 'Transitioning...'}</span>
-                          <span className="font-mono text-amber-200 tabular-nums">{m.load_pct}%</span>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[12px]">
+                          <span style={{ color: 'var(--accent-text)' }}>
+                            {m.load_stage || 'Transitioning...'}
+                          </span>
+                          <span className="font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
+                            {m.load_pct}%
+                          </span>
                         </div>
-                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                        <div
+                          className="h-1.5 w-full overflow-hidden rounded-full"
+                          style={{ backgroundColor: 'var(--bg-elevated)' }}
+                        >
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-amber-400 to-sky-400 animate-pulse-bar transition-all duration-300"
-                            style={{ width: `${Math.max(8, m.load_pct)}%` }}
+                            className="h-full rounded-full animate-pulse-bar transition-all duration-300"
+                            style={{
+                              width: `${Math.max(8, m.load_pct)}%`,
+                              backgroundColor: 'var(--accent)',
+                            }}
                           />
                         </div>
                       </div>
                     )}
 
                     {isErr && m.last_error && (
-                      <div className="mt-3 flex items-start gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-[11px] text-rose-200">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <div
+                        className="flex items-start gap-2 rounded-md border p-2.5 text-[12px]"
+                        style={{
+                          backgroundColor: 'var(--status-err-soft)',
+                          borderColor: 'var(--status-err-border)',
+                          color: 'var(--status-err-text)',
+                        }}
+                      >
+                        <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                         <span className="line-clamp-2">{m.last_error}</span>
                       </div>
                     )}
 
-                    <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl bg-black/25 px-3 py-2 text-[11px] font-mono tabular-nums">
-                      <div>
-                        <div className="text-[10px] text-slate-500">Memory</div>
-                        <div className="text-slate-200">
-                          {isReady && m.rss_gb > 0.05 ? `${m.rss_gb.toFixed(1)}G` : `~${m.estimated_ram_gb.toFixed(0)}G`}
+                    {/* Dense hairline metric strip */}
+                    <div
+                      className="grid grid-cols-3 divide-x rounded-md border py-2 font-mono text-[12px] tabular-nums"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="px-3">
+                        <div style={{ color: 'var(--ink-muted)' }}>Memory</div>
+                        <div className="mt-0.5 font-medium">
+                          {isReady && m.rss_gb > 0.05
+                            ? `${m.rss_gb.toFixed(1)} GiB`
+                            : `~${m.estimated_ram_gb.toFixed(0)} GiB`}
                         </div>
                       </div>
-                      <div>
-                        <div className="text-[10px] text-slate-500">Requests</div>
-                        <div className="text-slate-200">
-                          {m.active_requests > 0 ? (
-                            <span className="text-sky-300">{m.active_requests} active</span>
+                      <div className="px-3" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <div style={{ color: 'var(--ink-muted)' }}>Throughput</div>
+                        <div className="mt-0.5 font-medium">
+                          {m.decode_tps && m.decode_tps > 0 ? (
+                            <span style={{ color: 'var(--accent-text)' }}>
+                              {m.decode_tps.toFixed(1)} tok/s
+                            </span>
                           ) : (
-                            `${m.total_requests} tot`
+                            `${m.total_requests} req`
                           )}
                         </div>
                       </div>
-                      <div>
-                        <div className="text-[10px] text-slate-500">TTL / PID</div>
-                        <div className="text-slate-300">
+                      <div className="px-3" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <div style={{ color: 'var(--ink-muted)' }}>Lifecycle</div>
+                        <div className="mt-0.5 font-medium">
                           {m.pinned
                             ? 'Pinned'
                             : m.ttl_remaining_s >= 0
-                              ? `${m.ttl_remaining_s}s`
+                              ? `${m.ttl_remaining_s}s TTL`
                               : m.pid > 0
-                                ? `#${m.pid}`
+                                ? `PID ${m.pid}`
                                 : m.ttl_seconds > 0
-                                  ? `${m.ttl_seconds}s`
+                                  ? `${m.ttl_seconds}s TTL`
                                   : 'Sticky'}
                         </div>
                       </div>
                     </div>
+
+                    {m.aliases.length > 0 && (
+                      <div
+                        className="text-[12px] font-mono truncate"
+                        style={{ color: 'var(--ink-muted)' }}
+                        title={m.aliases.join(', ')}
+                      >
+                        Aliases: {m.aliases.slice(0, 6).join(', ')}
+                        {m.aliases.length > 6 ? ` +${m.aliases.length - 6}` : ''}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="mt-3.5 flex items-center justify-between gap-2 pt-3 border-t border-white/[0.06]">
-                    <div className="flex items-center gap-1.5">
-                      {hubMode && !isNpu && !isReady && !isBusy && (
+                  {/* Actions */}
+                  <div
+                    className="flex items-center justify-between gap-2 pt-3 border-t"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center gap-2">
+                      {hubMode && !isReady && !isBusy && (
                         <button
                           onClick={() => runAction(`load-${m.id}`, () => onLoadModel(m.id))}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-400/35 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/30 transition"
+                          className="h-btn h-btn-primary px-3 py-1.5"
                         >
-                          <Play className="h-3 w-3" />
+                          <Play className="h-3.5 w-3.5" />
                           Load
                         </button>
                       )}
-                      {hubMode && !isNpu && (isReady || isBusy) && (
+                      {hubMode && (isReady || isBusy) && (
                         <button
                           onClick={() => runAction(`unload-${m.id}`, () => onUnloadModel(m.id))}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.05] border border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-rose-400/40 hover:text-rose-200 transition"
+                          className="h-btn h-btn-secondary px-3 py-1.5"
                         >
-                          <Power className="h-3 w-3" />
+                          <Power className="h-3.5 w-3.5" />
                           Unload
                         </button>
                       )}
-                      {hubMode && !isNpu && (
+                      {hubMode && (
                         <button
                           onClick={() => runAction(`pin-${m.id}`, () => onTogglePin(m))}
+                          aria-label={m.pinned ? `Unpin ${m.id}` : `Pin ${m.id}`}
                           title={m.pinned ? 'Unpin model' : 'Pin model (protect from LRU eviction)'}
-                          className={`rounded-lg border p-1.5 transition ${
+                          className="h-btn h-btn-secondary p-1.5"
+                          style={
                             m.pinned
-                              ? 'border-amber-400/35 bg-amber-500/15 text-amber-300'
-                              : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200'
-                          }`}
+                              ? {
+                                  backgroundColor: 'var(--accent-soft)',
+                                  borderColor: 'var(--accent-border)',
+                                  color: 'var(--accent-text)',
+                                }
+                              : undefined
+                          }
                         >
                           {m.pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
                         </button>
                       )}
                     </div>
 
-                    {(!isNpu || m.capabilities.reasoning) && (
+                    {isChatCapable(m) && (
                       <button
                         onClick={() => onChatWithModel(m.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/[0.06] border border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:border-sky-400/40 hover:bg-sky-500/15 hover:text-sky-200 transition"
+                        className="h-btn h-btn-secondary px-3 py-1.5"
                       >
-                        <MessageSquare className="h-3 w-3" />
-                        Chat
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        Open in Chat
                       </button>
                     )}
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
-        )}
-      </section>
+        </section>
+      )}
+
+      {/* Compact NPU & Vision Sidecars Table */}
+      {sidecarModels.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[14px] font-semibold">NPU & Vision sidecars</h2>
+            <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+              {system?.npu?.fclk_mhz ? `XDNA2 FCLK ${system.npu.fclk_mhz} MHz` : `${sidecarModels.length} active`}
+            </span>
+          </div>
+
+          <div className="h-panel overflow-x-auto">
+            <table className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr
+                  className="border-b text-[12px]"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--ink-muted)',
+                    backgroundColor: 'var(--bg-elevated)',
+                  }}
+                >
+                  <th className="py-2.5 px-4 font-medium">Model</th>
+                  <th className="py-2.5 px-4 font-medium">Engine</th>
+                  <th className="py-2.5 px-4 font-medium">Endpoint</th>
+                  <th className="py-2.5 px-4 font-medium">State</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                {sidecarModels.map((m) => {
+                  const isMirage = m.id.includes('mirage');
+                  const st = npuStates[m.id];
+                  const isLoaded = isMirage ? true : st ? st.loaded : true;
+                  const isLazy = !isMirage && st ? st.lazy : false;
+                  const ttl = st?.ttl_sec ?? 0;
+
+                  return (
+                    <tr
+                      key={m.id}
+                      className="transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <td className="py-2.5 px-4 font-medium font-mono text-[13px]">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="h-2 w-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: isLoaded ? 'var(--status-ok)' : 'var(--ink-muted)',
+                            }}
+                          />
+                          <span>{m.id}</span>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 text-[12.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                        {isMirage ? 'HIP GPU' : 'XDNA2 NPU'}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                        {npuEndpointFor(m.id)}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono text-[12px] tabular-nums">
+                        {isLoaded ? (
+                          <span style={{ color: 'var(--status-ok-text)' }}>
+                            Loaded{ttl > 0 ? ` · ${ttl}s TTL` : ' · Pinned'}
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--ink-muted)' }}>
+                            {isLazy ? `Standby · ${ttl}s TTL` : 'Standby'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        {isChatCapable(m) ? (
+                          <button
+                            onClick={() => onChatWithModel(m.id)}
+                            className="h-btn h-btn-ghost px-2.5 py-1 text-[12px]"
+                          >
+                            Chat
+                          </button>
+                        ) : (
+                          <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                            On demand
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* External Services / Proxies */}
+      {proxyModels.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-[14px] font-semibold">External services</h2>
+          <div className="h-panel divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            {proxyModels.map((m) => (
+              <div
+                key={m.id}
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px]"
+              >
+                <div className="flex items-center gap-2.5">
+                  <ExternalLink className="h-4 w-4" style={{ color: 'var(--ink-muted)' }} />
+                  <span className="font-medium">{m.display_name || m.id}</span>
+                  <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                    proxy · ~{m.estimated_ram_gb.toFixed(0)} GiB
+                  </span>
+                </div>
+                <span className="font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                  Evicts via /free hook
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {filtered.length === 0 && (
+        <div
+          className="h-panel p-10 text-center text-[13px]"
+          style={{ color: 'var(--ink-muted)' }}
+        >
+          No models match this filter. Adjust the filter or add a profile in Registry.
+        </div>
+      )}
     </div>
   );
 };
