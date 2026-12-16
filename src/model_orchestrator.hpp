@@ -1,0 +1,970 @@
+#pragma once
+#include "config_store.hpp"
+#include "http_proxy.hpp"
+#include "log_ring.hpp"
+
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace halo {
+
+enum class ModelRunState {
+    UNLOADED,
+    EVICTING,
+    COMPACTING,
+    LOADING,
+    READY,
+    UNLOADING,
+    ERROR
+};
+
+inline const char* model_state_str(ModelRunState s) {
+    switch (s) {
+        case ModelRunState::UNLOADED:   return "unloaded";
+        case ModelRunState::EVICTING:   return "evicting";
+        case ModelRunState::COMPACTING: return "compacting";
+        case ModelRunState::LOADING:    return "loading";
+        case ModelRunState::READY:      return "ready";
+        case ModelRunState::UNLOADING:  return "unloading";
+        case ModelRunState::ERROR:      return "error";
+    }
+    return "unknown";
+}
+
+// Read live host RAM stats from /proc/meminfo (in GiB)
+struct HostMemInfo {
+    double total_gb = 0.0;
+    double available_gb = 0.0;
+    double used_gb = 0.0;
+    double swap_total_gb = 0.0;
+    double swap_used_gb = 0.0;
+};
+
+inline HostMemInfo read_host_meminfo() {
+    HostMemInfo info;
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    uint64_t val_kb = 0;
+    std::string unit;
+    uint64_t mem_tot = 0, mem_avail = 0, swap_tot = 0, swap_free = 0;
+    while (f >> k >> val_kb) {
+        std::getline(f, unit);
+        if (k == "MemTotal:")          mem_tot = val_kb;
+        else if (k == "MemAvailable:") mem_avail = val_kb;
+        else if (k == "SwapTotal:")    swap_tot = val_kb;
+        else if (k == "SwapFree:")     swap_free = val_kb;
+    }
+    constexpr double KB_TO_GB = 1.0 / (1024.0 * 1024.0);
+    info.total_gb      = double(mem_tot) * KB_TO_GB;
+    info.available_gb  = double(mem_avail) * KB_TO_GB;
+    info.used_gb       = std::max(0.0, info.total_gb - info.available_gb);
+    info.swap_total_gb = double(swap_tot) * KB_TO_GB;
+    info.swap_used_gb  = double(swap_tot > swap_free ? (swap_tot - swap_free) : 0) * KB_TO_GB;
+    return info;
+}
+
+// Read live RSS of a process in GiB from /proc/<pid>/status
+inline double read_pid_rss_gb(pid_t pid) {
+    if (pid <= 0) return 0.0;
+    std::ifstream f("/proc/" + std::to_string(pid) + "/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        long long kb = 0;
+        if (std::sscanf(line.c_str(), "VmRSS: %lld kB", &kb) == 1) {
+            return double(std::max(0LL, kb)) / (1024.0 * 1024.0);
+        }
+    }
+    return 0.0;
+}
+
+struct ManagedModelSlot {
+    ModelProfile  profile;
+    ModelRunState state = ModelRunState::UNLOADED;
+    pid_t         pid = -1;
+    int           port = 0;
+    std::string   upstream_host = "127.0.0.1";
+    int           upstream_port = 0;
+
+    int           load_pct = 0;
+    std::string   load_stage;
+    std::string   last_error;
+    double        observed_rss_gb = 0.0;
+    int64_t       last_used_ms = 0;
+    int64_t       loaded_at_ms = 0;
+    int           active_requests = 0;
+    uint64_t      total_requests = 0;
+
+    // Optional cached telemetry polled from native Helios worker (/v1/memory & /metrics)
+    std::string   last_memory_json;
+    double        last_decode_tps = 0.0;
+    double        last_draft_accept = 0.0;
+
+    std::thread   log_reader_thr;
+};
+
+// Pure scheduling helper (unit-testable without spawning processes!)
+struct EvictionCandidate {
+    std::string id;
+    std::string tier;
+    std::string exclusive_group;
+    double      ram_gb = 0.0;
+    int64_t     last_used_ms = 0;
+    bool        pinned = false;
+};
+
+inline std::vector<std::string> compute_eviction_plan(
+    const ModelProfile& incoming,
+    const std::vector<EvictionCandidate>& resident,
+    double host_available_gb,
+    double ram_headroom_gb)
+{
+    std::vector<std::string> to_evict;
+    auto already_evicting = [&](const std::string& id) {
+        return std::find(to_evict.begin(), to_evict.end(), id) != to_evict.end();
+    };
+    double reclaimed_gb = 0.0;
+
+    // 1. Always evict exclusive_group conflicts (even if plenty of RAM, unless pinned)
+    if (!incoming.exclusive_group.empty()) {
+        for (const auto& r : resident) {
+            if (r.id == incoming.id || r.tier == "cpu_npu") continue;
+            if (r.exclusive_group == incoming.exclusive_group && !r.pinned) {
+                to_evict.push_back(r.id);
+                reclaimed_gb += r.ram_gb;
+            }
+        }
+    }
+
+    // 2. Heavy tier evicts other heavy/standard GPU tiers (coexists with cpu_npu and light if RAM allows)
+    if (incoming.tier == "heavy") {
+        for (const auto& r : resident) {
+            if (r.id == incoming.id || r.tier == "cpu_npu" || r.pinned || already_evicting(r.id)) continue;
+            if (r.tier == "heavy" || r.tier == "standard") {
+                to_evict.push_back(r.id);
+                reclaimed_gb += r.ram_gb;
+            }
+        }
+    } else if (incoming.tier == "standard") {
+        // Standard tier evicts heavy models
+        for (const auto& r : resident) {
+            if (r.id == incoming.id || r.tier == "cpu_npu" || r.pinned || already_evicting(r.id)) continue;
+            if (r.tier == "heavy") {
+                to_evict.push_back(r.id);
+                reclaimed_gb += r.ram_gb;
+            }
+        }
+    }
+
+    // 3. Memory-budget LRU eviction until host_available_gb + reclaimed_gb >= needed_gb + headroom
+    double needed_gb = incoming.estimated_ram_gb + ram_headroom_gb;
+    if (host_available_gb + reclaimed_gb < needed_gb) {
+        std::vector<EvictionCandidate> lru;
+        for (const auto& r : resident) {
+            if (r.id == incoming.id || r.tier == "cpu_npu" || r.pinned || already_evicting(r.id)) continue;
+            lru.push_back(r);
+        }
+        std::sort(lru.begin(), lru.end(), [](const EvictionCandidate& a, const EvictionCandidate& b) {
+            return a.last_used_ms < b.last_used_ms;
+        });
+        for (const auto& r : lru) {
+            if (host_available_gb + reclaimed_gb >= needed_gb) break;
+            to_evict.push_back(r.id);
+            reclaimed_gb += r.ram_gb;
+        }
+    }
+    return to_evict;
+}
+
+class ModelOrchestrator {
+public:
+    using StateChangeCb = std::function<void()>;
+
+    std::string   self_exe;
+    std::string   config_path;
+    LogRingBuffer logs;
+    StateChangeCb on_state_change;
+
+    // Injectable host mem reader for deterministic unit testing
+    std::function<HostMemInfo()> mem_reader = read_host_meminfo;
+
+    ModelOrchestrator() = default;
+    ~ModelOrchestrator() { shutdown(); }
+
+    void init(const std::string& exe_path, const std::string& cfg_path, const HubConfig& cfg) {
+        self_exe = exe_path;
+        config_path = cfg_path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            config_ = cfg;
+            rebuild_slots_locked(cfg);
+        }
+        stop_flag_.store(false);
+        monitor_thr_ = std::thread([this]() { monitor_loop(); });
+        logs.push("hub", "[helios-hub] Orchestrator initialized with " + std::to_string(cfg.models.size()) + " model profile(s)");
+
+        // Kick off preload models asynchronously so HTTP server & UI are instant!
+        std::vector<std::string> preloads;
+        for (const auto& m : cfg.models) if (m.preload) preloads.push_back(m.id);
+        if (!preloads.empty()) {
+            std::thread([this, preloads]() {
+                for (const auto& id : preloads) {
+                    if (stop_flag_.load()) break;
+                    std::string err;
+                    ensure_loaded(id, err);
+                }
+            }).detach();
+        }
+    }
+
+    void shutdown() {
+        stop_flag_.store(true);
+        cv_.notify_all();
+        if (monitor_thr_.joinable()) monitor_thr_.join();
+        unload_all(true);
+        // Join any lingering log reader threads
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& kv : slots_) {
+            if (kv.second->log_reader_thr.joinable()) kv.second->log_reader_thr.join();
+        }
+    }
+
+    HubConfig get_config() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return config_;
+    }
+
+    bool reload_config(const HubConfig& new_cfg, bool save_to_disk, std::string& err) {
+        if (!new_cfg.validate(err)) return false;
+        if (save_to_disk && !config_path.empty()) {
+            if (!save_hub_config_file_atomic(config_path, new_cfg, err)) return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            config_ = new_cfg;
+            rebuild_slots_locked(new_cfg);
+        }
+        logs.push("hub", "[helios-hub] Configuration hot-reloaded (" + std::to_string(new_cfg.models.size()) + " model profiles)");
+        notify_ui();
+        return true;
+    }
+
+    std::string resolve_model_id(const std::string& name_or_alias) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (const auto* m = config_.find_by_id_or_alias(name_or_alias)) return m->id;
+        return "";
+    }
+
+    std::vector<std::string> list_advertised_names() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::string> out;
+        for (const auto& m : config_.models) {
+            out.push_back(m.id);
+            for (const auto& a : m.aliases) if (!a.empty()) out.push_back(a);
+        }
+        return out;
+    }
+
+    struct Lease {
+        bool        ok = false;
+        std::string model_id;
+        std::string host;
+        int         port = 0;
+        std::string error;
+    };
+
+    // Acquire a ready upstream endpoint for model_id (auto-loading & evicting as needed, coalescing concurrent callers).
+    Lease acquire(const std::string& name_or_alias) {
+        std::string id = resolve_model_id(name_or_alias);
+        if (id.empty()) {
+            return {false, "", "", 0, "Unknown model: " + name_or_alias};
+        }
+        std::string err;
+        if (!ensure_loaded(id, err)) {
+            return {false, id, "", 0, err};
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = slots_.find(id);
+        if (it == slots_.end() || it->second->state != ModelRunState::READY) {
+            return {false, id, "", 0, "Model became unavailable after load"};
+        }
+        auto& s = *it->second;
+        s.active_requests++;
+        s.total_requests++;
+        s.last_used_ms = now_ms();
+        return {true, id, s.upstream_host, s.upstream_port, ""};
+    }
+
+    void release(const std::string& model_id) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(model_id);
+            if (it != slots_.end()) {
+                if (it->second->active_requests > 0) it->second->active_requests--;
+                it->second->last_used_ms = now_ms();
+                changed = true;
+            }
+        }
+        if (changed) cv_.notify_all();
+    }
+
+    bool ensure_loaded(const std::string& id, std::string& err_out) {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto it = slots_.find(id);
+        if (it == slots_.end()) { err_out = "Unknown model: " + id; return false; }
+        auto* slot = it->second.get();
+
+        // Coalesce concurrent callers waiting on an in-progress transition
+        while (slot->state == ModelRunState::LOADING ||
+               slot->state == ModelRunState::EVICTING ||
+               slot->state == ModelRunState::COMPACTING ||
+               slot->state == ModelRunState::UNLOADING) {
+            cv_.wait(lk);
+            if (stop_flag_.load()) { err_out = "Hub shutting down"; return false; }
+        }
+        if (slot->state == ModelRunState::READY) {
+            slot->last_used_ms = now_ms();
+            return true;
+        }
+        if (slot->profile.runner == "npu") {
+            slot->state = ModelRunState::READY;
+            return true;
+        }
+
+        // Mark ourselves as loader so concurrent callers wait on cv_
+        slot->state = ModelRunState::EVICTING;
+        slot->load_pct = 2;
+        slot->load_stage = "Checking memory budget...";
+        slot->last_error.clear();
+        ModelProfile prof = slot->profile;
+        double headroom = config_.ram_headroom_gb;
+        std::string compact_dir = config_.compact_dir;
+
+        // Build resident snapshot for eviction planning
+        std::vector<EvictionCandidate> resident;
+        for (const auto& kv : slots_) {
+            const auto& o = *kv.second;
+            if (o.profile.id == id) continue;
+            if (o.state == ModelRunState::READY || o.state == ModelRunState::LOADING) {
+                double r_gb = (o.observed_rss_gb > 0.5) ? o.observed_rss_gb : o.profile.estimated_ram_gb;
+                resident.push_back({o.profile.id, o.profile.tier, o.profile.exclusive_group, r_gb, o.last_used_ms, o.profile.pinned});
+            }
+        }
+        lk.unlock();
+        notify_ui();
+
+        HostMemInfo mem = mem_reader();
+        auto evict_ids = compute_eviction_plan(prof, resident, mem.available_gb, headroom);
+        for (const auto& eid : evict_ids) {
+            logs.push("hub", "[helios-hub] Evicting '" + eid + "' to make room for '" + id + "'");
+            unload_model(eid, false);
+        }
+
+        // Optional host memory compaction for heavy models (same helper as halogen-compact)
+        if (prof.compact_before_load && !compact_dir.empty()) {
+            set_slot_progress(id, ModelRunState::COMPACTING, 6, "Compacting host memory...");
+            trigger_host_compaction(compact_dir);
+        }
+
+        set_slot_progress(id, ModelRunState::LOADING, 10, "Starting worker...");
+
+        // Proxy runner: optional start_hook + health check
+        if (prof.runner == "proxy") {
+            ParsedUrl pu = parse_http_url(prof.proxy_url);
+            if (!pu.valid) {
+                fail_slot(id, "Invalid proxy_url: " + prof.proxy_url);
+                err_out = "Invalid proxy_url";
+                return false;
+            }
+            if (prof.start_hook.active()) {
+                auto sr = http_request_simple(prof.start_hook.method, prof.start_hook.url, prof.start_hook.body, 30000);
+                if (!sr.ok) logs.push(id, "[helios-hub] start_hook warning: " + sr.error, "warn");
+            }
+            std::string hurl = "http://" + pu.host + ":" + std::to_string(pu.port) + prof.health_path;
+            if (!wait_for_health(id, -1, hurl, prof.startup_timeout_s, err_out)) {
+                fail_slot(id, err_out);
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lk2(mu_);
+                auto& s = *slots_[id];
+                s.upstream_host = pu.host;
+                s.upstream_port = pu.port;
+                s.state = ModelRunState::READY;
+                s.load_pct = 100;
+                s.load_stage = "Ready";
+                s.loaded_at_ms = now_ms();
+                s.last_used_ms = s.loaded_at_ms;
+            }
+            cv_.notify_all();
+            notify_ui();
+            return true;
+        }
+
+        // Spawn local worker ("helios" or "command") on ephemeral loopback port
+        int port = alloc_ephemeral_port();
+        if (port <= 0) {
+            err_out = "Failed to allocate ephemeral loopback port";
+            fail_slot(id, err_out);
+            return false;
+        }
+
+        int pipe_fds[2] = {-1, -1};
+        if (::pipe(pipe_fds) != 0) {
+            err_out = "pipe() failed";
+            fail_slot(id, err_out);
+            return false;
+        }
+
+        std::vector<std::string> argv_str = build_worker_argv(prof, port);
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(pipe_fds[0]);
+            ::close(pipe_fds[1]);
+            err_out = "fork() failed";
+            fail_slot(id, err_out);
+            return false;
+        }
+        if (pid == 0) {
+            // Child process: own process group so unload cleanly kills entire tree
+            ::setpgid(0, 0);
+            ::dup2(pipe_fds[1], STDOUT_FILENO);
+            ::dup2(pipe_fds[1], STDERR_FILENO);
+            // Close all inherited FDs >= 3 (Hub listening socket, client HTTP/SSE sockets, pipes)
+            long max_fd = ::sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int f = 3; f < int(max_fd); ++f) ::close(f);
+            if (!prof.cwd.empty()) { (void)::chdir(prof.cwd.c_str()); }
+            if (prof.runner == "helios") {
+                // Prevent native Helios GPU workers from inheriting Hub coordinator env vars
+                // (never recurse into Hub mode or duplicate NPU/Mirage ownership!).
+                const char* scrub_vars[] = {
+                    "HELIOS_CONFIG", "HALO_CONFIG",
+                    "HELIOS_NPU_MODELS", "HALO_NPU_MODELS",
+                    "HELIOS_NPU_TTL", "HALO_NPU_TTL",
+                    "HELIOS_NPU_ISOLATED", "HALO_NPU_ISOLATED",
+                    "HELIOS_NPU_PIN_FCLK", "HALO_NPU_PIN_FCLK",
+                    "HELIOS_MIRAGE_WEIGHTS", "HALO_MIRAGE_WEIGHTS",
+                    "HELIOS_DFLASH_DIR", "HALO_DFLASH_DIR",
+                    "HELIOS_MTP_PATH", "HALO_MTP_PATH",
+                    "HELIOS_QUANT_PROFILE", "HALO_QUANT_PROFILE",
+                    "HELIOS_PLE_MODE", "HALO_PLE_MODE",
+                    "HELIOS_KV_QUANT", "HALO_KV_QUANT",
+                    "HELIOS_CACHE_DISK", "HALO_CACHE_DISK",
+                    "HELIOS_CACHE_DISK_GB", "HALO_CACHE_DISK_GB",
+                    "HELIOS_CACHE_RAM_MB", "HALO_CACHE_RAM_MB",
+                    "HELIOS_REPACK_CACHE", "HALO_REPACK_CACHE",
+                    "HELIOS_LORA", "HALO_LORA"
+                };
+                for (const char* v : scrub_vars) ::unsetenv(v);
+            }
+            for (const auto& kv : prof.env) {
+                ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+            std::vector<char*> cargv;
+            cargv.reserve(argv_str.size() + 1);
+            for (auto& s : argv_str) cargv.push_back(s.data());
+            cargv.push_back(nullptr);
+            ::execvp(cargv[0], cargv.data());
+            ::perror("execvp");
+            ::_exit(127);
+        }
+
+        ::close(pipe_fds[1]);
+        {
+            std::lock_guard<std::mutex> lk2(mu_);
+            auto& s = *slots_[id];
+            if (s.log_reader_thr.joinable()) s.log_reader_thr.join();
+            s.pid = pid;
+            s.port = port;
+            s.upstream_host = "127.0.0.1";
+            s.upstream_port = port;
+            s.log_reader_thr = std::thread([this, id, rfd = pipe_fds[0]]() {
+                read_worker_pipe(id, rfd);
+            });
+        }
+        logs.push("hub", "[helios-hub] Spawned '" + id + "' (runner=" + prof.runner + ", pid=" + std::to_string(pid) + ", port=" + std::to_string(port) + ")");
+
+        std::string hurl = "http://127.0.0.1:" + std::to_string(port) + prof.health_path;
+        if (!wait_for_health(id, pid, hurl, prof.startup_timeout_s, err_out)) {
+            terminate_pid(pid, 5);
+            fail_slot(id, err_out);
+            return false;
+        }
+
+        double rss = read_pid_rss_gb(pid);
+        {
+            std::lock_guard<std::mutex> lk2(mu_);
+            auto& s = *slots_[id];
+            s.state = ModelRunState::READY;
+            s.load_pct = 100;
+            s.load_stage = "Ready";
+            s.observed_rss_gb = rss;
+            if (rss > 0.5) s.profile.estimated_ram_gb = rss;
+            s.loaded_at_ms = now_ms();
+            s.last_used_ms = s.loaded_at_ms;
+        }
+        logs.push("hub", "[helios-hub] Model '" + id + "' READY (pid=" + std::to_string(pid) + ", rss=" + fmt_gb(rss) + " GiB)");
+        cv_.notify_all();
+        notify_ui();
+        return true;
+    }
+
+    bool unload_model(const std::string& id, bool force = false) {
+        pid_t pid = -1;
+        ModelProfile prof;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it == slots_.end()) return false;
+            auto& s = *it->second;
+            if (s.state == ModelRunState::UNLOADED) return true;
+            if (s.profile.runner == "npu") return false;
+            s.state = ModelRunState::UNLOADING;
+            s.load_stage = "Unloading...";
+            // Wait briefly for in-flight requests to drain unless forced
+            if (!force && s.active_requests > 0) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::min(15, s.profile.stop_grace_s));
+                cv_.wait_until(lk, deadline, [&]() { return s.active_requests == 0 || stop_flag_.load(); });
+            }
+            pid = s.pid;
+            prof = s.profile;
+        }
+        notify_ui();
+
+        if (prof.evict_hook.active()) {
+            auto r = http_request_simple(prof.evict_hook.method, prof.evict_hook.url, prof.evict_hook.body, 15000);
+            logs.push("hub", "[helios-hub] Ran evict_hook for '" + id + "' (status=" + std::to_string(r.status) + ")");
+        }
+        if (pid > 0) {
+            terminate_pid(pid, prof.stop_grace_s);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it != slots_.end()) {
+                auto& s = *it->second;
+                s.pid = -1;
+                s.port = 0;
+                s.upstream_port = 0;
+                s.observed_rss_gb = 0.0;
+                s.state = ModelRunState::UNLOADED;
+                s.load_pct = 0;
+                s.load_stage.clear();
+            }
+        }
+        logs.push("hub", "[helios-hub] Unloaded '" + id + "'");
+        cv_.notify_all();
+        notify_ui();
+        return true;
+    }
+
+    int unload_all(bool include_pinned = false) {
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& kv : slots_) {
+                const auto& s = *kv.second;
+                if (s.profile.runner == "npu") continue;
+                if (s.state != ModelRunState::UNLOADED && (include_pinned || !s.profile.pinned)) {
+                    ids.push_back(kv.first);
+                }
+            }
+        }
+        int n = 0;
+        for (const auto& id : ids) {
+            if (unload_model(id, include_pinned)) n++;
+        }
+        return n;
+    }
+
+    bool set_pin_and_ttl(const std::string& id, bool set_pin, bool pinned, bool set_ttl, int ttl_s) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it == slots_.end()) return false;
+            if (set_pin) it->second->profile.pinned = pinned;
+            if (set_ttl) it->second->profile.ttl_seconds = std::max(0, ttl_s);
+            for (auto& m : config_.models) {
+                if (m.id == id) {
+                    if (set_pin) m.pinned = pinned;
+                    if (set_ttl) m.ttl_seconds = std::max(0, ttl_s);
+                }
+            }
+        }
+        notify_ui();
+        return true;
+    }
+
+    bool trigger_host_compaction(const std::string& compact_dir_override = "") {
+        std::string cdir = compact_dir_override;
+        if (cdir.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cdir = config_.compact_dir;
+        }
+        std::string en = cdir + "/enabled";
+        struct stat st{};
+        if (::stat(en.c_str(), &st) != 0) return false;
+        std::string token = "helios-" + std::to_string(now_ms());
+        {
+            std::ofstream rf(cdir + "/request");
+            if (!rf.is_open()) return false;
+            rf << token << "\n";
+        }
+        for (int i = 0; i < 60 && !stop_flag_.load(); ++i) {
+            std::ifstream df(cdir + "/done");
+            std::string line;
+            while (std::getline(df, line)) {
+                if (line.rfind(token + " ", 0) == 0) {
+                    logs.push("hub", "[helios-hub] Host memory compacted: " + line.substr(token.size() + 1));
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        return false;
+    }
+
+    std::string models_status_json() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        int64_t now = now_ms();
+        std::ostringstream oss;
+        oss << "{\"models\":[";
+        bool first = true;
+        for (const auto& m : config_.models) {
+            auto it = slots_.find(m.id);
+            if (it == slots_.end()) continue;
+            const auto& s = *it->second;
+            if (!first) oss << ",";
+            first = false;
+            int ttl_rem = -1;
+            if (s.state == ModelRunState::READY && s.profile.ttl_seconds > 0 && !s.profile.pinned && s.active_requests == 0) {
+                int64_t idle_s = (now - s.last_used_ms) / 1000;
+                ttl_rem = std::max(0, s.profile.ttl_seconds - int(idle_s));
+            }
+            oss << "{\"id\":\"" << json_escape(s.profile.id) << "\""
+                << ",\"display_name\":\"" << json_escape(s.profile.display_name.empty() ? s.profile.id : s.profile.display_name) << "\""
+                << ",\"description\":\"" << json_escape(s.profile.description) << "\""
+                << ",\"runner\":\"" << json_escape(s.profile.runner) << "\""
+                << ",\"tier\":\"" << json_escape(s.profile.tier) << "\""
+                << ",\"exclusive_group\":\"" << json_escape(s.profile.exclusive_group) << "\""
+                << ",\"state\":\"" << model_state_str(s.state) << "\""
+                << ",\"load_pct\":" << s.load_pct
+                << ",\"load_stage\":\"" << json_escape(s.load_stage) << "\""
+                << ",\"last_error\":\"" << json_escape(s.last_error) << "\""
+                << ",\"pid\":" << s.pid
+                << ",\"port\":" << s.upstream_port
+                << ",\"estimated_ram_gb\":" << s.profile.estimated_ram_gb
+                << ",\"rss_gb\":" << s.observed_rss_gb
+                << ",\"pinned\":" << (s.profile.pinned ? "true" : "false")
+                << ",\"preload\":" << (s.profile.preload ? "true" : "false")
+                << ",\"ttl_seconds\":" << s.profile.ttl_seconds
+                << ",\"ttl_remaining_s\":" << ttl_rem
+                << ",\"active_requests\":" << s.active_requests
+                << ",\"total_requests\":" << s.total_requests
+                << ",\"context_length\":" << s.profile.context_length
+                << ",\"quant_profile\":\"" << json_escape(s.profile.quant_profile) << "\""
+                << ",\"kv_quant\":\"" << json_escape(s.profile.kv_quant) << "\""
+                << ",\"ple_mode\":\"" << json_escape(s.profile.ple_mode) << "\""
+                << ",\"reasoning_effort\":\"" << json_escape(s.profile.reasoning_effort) << "\""
+                << ",\"aliases\":[";
+            for (size_t i = 0; i < s.profile.aliases.size(); ++i) {
+                if (i) oss << ",";
+                oss << "\"" << json_escape(s.profile.aliases[i]) << "\"";
+            }
+            oss << "],\"capabilities\":{"
+                << "\"vision\":" << (s.profile.cap_vision ? "true" : "false")
+                << ",\"tools\":" << (s.profile.cap_tools ? "true" : "false")
+                << ",\"reasoning\":" << (s.profile.cap_reasoning ? "true" : "false")
+                << ",\"image_gen\":" << (s.profile.cap_image_gen ? "true" : "false")
+                << ",\"audio\":" << (s.profile.cap_audio ? "true" : "false")
+                << ",\"embed\":" << (s.profile.cap_embed ? "true" : "false")
+                << "}";
+            if (!s.last_memory_json.empty()) {
+                oss << ",\"memory\":" << s.last_memory_json;
+            }
+            oss << "}";
+        }
+        oss << "]}";
+        return oss.str();
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    HubConfig config_;
+    std::unordered_map<std::string, std::unique_ptr<ManagedModelSlot>> slots_;
+    std::atomic<bool> stop_flag_{false};
+    std::thread monitor_thr_;
+
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static std::string fmt_gb(double g) {
+        char b[32];
+        std::snprintf(b, sizeof(b), "%.2f", g);
+        return b;
+    }
+
+    void notify_ui() {
+        if (on_state_change) on_state_change();
+    }
+
+    void rebuild_slots_locked(const HubConfig& cfg) {
+        std::unordered_map<std::string, std::unique_ptr<ManagedModelSlot>> next;
+        for (const auto& m : cfg.models) {
+            auto it = slots_.find(m.id);
+            if (it != slots_.end()) {
+                it->second->profile = m;
+                next[m.id] = std::move(it->second);
+            } else {
+                auto sl = std::make_unique<ManagedModelSlot>();
+                sl->profile = m;
+                if (m.runner == "npu") sl->state = ModelRunState::READY;
+                next[m.id] = std::move(sl);
+            }
+        }
+        slots_ = std::move(next);
+    }
+
+    void set_slot_progress(const std::string& id, ModelRunState st, int pct, const std::string& stage) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it != slots_.end()) {
+                it->second->state = st;
+                it->second->load_pct = pct;
+                it->second->load_stage = stage;
+            }
+        }
+        notify_ui();
+    }
+
+    void fail_slot(const std::string& id, const std::string& err) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it != slots_.end()) {
+                it->second->state = ModelRunState::ERROR;
+                it->second->pid = -1;
+                it->second->port = 0;
+                it->second->upstream_port = 0;
+                it->second->last_error = err;
+                it->second->load_stage = "Error";
+            }
+        }
+        logs.push(id, "[helios-hub] ERROR loading '" + id + "': " + err, "error");
+        cv_.notify_all();
+        notify_ui();
+    }
+
+    static int alloc_ephemeral_port() {
+        int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) return -1;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(s);
+            return -1;
+        }
+        socklen_t len = sizeof(addr);
+        int port = -1;
+        if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+            port = ntohs(addr.sin_port);
+        }
+        ::close(s);
+        return port;
+    }
+
+    std::vector<std::string> build_worker_argv(const ModelProfile& p, int port) const {
+        if (p.runner == "helios") {
+            std::vector<std::string> a = {
+                self_exe, "--serve", "--host", "127.0.0.1", "--port", std::to_string(port),
+                "--ctx", std::to_string(p.context_length),
+                "--alias", p.id,
+                "--model", p.model_path,
+                "--quant-profile", p.quant_profile,
+                "--ple-mode", p.ple_mode,
+                "--ple-cache-mb", std::to_string(p.ple_cache_mb),
+                "--kv-quant", p.kv_quant,
+                "--reasoning-effort", p.reasoning_effort,
+                "--cache-ram-mb", std::to_string(p.cache_ram_mb)
+            };
+            if (!p.ple_path.empty())    { a.push_back("--ple"); a.push_back(p.ple_path); }
+            if (!p.mtp_path.empty())    { a.push_back("--mtp"); a.push_back(p.mtp_path); }
+            if (!p.mmproj_path.empty()) { a.push_back("--mmproj"); a.push_back(p.mmproj_path); }
+            else                        { a.push_back("--mmproj"); a.push_back("none"); }
+            if (!p.dflash_dir.empty())  { a.push_back("--dflash"); a.push_back(p.dflash_dir); }
+            if (!p.cache_disk_dir.empty()) {
+                a.push_back("--cache-disk"); a.push_back(p.cache_disk_dir);
+                a.push_back("--cache-disk-gb"); a.push_back(std::to_string(int(p.cache_disk_gb)));
+            }
+            if (!p.repack_cache_dir.empty()) {
+                a.push_back("--repack-cache"); a.push_back(p.repack_cache_dir);
+            }
+            for (const auto& l : p.loras) { a.push_back("--lora"); a.push_back(l); }
+            for (const auto& x : p.extra_args) a.push_back(x);
+            return a;
+        }
+        // Generic external command runner: substitute ${PORT} and execute via /bin/sh -c "exec ..."
+        std::string cmd = p.command;
+        std::string ps = std::to_string(port);
+        for (size_t pos = 0; (pos = cmd.find("${PORT}", pos)) != std::string::npos; ) {
+            cmd.replace(pos, 7, ps);
+            pos += ps.size();
+        }
+        return {"/bin/sh", "-c", "exec " + cmd};
+    }
+
+    void read_worker_pipe(const std::string& id, int fd) {
+        char buf[4096];
+        std::string carry;
+        while (true) {
+            ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            carry.append(buf, size_t(n));
+            size_t nl = 0;
+            while ((nl = carry.find('\n')) != std::string::npos) {
+                std::string line = carry.substr(0, nl);
+                carry.erase(0, nl + 1);
+                logs.push(id, line);
+                auto upd = parse_worker_load_progress(line);
+                if (upd.matched) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = slots_.find(id);
+                    if (it != slots_.end() && it->second->state == ModelRunState::LOADING && upd.pct >= it->second->load_pct) {
+                        it->second->load_pct = std::min(99, upd.pct);
+                        it->second->load_stage = upd.stage;
+                    }
+                }
+            }
+        }
+        if (!carry.empty()) logs.push(id, carry);
+        ::close(fd);
+    }
+
+    bool wait_for_health(const std::string& /*id*/, pid_t pid, const std::string& url, int timeout_s, std::string& err_out) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
+        while (!stop_flag_.load() && std::chrono::steady_clock::now() < deadline) {
+            if (pid > 0) {
+                int st = 0;
+                pid_t r = ::waitpid(pid, &st, WNOHANG);
+                if (r == pid) {
+                    err_out = "Worker exited prematurely during startup (status=" + std::to_string(st) + ")";
+                    return false;
+                }
+            }
+            auto resp = http_request_simple("GET", url, "", 2000);
+            if (resp.ok) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+        err_out = "Timed out waiting for model health endpoint: " + url;
+        return false;
+    }
+
+    static void terminate_pid(pid_t pid, int grace_s) {
+        if (pid <= 0) return;
+        ::kill(-pid, SIGTERM);
+        ::kill(pid, SIGTERM);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, grace_s));
+        while (std::chrono::steady_clock::now() < deadline) {
+            int st = 0;
+            pid_t r = ::waitpid(pid, &st, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ::kill(-pid, SIGKILL);
+        ::kill(pid, SIGKILL);
+        int st = 0;
+        (void)::waitpid(pid, &st, 0);
+    }
+
+    void monitor_loop() {
+        while (!stop_flag_.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            if (stop_flag_.load()) break;
+
+            std::vector<std::string> ttl_evict;
+            std::vector<std::pair<std::string, int>> poll_mem;
+            bool changed = false;
+            int64_t now = now_ms();
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& kv : slots_) {
+                    auto& s = *kv.second;
+                    if (s.pid > 0 && s.state == ModelRunState::READY) {
+                        int st = 0;
+                        pid_t r = ::waitpid(s.pid, &st, WNOHANG);
+                        if (r == s.pid) {
+                            logs.push("hub", "[helios-hub] Worker '" + s.profile.id + "' exited unexpectedly (status=" + std::to_string(st) + ")", "error");
+                            s.pid = -1;
+                            s.port = 0;
+                            s.upstream_port = 0;
+                            s.observed_rss_gb = 0.0;
+                            s.state = ModelRunState::ERROR;
+                            s.last_error = "Worker exited unexpectedly";
+                            changed = true;
+                            continue;
+                        }
+                        s.observed_rss_gb = read_pid_rss_gb(s.pid);
+                        if (s.profile.runner == "helios" && s.upstream_port > 0) {
+                            poll_mem.push_back({s.profile.id, s.upstream_port});
+                        }
+                        int eff_ttl = (s.profile.ttl_seconds > 0) ? s.profile.ttl_seconds : config_.default_ttl_seconds;
+                        if (eff_ttl > 0 && !s.profile.pinned && s.active_requests == 0 &&
+                            (now - s.last_used_ms) >= int64_t(eff_ttl) * 1000LL) {
+                            ttl_evict.push_back(s.profile.id);
+                        }
+                    }
+                }
+            }
+
+            // Poll /v1/memory on running native Helios workers outside lock
+            for (const auto& pm : poll_mem) {
+                auto mr = http_request_simple("GET", "http://127.0.0.1:" + std::to_string(pm.second) + "/v1/memory", "", 1000);
+                if (mr.ok && !mr.body.empty()) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = slots_.find(pm.first);
+                    if (it != slots_.end()) it->second->last_memory_json = mr.body;
+                }
+            }
+
+            for (const auto& id : ttl_evict) {
+                logs.push("hub", "[helios-hub] Idle TTL expired for '" + id + "' — unloading");
+                unload_model(id, false);
+            }
+            if (changed) notify_ui();
+        }
+    }
+};
+
+} // namespace halo

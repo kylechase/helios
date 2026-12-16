@@ -985,6 +985,16 @@ struct OpenAIServer {
     halo::npu::NpuManager* npu = nullptr;
     halo::npu::NpuSupervisor* npu_sup = nullptr;
     std::mutex gpu_mu;
+    std::atomic<bool> stop_flag{false};
+
+    // Optional Hub / Admin Control Plane & Embedded Web UI hooks (decoupled to avoid circular includes)
+    std::function<bool(int, const std::string&, const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&, const std::string&)> admin_http_handler;
+    std::function<bool(int, const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&, const std::string&)> hub_proxy_handler;
+    std::function<bool(int, const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&)> ui_asset_handler;
+    std::function<std::vector<std::string>()> hub_models_provider;
 
     static std::string read_proc_mem_json() {
         long long vm_rss_kb = 0, rss_anon_kb = 0, rss_file_kb = 0, rss_shmem_kb = 0;
@@ -1254,6 +1264,7 @@ struct OpenAIServer {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << st << "\r\n"
             << "Content-Type: " << (content_type.empty() ? "application/json" : content_type) << "\r\n"
+            << "Access-Control-Allow-Origin: *\r\n"
             << "Content-Length: " << body.size() << "\r\n"
             << "Connection: close\r\n\r\n"
             << body;
@@ -1434,8 +1445,12 @@ struct OpenAIServer {
         if (sp1 == std::string::npos || sp2 == std::string::npos) { ::close(fd); return; }
         std::string method = req.substr(0, sp1);
         std::string path   = req.substr(sp1 + 1, sp2 - sp1 - 1);
+        std::string query_str;
         size_t qpos = path.find('?');
-        if (qpos != std::string::npos) path.resize(qpos);
+        if (qpos != std::string::npos) {
+            query_str = path.substr(qpos + 1);
+            path.resize(qpos);
+        }
         std::string body   = is_chunked ? std::move(chunked_body) : req.substr(header_end + 4, content_len);
         std::map<std::string, std::string> headers_lower;
         {
@@ -1459,6 +1474,24 @@ struct OpenAIServer {
             }
         }
 
+        if (method == "OPTIONS") {
+            std::string pre =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Access-Control-Max-Age: 86400\r\n"
+                "Connection: close\r\n\r\n";
+            send_str(fd, pre);
+            ::close(fd);
+            return;
+        }
+        if (admin_http_handler && path.rfind("/api/", 0) == 0) {
+            if (admin_http_handler(fd, method, path, query_str, headers_lower, body)) {
+                ::close(fd);
+                return;
+            }
+        }
         if (path == "/health" || path == "/v1/health") {
             std::ostringstream hj;
             hj << "{\"status\":\"ok\"";
@@ -1511,33 +1544,35 @@ struct OpenAIServer {
             std::ostringstream j;
             j << "{\"object\":\"list\",\"data\":[";
             bool first_m = true;
-            if (!model_name.empty() && model_name != "none") {
-                j << "{\"id\":\"" << json_escape(model_name)
-                  << "\",\"object\":\"model\",\"backend\":\"gpu\"}";
-                first_m = false;
-            }
-            if (mirage_enabled) {
+            std::vector<std::string> emitted_ids;
+            auto emit_model = [&](const std::string& id, const char* backend) {
+                if (id.empty() || id == "none") return;
+                for (const auto& ex : emitted_ids) if (ex == id) return;
+                emitted_ids.push_back(id);
                 if (!first_m) j << ",";
-                j << "{\"id\":\"cactus-mirage-51m\",\"object\":\"model\",\"backend\":\"gpu\"}";
+                j << "{\"id\":\"" << json_escape(id)
+                  << "\",\"object\":\"model\",\"backend\":\"" << backend << "\"}";
                 first_m = false;
+            };
+            if (hub_models_provider) {
+                for (const auto& hid : hub_models_provider()) {
+                    emit_model(hid, "hub");
+                }
             }
+            emit_model(model_name, "gpu");
+            if (mirage_enabled) emit_model("cactus-mirage-51m", "gpu");
             if (npu_sup) {
-                for (const auto& nid : npu_sup->configured_models) {
-                    if (!first_m) j << ",";
-                    j << "{\"id\":\"" << json_escape(nid)
-                      << "\",\"object\":\"model\",\"backend\":\"npu\"}";
-                    first_m = false;
-                }
+                for (const auto& nid : npu_sup->configured_models) emit_model(nid, "npu");
             } else if (npu) {
-                for (const auto& nid : npu->model_ids()) {
-                    if (!first_m) j << ",";
-                    j << "{\"id\":\"" << json_escape(nid)
-                      << "\",\"object\":\"model\",\"backend\":\"npu\"}";
-                    first_m = false;
-                }
+                for (const auto& nid : npu->model_ids()) emit_model(nid, "npu");
             }
             j << "]}";
             send_json(fd, 200, j.str());
+            ::close(fd);
+            return;
+        }
+        // In Hub mode, route managed model requests via ModelOrchestrator before local NPU/engine dispatch
+        if (hub_proxy_handler && hub_proxy_handler(fd, method, path, headers_lower, body)) {
             ::close(fd);
             return;
         }
@@ -1784,6 +1819,7 @@ struct OpenAIServer {
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 if (!send_str(fd, hdr)) { ::close(fd); return; }
                 std::string stream_pending;
@@ -2021,6 +2057,7 @@ struct OpenAIServer {
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 if (!send_str(fd, hdr)) { ::close(fd); return; }
                 std::string utf8_pend;
@@ -2249,6 +2286,7 @@ struct OpenAIServer {
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream\r\n"
                     "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
                 if (!send_str(fd, hdr)) { ::close(fd); return; }
                 {
@@ -2298,12 +2336,16 @@ struct OpenAIServer {
             ::close(fd);
             return;
         }
+        if (ui_asset_handler && ui_asset_handler(fd, method, path, headers_lower)) {
+            ::close(fd);
+            return;
+        }
         send_json(fd, 404, "{\"error\":{\"message\":\"Not found\"}}");
         ::close(fd);
     }
 
     void serve(const std::string& host, int port) {
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int sfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         int opt = 1;
         setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
         sockaddr_in addr{};
@@ -2317,11 +2359,14 @@ struct OpenAIServer {
         ::listen(sfd, 64);
         fprintf(stderr, "[helios] OpenAI server listening on http://%s:%d (model=%s, reasoning_effort=%s)\n",
                 host.c_str(), port, model_name.c_str(), default_reasoning_effort.c_str());
-        while (true) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
+        while (!stop_flag.load(std::memory_order_relaxed)) {
+            pollfd pfd{sfd, POLLIN, 0};
+            if (::poll(&pfd, 1, 200) <= 0) continue;
+            int cfd = ::accept4(sfd, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd < 0) continue;
             std::thread([this, cfd]() { handle_client(cfd); }).detach();
         }
+        ::close(sfd);
     }
 };
 

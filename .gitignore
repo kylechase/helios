@@ -23,3 +23,8 @@ eval_*.png
 halo_*.png
 scorecard_*.png
 __pycache__/
+
+# Web UI build outputs (embedded into src/web_assets.hpp via `make ui`)
+web/node_modules/
+web/dist/
+*.tsbuildinfo

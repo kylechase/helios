@@ -26,6 +26,11 @@
 #include "sampling_utils.hpp"
 #include "lora.hpp"
 #include "dflash.hpp"
+#include "log_ring.hpp"
+#include "http_proxy.hpp"
+#include "config_store.hpp"
+#include "model_orchestrator.hpp"
+#include "admin_api.hpp"
 
 namespace fs = std::filesystem;
 
@@ -2250,7 +2255,355 @@ static void test_q5_1_q8_0_and_multipart_gguf() {
     fprintf(stderr, "[PASS] test_q5_1_q8_0_and_multipart_gguf (Q5_1, Q8_0, BF16, split GGUF + skip_ple_shard + open_merge)\n");
 }
 
+static void test_log_ring_and_progress_parser() {
+    halo::LogRingBuffer ring(64, 64);
+    int cb_count = 0;
+    std::string last_src, last_line;
+    uint64_t lid = ring.add_listener([&](const halo::LogEntry& e) {
+        cb_count++;
+        last_src = e.source;
+        last_line = e.line;
+    });
+    for (int i = 0; i < 80; ++i) {
+        ring.push(i % 2 == 0 ? "hub" : "qwen4", "line " + std::to_string(i));
+    }
+    assert(cb_count == 80);
+    assert(last_src == "qwen4" && last_line == "line 79");
+    auto all = ring.recent("", 100);
+    assert(all.size() == 64);
+    assert(all.front().line == "line 16" && all.back().line == "line 79");
+    auto only_hub = ring.recent("hub", 10);
+    assert(only_hub.size() == 10);
+    for (const auto& e : only_hub) assert(e.source == "hub");
+    ring.remove_listener(lid);
+
+    // Load progress parser
+    auto p1 = halo::parse_worker_load_progress("Mode 1 PLE NVMe cache active");
+    assert(p1.matched && p1.pct == 15);
+    auto p2 = halo::parse_worker_load_progress("repacked dense weights in 0.8s");
+    assert(p2.matched && p2.pct == 30);
+    auto p3 = halo::parse_worker_load_progress("repacked 256 MoE experts");
+    assert(p3.matched && p3.pct == 82);
+    auto p4 = halo::parse_worker_load_progress("loaded 48 layers");
+    assert(p4.matched && p4.pct == 92);
+    auto p5 = halo::parse_worker_load_progress("OpenAI server listening on http://127.0.0.1:41234");
+    assert(p5.matched && p5.pct == 100);
+    fprintf(stderr, "[PASS] test_log_ring_and_progress_parser (ring cap, source filter, listener, progress stages)\n");
+}
+
+static void test_hub_config_roundtrip_scan_and_llama_swap_import() {
+    fs::path tmp = "/tmp/halo_hub_cfg_" + std::to_string(::getpid());
+    fs::remove_all(tmp);
+    fs::create_directories(tmp / "models" / "qwen3.8-flash-next");
+    fs::create_directories(tmp / "models" / "qwen4-35b");
+    fs::create_directories(tmp / "models" / "dflash2-q4");
+
+    // Create synthetic files for directory scanner
+    write_text(tmp / "models" / "qwen3.8-flash-next" / "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf", "gguf1");
+    write_text(tmp / "models" / "qwen3.8-flash-next" / "Qwen3.8-Flash-Next-Q4_K_M-00002-of-00003.gguf", "gguf2");
+    write_text(tmp / "models" / "qwen3.8-flash-next" / "Qwen3.8-Flash-Next-Q4_K_M-00003-of-00003.gguf", "gguf3");
+    write_text(tmp / "models" / "qwen3.8-flash-next" / "mtp-qwen3.8.gguf", "mtp");
+    write_text(tmp / "models" / "qwen3.8-flash-next" / "mmproj-qwen3.8-BF16.gguf", "mmproj");
+    write_text(tmp / "models" / "qwen4-35b" / "Qwen4-35B-A3B-Q4_K_M.gguf", "q4");
+    write_text(tmp / "models" / "dflash2-q4" / "config.json", "{\"dflash\":true}");
+    write_text(tmp / "models" / "dflash2-q4" / "model.safetensors", "st");
+
+    auto scanned = halo::scan_models_directory((tmp / "models").string());
+    assert(scanned.size() == 2);
+    bool found_q38 = false, found_q4 = false;
+    for (const auto& s : scanned) {
+        if (s.suggested_id.find("qwen3.8") != std::string::npos) {
+            found_q38 = true;
+            assert(!s.mtp_path.empty() && !s.mmproj_path.empty());
+        }
+        if (s.suggested_id.find("qwen4") != std::string::npos) {
+            found_q4 = true;
+        }
+    }
+    assert(found_q38 && found_q4);
+
+    // Atomic save + reload roundtrip
+    halo::HubConfig cfg;
+    cfg.ram_headroom_gb = 7.5;
+    cfg.models_scan_dir = (tmp / "models").string();
+    halo::ModelProfile p;
+    p.id = "qwen3.8-flash-next";
+    p.display_name = "Qwen 3.8 Flash Next";
+    p.aliases = {"qwen3.8", "flash"};
+    p.runner = "helios";
+    p.tier = "heavy";
+    p.exclusive_group = "chat-llm";
+    p.estimated_ram_gb = 70.0;
+    p.context_length = 262144;
+    p.model_path = (tmp / "models" / "qwen3.8-flash-next" / "Qwen3.8-Flash-Next-Q4_K_M-00001-of-00003.gguf").string();
+    p.mtp_path = (tmp / "models" / "qwen3.8-flash-next" / "mtp-qwen3.8.gguf").string();
+    p.mmproj_path = (tmp / "models" / "qwen3.8-flash-next" / "mmproj-qwen3.8-BF16.gguf").string();
+    p.cap_vision = true;
+    p.evict_hook = {"POST", "http://127.0.0.1:8188/free", "{\"unload_models\":true}"};
+    cfg.models.push_back(p);
+
+    std::string err;
+    assert(cfg.validate(err));
+    fs::path cfg_path = tmp / "helios.json";
+    assert(halo::save_hub_config_file_atomic(cfg_path.string(), cfg, err));
+    halo::HubConfig loaded;
+    assert(halo::load_hub_config_file(cfg_path.string(), loaded, err));
+    assert(std::fabs(loaded.ram_headroom_gb - 7.5) < 1e-6);
+    assert(loaded.models.size() == 1);
+    assert(loaded.find_by_id_or_alias("flash") != nullptr);
+    assert(loaded.models[0].context_length == 262144);
+    assert(loaded.models[0].evict_hook.active() && loaded.models[0].evict_hook.method == "POST");
+
+    // Import llama-swap YAML
+    std::string yaml =
+        "models:\n"
+        "  qwen4-helios:\n"
+        "    proxy: http://helios:8090\n"
+        "    aliases:\n"
+        "      - qwen4\n"
+        "      - default\n"
+        "    ttl: 0\n"
+        "  llama-coder:\n"
+        "    cmd: /usr/local/bin/llama-server -m /models/coder.gguf --port ${PORT}\n"
+        "    ttl: 600\n"
+        "  comfyui:\n"
+        "    proxy: http://comfyui:8188\n"
+        "    cmdStop: curl -X POST http://comfyui:8188/free\n";
+    auto imported = halo::import_llama_swap_yaml(yaml);
+    assert(imported.models.size() == 3);
+    assert(imported.find_by_id_or_alias("qwen4") != nullptr);
+    assert(imported.find_by_id_or_alias("qwen4-helios")->runner == "proxy");
+    assert(imported.find_by_id_or_alias("llama-coder")->runner == "command");
+    assert(imported.find_by_id_or_alias("llama-coder")->ttl_seconds == 600);
+
+    fs::remove_all(tmp);
+    fprintf(stderr, "[PASS] test_hub_config_roundtrip_scan_and_llama_swap_import (scanner, atomic JSON, YAML import)\n");
+}
+
+static void test_orchestrator_eviction_planner_and_command_proxy(const char* self_exe) {
+    // 1. Test compute_eviction_plan across tiers, pinned, exclusive_group, and RAM headroom LRU
+    std::vector<halo::EvictionCandidate> resident = {
+        {"qwen4-35b",    "standard", "chat-llm", 32.0, 1000, false},
+        {"embed-npu",    "cpu_npu",  "",          1.2,  500, false},
+        {"flux-light",   "light",    "vision",   10.0,  800, false},
+        {"pinned-guard", "light",    "guard",     4.0,  200, true},
+    };
+    halo::ModelProfile incoming;
+    incoming.id = "qwen3.8-flash-next";
+    incoming.tier = "heavy";
+    incoming.exclusive_group = "chat-llm";
+    incoming.estimated_ram_gb = 70.0;
+
+    // Available = 50 GB, headroom = 6 GB -> need 76 GB.
+    // Evicting qwen4-35b (32 GB) gives 82 GB >= 76 GB -> flux-light & embed-npu & pinned-guard stay!
+    auto plan1 = halo::compute_eviction_plan(incoming, resident, 50.0, 6.0);
+    assert(plan1.size() == 1 && plan1[0] == "qwen4-35b");
+
+    // Available = 38 GB, headroom = 6 GB -> need 76 GB.
+    // Evicting qwen4-35b (32 GB) gives 70 GB < 76 GB -> must also LRU-evict flux-light (10 GB -> 80 GB), NOT embed-npu or pinned-guard!
+    auto plan2 = halo::compute_eviction_plan(incoming, resident, 38.0, 6.0);
+    assert(plan2.size() == 2 && plan2[0] == "qwen4-35b" && plan2[1] == "flux-light");
+
+    // 2. Real process spawn + health poll + streaming HTTP proxy + clean unload via ModelOrchestrator
+    halo::HubConfig cfg;
+    cfg.ram_headroom_gb = 0.0;
+    halo::ModelProfile mock_m;
+    mock_m.id = "mock-echo";
+    mock_m.aliases = {"echo-alias"};
+    mock_m.runner = "command";
+    mock_m.tier = "light";
+    mock_m.estimated_ram_gb = 0.05;
+    mock_m.command = std::string(self_exe) + " --mock-http-worker ${PORT}";
+    mock_m.health_path = "/health";
+    mock_m.startup_timeout_s = 10;
+    mock_m.stop_grace_s = 3;
+    cfg.models.push_back(mock_m);
+
+    halo::ModelOrchestrator orch;
+    orch.mem_reader = []() {
+        halo::HostMemInfo mi; mi.total_gb = 128.0; mi.available_gb = 96.0; mi.used_gb = 32.0; return mi;
+    };
+    orch.init(self_exe, "", cfg);
+
+    std::string resolved = orch.resolve_model_id("echo-alias");
+    assert(resolved == "mock-echo");
+
+    // Acquire triggers load + health poll
+    auto lease = orch.acquire("echo-alias");
+    assert(lease.ok && lease.model_id == "mock-echo" && lease.port > 0);
+
+    // Verify status JSON shows ready + valid PID + port
+    std::string st_json = orch.models_status_json();
+    halo::JsonParser jp{st_json, 0};
+    halo::JsonVal stv = jp.parse();
+    assert(stv.type == halo::JsonVal::J_OBJ && stv.has("models"));
+    const auto& marr = stv.at("models").arr;
+    assert(marr.size() == 1);
+    assert(marr[0].at("state").str == "ready");
+    assert(int(marr[0].at("pid").num) > 0);
+    assert(int(marr[0].at("port").num) == lease.port);
+
+    // Proxy a streaming SSE request through an ephemeral local socket pair
+    int sp[2];
+    assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    bool ok = halo::http_proxy_stream(sp[0], lease.host, lease.port, "POST", "/v1/chat/completions",
+                                      {{"Content-Type", "application/json"}},
+                                      "{\"model\":\"echo-alias\",\"stream\":true}");
+    orch.release(lease.model_id);
+    ::shutdown(sp[0], SHUT_WR);
+    assert(ok);
+
+    std::string proxied;
+    char buf[1024];
+    ssize_t n;
+    while ((n = ::recv(sp[1], buf, sizeof(buf), 0)) > 0) proxied.append(buf, size_t(n));
+    ::close(sp[0]);
+    ::close(sp[1]);
+    assert(proxied.find("200 OK") != std::string::npos);
+    assert(proxied.find("data: {\"ok\":true,\"echo\":") != std::string::npos);
+    assert(proxied.find("data: [DONE]") != std::string::npos);
+
+    // Unload cleanly
+    assert(orch.unload_model("mock-echo", false));
+    orch.shutdown();
+    fprintf(stderr, "[PASS] test_orchestrator_eviction_planner_and_command_proxy (eviction tiers/LRU + real child spawn + SSE proxy + unload)\n");
+}
+
+static void test_admin_api_telemetry_sse_and_hub_routing(const char* self_exe) {
+    halo::HubConfig cfg;
+    cfg.ram_headroom_gb = 0.0;
+    halo::ModelProfile mock_m;
+    mock_m.id = "mock-chat";
+    mock_m.aliases = {"chat-default"};
+    mock_m.runner = "command";
+    mock_m.tier = "light";
+    mock_m.estimated_ram_gb = 0.05;
+    mock_m.command = std::string(self_exe) + " --mock-http-worker ${PORT}";
+    mock_m.health_path = "/health";
+    mock_m.startup_timeout_s = 10;
+    mock_m.stop_grace_s = 3;
+    cfg.models.push_back(mock_m);
+
+    halo::ModelOrchestrator orch;
+    orch.mem_reader = []() {
+        halo::HostMemInfo mi; mi.total_gb = 128.0; mi.available_gb = 96.0; mi.used_gb = 32.0; return mi;
+    };
+    orch.init(self_exe, "", cfg);
+
+    halo::HeliosAdminController admin("hip");
+    admin.attach_orchestrator(&orch);
+
+    halo::OpenAIServer srv;
+    srv.model_name = "none";
+    srv.hub_models_provider = [&]() { return orch.list_advertised_names(); };
+    srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                 const std::map<std::string, std::string>& hdrs, const std::string& b) {
+        return admin.handle_admin_http(cfd, m, p, q, hdrs, b);
+    };
+    srv.hub_proxy_handler = [&](int cfd, const std::string& m, const std::string& p,
+                                const std::map<std::string, std::string>& hdrs, const std::string& b) {
+        return admin.maybe_proxy_v1(cfd, m, p, hdrs, b);
+    };
+    srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
+                               const std::map<std::string, std::string>& hdrs) {
+        return admin.serve_ui(cfd, m, p, hdrs);
+    };
+
+    int port = 18997;
+    std::thread thr([&]() { srv.serve("127.0.0.1", port); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // 1. CORS OPTIONS preflight
+    auto r_opt = http_exchange(port, "OPTIONS", "/api/models", "");
+    assert(r_opt.find("204 No Content") != std::string::npos);
+    assert(r_opt.find("Access-Control-Allow-Origin: *") != std::string::npos);
+
+    // 2. GET /api/system
+    auto r_sys = http_exchange(port, "GET", "/api/system", "");
+    assert(r_sys.find("200 OK") != std::string::npos);
+    assert(r_sys.find("\"hub_mode\":true") != std::string::npos);
+    assert(r_sys.find("\"backend\":\"hip\"") != std::string::npos);
+
+    // 3. GET /v1/models lists both id and alias
+    auto r_v1m = http_exchange(port, "GET", "/v1/models", "");
+    assert(r_v1m.find("mock-chat") != std::string::npos && r_v1m.find("chat-default") != std::string::npos);
+
+    // 4. Auto-load + streaming proxy on POST /v1/chat/completions
+    auto r_chat = http_exchange(port, "POST", "/v1/chat/completions",
+                                "{\"model\":\"chat-default\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}");
+    assert(r_chat.find("200 OK") != std::string::npos);
+    assert(r_chat.find("data: {\"ok\":true,\"echo\":1}") != std::string::npos);
+    assert(r_chat.find("data: [DONE]") != std::string::npos);
+
+    // 5. GET /api/models confirms ready state + pin/ttl update + unload
+    auto r_mods = http_exchange(port, "GET", "/api/models", "");
+    assert(r_mods.find("\"state\":\"ready\"") != std::string::npos);
+    auto r_pin = http_exchange(port, "POST", "/api/models/mock-chat/pin", "{\"pinned\":true,\"ttl_seconds\":300}");
+    assert(r_pin.find("\"ok\":true") != std::string::npos);
+    auto r_un = http_exchange(port, "POST", "/api/models/mock-chat/unload", "{\"force\":true}");
+    assert(r_un.find("\"ok\":true") != std::string::npos);
+
+    // 6. Logs + Embedded UI + SPA fallback
+    auto r_logs = http_exchange(port, "GET", "/api/logs?limit=50", "");
+    assert(r_logs.find("200 OK") != std::string::npos && r_logs.find("\"entries\":[") != std::string::npos);
+    auto r_ui = http_exchange(port, "GET", "/", "");
+    assert(r_ui.find("200 OK") != std::string::npos && r_ui.find("text/html") != std::string::npos);
+    auto r_spa = http_exchange(port, "GET", "/playground", "");
+    assert(r_spa.find("200 OK") != std::string::npos && r_spa.find("text/html") != std::string::npos);
+
+    srv.stop_flag.store(true);
+    thr.join();
+    orch.shutdown();
+    fprintf(stderr, "[PASS] test_admin_api_telemetry_sse_and_hub_routing (CORS + /api/system + /api/models + auto-swap /v1 proxy + SPA UI)\n");
+}
+
+static int run_mock_http_worker(int port) {
+    int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) return 1;
+    int opt = 1;
+    ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(uint16_t(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::bind(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { ::close(sfd); return 2; }
+    if (::listen(sfd, 16) != 0) { ::close(sfd); return 3; }
+
+    static std::atomic<bool> stop_mock{false};
+    std::signal(SIGTERM, [](int) { stop_mock.store(true); });
+    fprintf(stderr, "OpenAI server listening on http://127.0.0.1:%d\n", port);
+    fflush(stderr);
+
+    while (!stop_mock.load()) {
+        pollfd pfd{sfd, POLLIN, 0};
+        if (::poll(&pfd, 1, 100) <= 0) continue;
+        int cfd = ::accept(sfd, nullptr, nullptr);
+        if (cfd < 0) continue;
+        char buf[4096];
+        ssize_t n = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            std::string req(buf, size_t(n));
+            if (req.find("GET /health") == 0) {
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                (void)::send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+            } else {
+                std::string sse = "data: {\"ok\":true,\"echo\":1}\n\ndata: [DONE]\n\n";
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                                   std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+                (void)::send(cfd, resp.data(), resp.size(), MSG_NOSIGNAL);
+            }
+        }
+        ::close(cfd);
+    }
+    ::close(sfd);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
+        return run_mock_http_worker(std::atoi(argv[2]));
+    }
     if (argc == 3 && std::string(argv[1]) == "--child-worker") {
         halo::npu::NpuManager mgr;
         halo::npu::NpuConfig cfg;
@@ -2301,6 +2654,10 @@ int main(int argc, char** argv) {
     test_qwen3_tts_pipeline_and_speech_api();
     test_dflash_config_conv_and_candidate_selector();
     test_q5_1_q8_0_and_multipart_gguf();
-    fprintf(stderr, "ALL 30 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF UNIT TESTS PASSED!\n");
+    test_log_ring_and_progress_parser();
+    test_hub_config_roundtrip_scan_and_llama_swap_import();
+    test_orchestrator_eviction_planner_and_command_proxy(argv[0]);
+    test_admin_api_telemetry_sse_and_hub_routing(argv[0]);
+    fprintf(stderr, "ALL 34 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN UNIT TESTS PASSED!\n");
     return 0;
 }

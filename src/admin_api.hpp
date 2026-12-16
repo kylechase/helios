@@ -1,0 +1,758 @@
+#pragma once
+#include "config_store.hpp"
+#include "http_proxy.hpp"
+#include "log_ring.hpp"
+#include "model_orchestrator.hpp"
+#include "server.hpp"
+#include "sys_telemetry.hpp"
+#include "web_assets.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace halo {
+
+inline std::map<std::string, std::string> parse_query_params(const std::string& qs) {
+    std::map<std::string, std::string> out;
+    size_t pos = 0;
+    auto url_decode = [](const std::string& s) {
+        std::string r;
+        r.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '+') r.push_back(' ');
+            else if (s[i] == '%' && i + 2 < s.size()) {
+                char hex[3] = {s[i + 1], s[i + 2], 0};
+                char* ep = nullptr;
+                unsigned long v = std::strtoul(hex, &ep, 16);
+                if (ep == hex + 2) { r.push_back(char(v)); i += 2; }
+                else r.push_back(s[i]);
+            } else {
+                r.push_back(s[i]);
+            }
+        }
+        return r;
+    };
+    while (pos < qs.size()) {
+        size_t amp = qs.find('&', pos);
+        if (amp == std::string::npos) amp = qs.size();
+        std::string part = qs.substr(pos, amp - pos);
+        size_t eq = part.find('=');
+        if (eq != std::string::npos) {
+            out[url_decode(part.substr(0, eq))] = url_decode(part.substr(eq + 1));
+        } else if (!part.empty()) {
+            out[url_decode(part)] = "";
+        }
+        pos = amp + 1;
+    }
+    return out;
+}
+
+inline const char* guess_mime_type(const std::string& path) {
+    auto ew = [&](const char* suf) {
+        size_t sl = std::strlen(suf);
+        return path.size() >= sl && path.compare(path.size() - sl, sl, suf) == 0;
+    };
+    if (ew(".html")) return "text/html; charset=utf-8";
+    if (ew(".js") || ew(".mjs")) return "application/javascript; charset=utf-8";
+    if (ew(".css"))  return "text/css; charset=utf-8";
+    if (ew(".json")) return "application/json; charset=utf-8";
+    if (ew(".svg"))  return "image/svg+xml";
+    if (ew(".png"))  return "image/png";
+    if (ew(".jpg") || ew(".jpeg")) return "image/jpeg";
+    if (ew(".webp")) return "image/webp";
+    if (ew(".ico"))  return "image/x-icon";
+    if (ew(".woff2")) return "font/woff2";
+    if (ew(".woff")) return "font/woff";
+    if (ew(".wasm")) return "application/wasm";
+    if (ew(".txt"))  return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+class HeliosAdminController {
+public:
+    ModelOrchestrator*      orchestrator = nullptr; // non-null in Hub mode
+    SystemTelemetryCollector telemetry;
+    LogRingBuffer           local_logs;
+    std::string             ui_dir;                 // optional --ui-dir live override
+    std::string             version_str = "helios-2.0";
+
+    // Standalone (--serve without --config) metadata hooks
+    std::string             standalone_model_id;
+    std::string             standalone_quant_profile;
+    std::string             standalone_kv_quant;
+    std::string             standalone_ple_mode;
+    int                     standalone_ctx = 0;
+    bool                    standalone_vision = false;
+    std::function<std::string()> standalone_memory_json;
+    std::function<std::string()> npu_health_fragment;
+    std::function<std::vector<std::string>()> npu_model_ids_provider;
+    std::function<bool()>        mirage_enabled_provider;
+    std::function<bool()>        clear_prefix_cache_cb;
+
+    explicit HeliosAdminController(const std::string& backend_name = "cpu")
+        : telemetry(backend_name) {}
+
+    void attach_orchestrator(ModelOrchestrator* orch) {
+        orchestrator = orch;
+        if (orchestrator) {
+            orchestrator->on_state_change = [this]() {
+                state_epoch_.fetch_add(1, std::memory_order_relaxed);
+                sse_cv_.notify_all();
+            };
+        }
+    }
+
+    LogRingBuffer& active_logs() {
+        return orchestrator ? orchestrator->logs : local_logs;
+    }
+
+    std::string build_system_json() {
+        auto snap = telemetry.sample();
+        std::string npu_frag = npu_health_fragment ? npu_health_fragment() : "";
+        return SystemTelemetryCollector::to_json(snap, orchestrator != nullptr, version_str, npu_frag);
+    }
+
+    std::string build_models_json() {
+        if (orchestrator) {
+            // Merge orchestrator models + live always-on NPU/Mirage models not explicitly in config
+            std::string base = orchestrator->models_status_json();
+            std::vector<std::string> extra;
+            auto cfg = orchestrator->get_config();
+            if (mirage_enabled_provider && mirage_enabled_provider() && !cfg.find_by_id_or_alias("cactus-mirage-51m")) {
+                extra.push_back(
+                    "{\"id\":\"cactus-mirage-51m\",\"display_name\":\"Cactus Mirage 51M\",\"description\":\"GPU Vision Detection, Masks & OCR\","
+                    "\"runner\":\"npu\",\"tier\":\"cpu_npu\",\"exclusive_group\":\"\",\"state\":\"ready\",\"load_pct\":100,\"load_stage\":\"Ready\","
+                    "\"last_error\":\"\",\"pid\":0,\"port\":0,\"estimated_ram_gb\":0.25,\"rss_gb\":0.25,\"pinned\":true,\"preload\":true,"
+                    "\"ttl_seconds\":0,\"ttl_remaining_s\":-1,\"active_requests\":0,\"total_requests\":0,\"context_length\":0,"
+                    "\"quant_profile\":\"fp16\",\"kv_quant\":\"\",\"ple_mode\":\"\",\"reasoning_effort\":\"off\",\"aliases\":[\"mirage\"],"
+                    "\"capabilities\":{\"vision\":true,\"tools\":false,\"reasoning\":false,\"image_gen\":false,\"audio\":false,\"embed\":false}}");
+            }
+            if (npu_model_ids_provider) {
+                for (const auto& nid : npu_model_ids_provider()) {
+                    if (cfg.find_by_id_or_alias(nid)) continue;
+                    bool is_img = (nid.find("flux") != std::string::npos);
+                    bool is_aud = (nid.find("asr") != std::string::npos || nid.find("tts") != std::string::npos);
+                    bool is_emb = (nid.find("embed") != std::string::npos || nid.find("rerank") != std::string::npos);
+                    std::ostringstream e;
+                    e << "{\"id\":\"" << json_escape(nid) << "\",\"display_name\":\"" << json_escape(nid)
+                      << "\",\"description\":\"Always-on NPU supporting model\",\"runner\":\"npu\",\"tier\":\"cpu_npu\","
+                      << "\"exclusive_group\":\"\",\"state\":\"ready\",\"load_pct\":100,\"load_stage\":\"Ready\","
+                      << "\"last_error\":\"\",\"pid\":0,\"port\":0,\"estimated_ram_gb\":1.2,\"rss_gb\":1.2,\"pinned\":true,\"preload\":true,"
+                      << "\"ttl_seconds\":0,\"ttl_remaining_s\":-1,\"active_requests\":0,\"total_requests\":0,\"context_length\":4096,"
+                      << "\"quant_profile\":\"npu\",\"kv_quant\":\"\",\"ple_mode\":\"\",\"reasoning_effort\":\"off\",\"aliases\":[],"
+                      << "\"capabilities\":{\"vision\":false,\"tools\":false,\"reasoning\":false,"
+                      << "\"image_gen\":" << (is_img ? "true" : "false")
+                      << ",\"audio\":" << (is_aud ? "true" : "false")
+                      << ",\"embed\":" << (is_emb ? "true" : "false") << "}}";
+                    extra.push_back(e.str());
+                }
+            }
+            if (extra.empty()) return base;
+            // Insert before trailing "]}"
+            if (base.size() >= 2 && base.compare(base.size() - 2, 2, "]}") == 0) {
+                bool empty_arr = (base.size() >= 3 && base[base.size() - 3] == '[');
+                std::ostringstream out;
+                out << base.substr(0, base.size() - 2);
+                for (size_t i = 0; i < extra.size(); ++i) {
+                    if (!empty_arr || i > 0) out << ",";
+                    out << extra[i];
+                }
+                out << "]}";
+                return out.str();
+            }
+            return base;
+        }
+
+        // Standalone single-model --serve mode
+        std::ostringstream o;
+        o << "{\"models\":[";
+        bool first = true;
+        if (!standalone_model_id.empty() && standalone_model_id != "none") {
+            double rss = read_pid_rss_gb(::getpid());
+            std::string mem = standalone_memory_json ? standalone_memory_json() : "";
+            o << "{\"id\":\"" << json_escape(standalone_model_id) << "\""
+              << ",\"display_name\":\"" << json_escape(standalone_model_id) << "\""
+              << ",\"description\":\"Resident Helios GPU engine (standalone --serve mode)\""
+              << ",\"runner\":\"helios\",\"tier\":\"standard\",\"exclusive_group\":\"chat-llm\""
+              << ",\"state\":\"ready\",\"load_pct\":100,\"load_stage\":\"Ready\",\"last_error\":\"\""
+              << ",\"pid\":" << ::getpid() << ",\"port\":0"
+              << ",\"estimated_ram_gb\":" << rss << ",\"rss_gb\":" << rss
+              << ",\"pinned\":true,\"preload\":true,\"ttl_seconds\":0,\"ttl_remaining_s\":-1"
+              << ",\"active_requests\":0,\"total_requests\":0"
+              << ",\"context_length\":" << standalone_ctx
+              << ",\"quant_profile\":\"" << json_escape(standalone_quant_profile) << "\""
+              << ",\"kv_quant\":\"" << json_escape(standalone_kv_quant) << "\""
+              << ",\"ple_mode\":\"" << json_escape(standalone_ple_mode) << "\""
+              << ",\"reasoning_effort\":\"low\",\"aliases\":[]"
+              << ",\"capabilities\":{\"vision\":" << (standalone_vision ? "true" : "false")
+              << ",\"tools\":true,\"reasoning\":true,\"image_gen\":false,\"audio\":false,\"embed\":false}";
+            if (!mem.empty()) o << ",\"memory\":" << mem;
+            o << "}";
+            first = false;
+        }
+        if (mirage_enabled_provider && mirage_enabled_provider()) {
+            if (!first) o << ",";
+            first = false;
+            o << "{\"id\":\"cactus-mirage-51m\",\"display_name\":\"Cactus Mirage 51M\",\"description\":\"GPU Vision Detection, Masks & OCR\","
+              << "\"runner\":\"npu\",\"tier\":\"cpu_npu\",\"exclusive_group\":\"\",\"state\":\"ready\",\"load_pct\":100,\"load_stage\":\"Ready\","
+              << "\"last_error\":\"\",\"pid\":0,\"port\":0,\"estimated_ram_gb\":0.25,\"rss_gb\":0.25,\"pinned\":true,\"preload\":true,"
+              << "\"ttl_seconds\":0,\"ttl_remaining_s\":-1,\"active_requests\":0,\"total_requests\":0,\"context_length\":0,"
+              << "\"quant_profile\":\"fp16\",\"kv_quant\":\"\",\"ple_mode\":\"\",\"reasoning_effort\":\"off\",\"aliases\":[\"mirage\"],"
+              << "\"capabilities\":{\"vision\":true,\"tools\":false,\"reasoning\":false,\"image_gen\":false,\"audio\":false,\"embed\":false}}";
+        }
+        if (npu_model_ids_provider) {
+            for (const auto& nid : npu_model_ids_provider()) {
+                if (!first) o << ",";
+                first = false;
+                bool is_img = (nid.find("flux") != std::string::npos);
+                bool is_aud = (nid.find("asr") != std::string::npos || nid.find("tts") != std::string::npos);
+                bool is_emb = (nid.find("embed") != std::string::npos || nid.find("rerank") != std::string::npos);
+                o << "{\"id\":\"" << json_escape(nid) << "\",\"display_name\":\"" << json_escape(nid)
+                  << "\",\"description\":\"Always-on NPU supporting model\",\"runner\":\"npu\",\"tier\":\"cpu_npu\","
+                  << "\"exclusive_group\":\"\",\"state\":\"ready\",\"load_pct\":100,\"load_stage\":\"Ready\","
+                  << "\"last_error\":\"\",\"pid\":0,\"port\":0,\"estimated_ram_gb\":1.2,\"rss_gb\":1.2,\"pinned\":true,\"preload\":true,"
+                  << "\"ttl_seconds\":0,\"ttl_remaining_s\":-1,\"active_requests\":0,\"total_requests\":0,\"context_length\":4096,"
+                  << "\"quant_profile\":\"npu\",\"kv_quant\":\"\",\"ple_mode\":\"\",\"reasoning_effort\":\"off\",\"aliases\":[],"
+                  << "\"capabilities\":{\"vision\":false,\"tools\":false,\"reasoning\":false,"
+                  << "\"image_gen\":" << (is_img ? "true" : "false")
+                  << ",\"audio\":" << (is_aud ? "true" : "false")
+                  << ",\"embed\":" << (is_emb ? "true" : "false") << "}}";
+            }
+        }
+        o << "]}";
+        return o.str();
+    }
+
+    // Handle /api/* REST endpoints. Returns true if handled (response already sent to fd).
+    bool handle_admin_http(int fd,
+                           const std::string& method,
+                           const std::string& path,
+                           const std::string& query,
+                           const std::map<std::string, std::string>& /*headers*/,
+                           const std::string& body) {
+        if (path.rfind("/api/", 0) != 0) return false;
+
+        if (method == "GET" && path == "/api/events") {
+            handle_sse_events(fd);
+            return true;
+        }
+        if (method == "GET" && path == "/api/system") {
+            send_api_json(fd, 200, build_system_json());
+            return true;
+        }
+        if (method == "GET" && path == "/api/models") {
+            send_api_json(fd, 200, build_models_json());
+            return true;
+        }
+        if (method == "GET" && path == "/api/logs") {
+            auto qp = parse_query_params(query);
+            std::string src = qp.count("source") ? qp["source"] : "";
+            size_t limit = qp.count("limit") ? size_t(std::max(1, std::atoi(qp["limit"].c_str()))) : 250;
+            uint64_t since = qp.count("since") ? std::strtoull(qp["since"].c_str(), nullptr, 10) : 0;
+            auto entries = active_logs().recent(src, std::min<size_t>(limit, 2000), since);
+            auto srcs = active_logs().sources();
+            std::ostringstream o;
+            o << "{\"sources\":[";
+            for (size_t i = 0; i < srcs.size(); ++i) {
+                if (i) o << ",";
+                o << "\"" << json_escape(srcs[i]) << "\"";
+            }
+            o << "],\"entries\":[";
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (i) o << ",";
+                o << log_entry_to_json(entries[i]);
+            }
+            o << "]}";
+            send_api_json(fd, 200, o.str());
+            return true;
+        }
+        if (method == "GET" && path == "/api/files/scan") {
+            auto qp = parse_query_params(query);
+            std::string dir = qp.count("dir") ? qp["dir"] : "";
+            if (dir.empty()) {
+                dir = orchestrator ? orchestrator->get_config().models_scan_dir : "/models";
+            }
+            auto found = scan_models_directory(dir);
+            std::ostringstream o;
+            o << "{\"dir\":\"" << json_escape(dir) << "\",\"discovered\":[";
+            for (size_t i = 0; i < found.size(); ++i) {
+                if (i) o << ",";
+                const auto& b = found[i];
+                std::string tier = (b.is_qwen38 || b.total_size_gb > 40.0) ? "heavy" : (b.total_size_gb > 12.0 ? "standard" : "light");
+                ModelProfile suggested;
+                suggested.id = b.suggested_id;
+                suggested.display_name = b.suggested_id;
+                suggested.runner = (b.arch_hint == "qwen4exp") ? "helios" : "command";
+                suggested.tier = tier;
+                suggested.exclusive_group = "chat-llm";
+                suggested.estimated_ram_gb = std::max(4.0, std::round((b.total_size_gb + 6.0) * 10.0) / 10.0);
+                suggested.context_length = 262144;
+                suggested.model_path = b.model_path;
+                suggested.ple_path = b.ple_path;
+                suggested.mtp_path = b.mtp_path;
+                suggested.mmproj_path = b.mmproj_path;
+                suggested.dflash_dir = b.dflash_dir;
+                suggested.cap_vision = !b.mmproj_path.empty();
+                suggested.cap_tools = true;
+                suggested.cap_reasoning = true;
+                o << "{\"suggested_id\":\"" << json_escape(b.suggested_id) << "\""
+                  << ",\"arch_hint\":\"" << json_escape(b.arch_hint) << "\""
+                  << ",\"model_path\":\"" << json_escape(b.model_path) << "\""
+                  << ",\"ple_path\":\"" << json_escape(b.ple_path) << "\""
+                  << ",\"mtp_path\":\"" << json_escape(b.mtp_path) << "\""
+                  << ",\"mmproj_path\":\"" << json_escape(b.mmproj_path) << "\""
+                  << ",\"dflash_dir\":\"" << json_escape(b.dflash_dir) << "\""
+                  << ",\"total_size_gb\":" << b.total_size_gb
+                  << ",\"suggested_tier\":\"" << tier << "\""
+                  << ",\"profile\":" << json_stringify(model_profile_to_json(suggested))
+                  << "}";
+            }
+            o << "]}";
+            send_api_json(fd, 200, o.str());
+            return true;
+        }
+        if (method == "GET" && path == "/api/cache/status") {
+            if (standalone_memory_json) {
+                send_api_json(fd, 200, standalone_memory_json());
+            } else {
+                send_api_json(fd, 200, "{\"mode\":\"hub\",\"models\":" + build_models_json() + "}");
+            }
+            return true;
+        }
+        if (method == "POST" && path == "/api/cache/prefix/clear") {
+            bool ok = clear_prefix_cache_cb ? clear_prefix_cache_cb() : false;
+            send_api_json(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return true;
+        }
+        if (method == "POST" && path == "/api/system/compact") {
+            bool ok = orchestrator ? orchestrator->trigger_host_compaction() : false;
+            send_api_json(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return true;
+        }
+
+        // Hub-only management endpoints below
+        if (!orchestrator) {
+            if (path == "/api/config" && method == "GET") {
+                HubConfig empty;
+                send_api_json(fd, 200, "{\"hub_mode\":false,\"config\":" + json_stringify(hub_config_to_json(empty)) + "}");
+                return true;
+            }
+            send_api_json(fd, 409, "{\"error\":{\"message\":\"Helios is running in single-model --serve mode. Start with --config <helios.json> to enable multi-model Hub orchestration.\"}}");
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/config") {
+            send_api_json(fd, 200, "{\"hub_mode\":true,\"config_path\":\"" + json_escape(orchestrator->config_path) +
+                                   "\",\"config\":" + json_stringify(hub_config_to_json(orchestrator->get_config())) + "}");
+            return true;
+        }
+        if (method == "PUT" && path == "/api/config") {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Config body must be a JSON object\"}}");
+                return true;
+            }
+            std::string cfg_raw = (root.has("config") && root.at("config").type == JsonVal::J_OBJ)
+                                      ? json_stringify(root.at("config"))
+                                      : body;
+            HubConfig new_cfg;
+            std::string err;
+            if (!hub_config_from_json_str(cfg_raw, new_cfg, err)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            if (!orchestrator->reload_config(new_cfg, true, err)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            send_api_json(fd, 200, "{\"ok\":true,\"config\":" + json_stringify(hub_config_to_json(orchestrator->get_config())) + "}");
+            return true;
+        }
+        if (method == "POST" && path == "/api/config/import-llama-swap") {
+            std::string yaml_txt = body;
+            bool apply = false;
+            bool merge = true;
+            if (!body.empty() && body[0] == '{') {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                if (root.type == JsonVal::J_OBJ) {
+                    if (root.has("yaml") && root.at("yaml").type == JsonVal::J_STR) yaml_txt = root.at("yaml").str;
+                    if (root.has("apply") && root.at("apply").type == JsonVal::J_BOOL) apply = root.at("apply").b;
+                    if (root.has("merge") && root.at("merge").type == JsonVal::J_BOOL) merge = root.at("merge").b;
+                }
+            }
+            HubConfig imp = import_llama_swap_yaml(yaml_txt);
+            if (apply) {
+                HubConfig target = merge ? orchestrator->get_config() : imp;
+                if (merge) {
+                    for (const auto& m : imp.models) {
+                        if (!target.find_by_id_or_alias(m.id)) target.models.push_back(m);
+                    }
+                }
+                std::string err;
+                if (!orchestrator->reload_config(target, true, err)) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+            }
+            send_api_json(fd, 200, "{\"ok\":true,\"imported_count\":" + std::to_string(imp.models.size()) +
+                                   ",\"config\":" + json_stringify(hub_config_to_json(imp)) + "}");
+            return true;
+        }
+        if (method == "POST" && path == "/api/models/unload-all") {
+            bool include_pinned = false;
+            if (!body.empty()) {
+                JsonParser jp{body, 0};
+                JsonVal r = jp.parse();
+                if (r.type == JsonVal::J_OBJ && r.has("include_pinned") && r.at("include_pinned").type == JsonVal::J_BOOL) {
+                    include_pinned = r.at("include_pinned").b;
+                }
+            }
+            int n = orchestrator->unload_all(include_pinned);
+            send_api_json(fd, 200, "{\"ok\":true,\"unloaded\":" + std::to_string(n) + "}");
+            return true;
+        }
+
+        // POST /api/models/{id}/{load|unload|pin}
+        const std::string pref = "/api/models/";
+        if (method == "POST" && path.rfind(pref, 0) == 0) {
+            std::string rest = path.substr(pref.size());
+            size_t sl = rest.rfind('/');
+            if (sl != std::string::npos) {
+                std::string id_or_alias = rest.substr(0, sl);
+                std::string action = rest.substr(sl + 1);
+                std::string id = orchestrator->resolve_model_id(id_or_alias);
+                if (id.empty()) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Model not found: " + json_escape(id_or_alias) + "\"}}");
+                    return true;
+                }
+                if (action == "load") {
+                    bool sync = false;
+                    if (!body.empty()) {
+                        JsonParser jp{body, 0};
+                        JsonVal r = jp.parse();
+                        if (r.type == JsonVal::J_OBJ && r.has("sync") && r.at("sync").type == JsonVal::J_BOOL) sync = r.at("sync").b;
+                    }
+                    if (sync) {
+                        std::string err;
+                        if (!orchestrator->ensure_loaded(id, err)) {
+                            send_api_json(fd, 500, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                            return true;
+                        }
+                        send_api_json(fd, 200, "{\"ok\":true,\"id\":\"" + json_escape(id) + "\",\"state\":\"ready\"}");
+                        return true;
+                    }
+                    std::thread([orch = orchestrator, id]() {
+                        std::string err;
+                        orch->ensure_loaded(id, err);
+                    }).detach();
+                    send_api_json(fd, 202, "{\"ok\":true,\"id\":\"" + json_escape(id) + "\",\"state\":\"loading\"}");
+                    return true;
+                }
+                if (action == "unload") {
+                    bool force = false;
+                    if (!body.empty()) {
+                        JsonParser jp{body, 0};
+                        JsonVal r = jp.parse();
+                        if (r.type == JsonVal::J_OBJ && r.has("force") && r.at("force").type == JsonVal::J_BOOL) force = r.at("force").b;
+                    }
+                    bool ok = orchestrator->unload_model(id, force);
+                    send_api_json(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"id\":\"" + json_escape(id) + "\"}");
+                    return true;
+                }
+                if (action == "pin") {
+                    bool set_pin = false, pinned = false, set_ttl = false;
+                    int ttl_s = 0;
+                    if (!body.empty()) {
+                        JsonParser jp{body, 0};
+                        JsonVal r = jp.parse();
+                        if (r.type == JsonVal::J_OBJ) {
+                            if (r.has("pinned") && r.at("pinned").type == JsonVal::J_BOOL) { set_pin = true; pinned = r.at("pinned").b; }
+                            if (r.has("ttl_seconds") && r.at("ttl_seconds").type == JsonVal::J_NUM) { set_ttl = true; ttl_s = int(r.at("ttl_seconds").num); }
+                        }
+                    }
+                    bool ok = orchestrator->set_pin_and_ttl(id, set_pin, pinned, set_ttl, ttl_s);
+                    send_api_json(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"id\":\"" + json_escape(id) + "\"}");
+                    return true;
+                }
+            }
+        }
+
+        send_api_json(fd, 404, "{\"error\":{\"message\":\"Unknown /api endpoint\"}}");
+        return true;
+    }
+
+    // Intercept /v1/* inference requests in Hub mode and route to managed models via zero-buffering proxy.
+    // Returns true if the request was handled (proxied or error sent), false to fall through to local NPU/engine.
+    bool maybe_proxy_v1(int fd,
+                        const std::string& method,
+                        const std::string& path,
+                        const std::map<std::string, std::string>& headers_lower,
+                        const std::string& body) {
+        if (!orchestrator) return false;
+        if (method != "POST") return false;
+        if (path != "/v1/chat/completions" && path != "/chat/completions" &&
+            path != "/v1/completions" && path != "/completions" &&
+            path != "/v1/responses" && path != "/responses" &&
+            path != "/v1/embeddings" && path != "/embeddings" &&
+            path != "/v1/rerank" && path != "/rerank" &&
+            path != "/v1/images/generations" && path != "/images/generations" &&
+            path != "/v1/audio/speech" && path != "/audio/speech" &&
+            path != "/v1/audio/transcriptions" && path != "/audio/transcriptions") {
+            return false;
+        }
+
+        // Extract "model" from JSON body (if JSON); otherwise fall through to local NPU (e.g. multipart audio)
+        std::string req_model;
+        if (!body.empty() && body[0] == '{') {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type == JsonVal::J_OBJ && root.has("model") && root.at("model").type == JsonVal::J_STR) {
+                req_model = root.at("model").str;
+            }
+        }
+        // If no model specified on chat/completions, default to the first ready/configured helios/command model
+        if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
+                                  path == "/v1/completions" || path == "/completions" ||
+                                  path == "/v1/responses" || path == "/responses")) {
+            auto cfg = orchestrator->get_config();
+            for (const auto& m : cfg.models) {
+                if (m.runner != "npu") { req_model = m.id; break; }
+            }
+        }
+        if (req_model.empty()) return false;
+
+        std::string resolved = orchestrator->resolve_model_id(req_model);
+        if (resolved.empty()) {
+            // Let local NPU or Mirage handle it if not in orchestrator config; otherwise if it's chat/completions return 404
+            if (npu_model_ids_provider) {
+                for (const auto& nid : npu_model_ids_provider()) {
+                    if (nid == req_model) return false;
+                }
+            }
+            if (path == "/v1/chat/completions" || path == "/chat/completions" ||
+                path == "/v1/completions" || path == "/completions" ||
+                path == "/v1/responses" || path == "/responses") {
+                send_api_json(fd, 404, "{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(req_model) + "' not configured in Helios Hub\"}}");
+                return true;
+            }
+            return false;
+        }
+
+        // Check if this managed profile is an in-process NPU model -> fall through to local NPU handler
+        auto cfg = orchestrator->get_config();
+        const auto* prof = cfg.find_by_id_or_alias(resolved);
+        if (prof && prof->runner == "npu") return false;
+
+        // Acquire upstream (auto-loads + smart eviction + coalescing)
+        auto lease = orchestrator->acquire(resolved);
+        if (!lease.ok) {
+            send_api_json(fd, 503, "{\"error\":{\"type\":\"model_load_failed\",\"message\":\"" + json_escape(lease.error) + "\"}}");
+            return true;
+        }
+
+        bool ok = http_proxy_stream(fd, lease.host, lease.port, method, path, headers_lower, body);
+        orchestrator->release(lease.model_id);
+        if (!ok) {
+            send_api_json(fd, 502, "{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}");
+        }
+        return true;
+    }
+
+    // Serve static Web UI assets (live --ui-dir override OR embedded gzipped src/web_assets.hpp) with SPA fallback.
+    bool serve_ui(int fd,
+                  const std::string& method,
+                  const std::string& path,
+                  const std::map<std::string, std::string>& headers_lower) {
+        if (method != "GET" && method != "HEAD") return false;
+        if (path.rfind("/api/", 0) == 0 || path.rfind("/v1/", 0) == 0) return false;
+        if (path.find("..") != std::string::npos) return false;
+
+        std::string lookup = (path == "/" || path.empty()) ? "/index.html" : path;
+        bool has_ext = false;
+        {
+            size_t slash = lookup.rfind('/');
+            size_t dot = lookup.rfind('.');
+            has_ext = (dot != std::string::npos && (slash == std::string::npos || dot > slash));
+        }
+
+        // 1. Live --ui-dir disk override (great for Vite dev/preview iteration)
+        if (!ui_dir.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            fs::path target = fs::path(ui_dir) / lookup.substr(1);
+            if (!fs::is_regular_file(target, ec) && !has_ext) {
+                target = fs::path(ui_dir) / "index.html";
+                lookup = "/index.html";
+            }
+            if (fs::is_regular_file(target, ec)) {
+                std::ifstream ifs(target, std::ios::binary);
+                std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                std::ostringstream hdr;
+                hdr << "HTTP/1.1 200 OK\r\n"
+                    << "Content-Type: " << guess_mime_type(lookup) << "\r\n"
+                    << "Cache-Control: no-cache\r\n"
+                    << "Content-Length: " << data.size() << "\r\n"
+                    << "Connection: close\r\n\r\n";
+                std::string hs = hdr.str();
+                OpenAIServer::send_str(fd, hs);
+                if (method != "HEAD" && !data.empty()) {
+                    send_all_raw(fd, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 2. Embedded asset bundle from src/web_assets.hpp
+        const EmbeddedWebAsset* asset = find_embedded_web_asset(lookup.c_str());
+        if (!asset && !has_ext) {
+            asset = find_embedded_web_asset("/index.html");
+        }
+        if (!asset) return false;
+
+        auto inm = headers_lower.find("if-none-match");
+        if (inm != headers_lower.end() && asset->etag && inm->second == asset->etag) {
+            std::string r = "HTTP/1.1 304 Not Modified\r\nETag: " + std::string(asset->etag) + "\r\nConnection: close\r\n\r\n";
+            OpenAIServer::send_str(fd, r);
+            return true;
+        }
+
+        bool is_hashed_asset = (std::strncmp(asset->path, "/assets/", 8) == 0);
+        std::ostringstream hdr;
+        hdr << "HTTP/1.1 200 OK\r\n"
+            << "Content-Type: " << asset->mime << "\r\n"
+            << "ETag: " << asset->etag << "\r\n"
+            << "Cache-Control: " << (is_hashed_asset ? "public, max-age=31536000, immutable" : "no-cache") << "\r\n";
+        if (asset->gzipped) {
+            hdr << "Content-Encoding: gzip\r\n"
+                << "Vary: Accept-Encoding\r\n";
+        }
+        hdr << "Content-Length: " << asset->size << "\r\n"
+            << "Connection: close\r\n\r\n";
+        OpenAIServer::send_str(fd, hdr.str());
+        if (method != "HEAD" && asset->size > 0) {
+            send_all_raw(fd, asset->data, asset->size);
+        }
+        return true;
+    }
+
+private:
+    std::atomic<uint64_t> state_epoch_{0};
+    std::mutex            sse_mu_;
+    std::condition_variable sse_cv_;
+
+    static void send_all_raw(int fd, const uint8_t* ptr, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+            if (n <= 0) return;
+            sent += size_t(n);
+        }
+    }
+
+    static void send_api_json(int fd, int code, const std::string& body) {
+        const char* reason = (code == 200) ? "OK" : (code == 202) ? "Accepted" : (code == 400) ? "Bad Request" :
+                             (code == 404) ? "Not Found" : (code == 409) ? "Conflict" :
+                             (code == 502) ? "Bad Gateway" : (code == 503) ? "Service Unavailable" : "Internal Server Error";
+        std::ostringstream o;
+        o << "HTTP/1.1 " << code << " " << reason << "\r\n"
+          << "Content-Type: application/json\r\n"
+          << "Access-Control-Allow-Origin: *\r\n"
+          << "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
+          << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+          << "Cache-Control: no-store\r\n"
+          << "Content-Length: " << body.size() << "\r\n"
+          << "Connection: close\r\n\r\n"
+          << body;
+        OpenAIServer::send_str(fd, o.str());
+    }
+
+    static std::string log_entry_to_json(const LogEntry& e) {
+        std::ostringstream o;
+        o << "{\"seq\":" << e.seq
+          << ",\"ts_ms\":" << e.ts_ms
+          << ",\"source\":\"" << json_escape(e.source) << "\""
+          << ",\"level\":\"" << json_escape(e.level) << "\""
+          << ",\"line\":\"" << json_escape(e.line) << "\"}";
+        return o.str();
+    }
+
+    void handle_sse_events(int fd) {
+        std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Connection: close\r\n\r\n";
+        if (!OpenAIServer::send_str(fd, hdr)) return;
+
+        auto send_ev = [&](const char* ev_name, const std::string& payload) -> bool {
+            std::string frame = std::string("event: ") + ev_name + "\ndata: " + payload + "\n\n";
+            return OpenAIServer::send_str(fd, frame);
+        };
+
+        // Initial snapshot immediately
+        uint64_t last_epoch = state_epoch_.load(std::memory_order_relaxed);
+        if (!send_ev("system", build_system_json())) return;
+        if (!send_ev("models", build_models_json())) return;
+
+        // Subscribe to live log stream
+        std::mutex qmu;
+        std::deque<LogEntry> log_q;
+        uint64_t lid = active_logs().add_listener([&](const LogEntry& e) {
+            std::lock_guard<std::mutex> lk(qmu);
+            if (log_q.size() < 256) log_q.push_back(e);
+        });
+
+        auto last_tick = std::chrono::steady_clock::now();
+        while (!socket_is_disconnected(fd)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            if (socket_is_disconnected(fd)) break;
+
+            // Flush any queued logs immediately
+            std::deque<LogEntry> batch;
+            {
+                std::lock_guard<std::mutex> lk(qmu);
+                batch.swap(log_q);
+            }
+            bool broken = false;
+            for (const auto& le : batch) {
+                if (!send_ev("log", log_entry_to_json(le))) { broken = true; break; }
+            }
+            if (broken) break;
+
+            // Push models update immediately on state transitions
+            uint64_t cur_epoch = state_epoch_.load(std::memory_order_relaxed);
+            if (cur_epoch != last_epoch) {
+                last_epoch = cur_epoch;
+                if (!send_ev("models", build_models_json())) break;
+            }
+
+            // Periodic 1 Hz telemetry + models heartbeat
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick).count() >= 1000) {
+                last_tick = now;
+                if (!send_ev("system", build_system_json())) break;
+                if (!send_ev("models", build_models_json())) break;
+            }
+        }
+        active_logs().remove_listener(lid);
+    }
+};
+
+} // namespace halo

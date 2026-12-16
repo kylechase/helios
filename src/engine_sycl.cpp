@@ -14,6 +14,7 @@
 #include "sampling_utils.hpp"
 #include "lora.hpp"
 #include "dflash.hpp"
+#include "admin_api.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -6229,6 +6230,10 @@ int main(int argc, char** argv) {
     std::string dflash_dir;
     if (const char* env_df = getenv_helios("HELIOS_DFLASH_DIR", "HALO_DFLASH_DIR")) dflash_dir = env_df;
     if (const char* env_mtp = getenv_helios("HELIOS_MTP_PATH", "HALO_MTP_PATH")) mtp_gguf = env_mtp;
+    std::string hub_config_path;
+    if (const char* env_hc = getenv_helios("HELIOS_CONFIG", "HALO_CONFIG")) hub_config_path = env_hc;
+    std::string ui_dir_path;
+    if (const char* env_ui = getenv_helios("HELIOS_UI_DIR", "HALO_UI_DIR")) ui_dir_path = env_ui;
     int dflash_quant_opt = 2; // default: q4 (HALO_Q4_1 gs=32) for ~4x faster draft!
     float dflash_conf_opt = 0.45f;
     std::string mirage_describe_img;
@@ -6363,6 +6368,8 @@ int main(int argc, char** argv) {
         else if (a == "--mirage-masks" && i + 1 < argc) mirage_masks_opt = (std::atoi(argv[++i]) != 0);
         else if (a == "--mirage-ocr" && i + 1 < argc) mirage_ocr_opt = (std::atoi(argv[++i]) != 0);
         else if (a == "--mirage-frames" && i + 1 < argc) mirage_bench_frames = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--config" && i + 1 < argc) hub_config_path = argv[++i];
+        else if (a == "--ui-dir" && i + 1 < argc) ui_dir_path = argv[++i];
     }
 
     // Standalone Mirage GPU CLI modes (--mirage-describe / --mirage-bench) skip loading 35B Qwen4!
@@ -6602,6 +6609,94 @@ int main(int argc, char** argv) {
         return all_ok ? 0 : 1;
     }
 
+    // =========================================================================
+    // Native Multi-Model Hub Mode (--serve --config <helios.json>)
+    // Coordinator stays tiny (0 GiB LLM RAM), spawns isolated worker processes,
+    // keeps NPU + Mirage always-on, and serves the embedded Control Plane UI.
+    // =========================================================================
+    if (do_serve && !hub_config_path.empty()) {
+        halo::HubConfig hub_cfg;
+        std::string cfg_err;
+        if (std::filesystem::exists(hub_config_path)) {
+            if (!halo::load_hub_config_file(hub_config_path, hub_cfg, cfg_err)) {
+                fprintf(stderr, "[helios-hub] FATAL: failed to load config '%s': %s\n", hub_config_path.c_str(), cfg_err.c_str());
+                npu_sup.stop();
+                npu_mgr.shutdown();
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "[helios-hub] Note: config '%s' does not exist yet — starting with empty registry (configure via Web UI)\n", hub_config_path.c_str());
+        }
+
+        char exe_buf[4096] = {};
+        ssize_t elen = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        std::string self_exe = (elen > 0) ? std::string(exe_buf, size_t(elen)) : std::string(argv[0]);
+
+        std::unique_ptr<halo::SyclQueueHolder> hub_mirage_qh;
+        halo::mirage::MirageSyclEngine hub_mirage;
+        if (!mirage_weights_path.empty() && mirage_weights_path != "none") {
+            hub_mirage_qh = std::make_unique<halo::SyclQueueHolder>();
+            hub_mirage.load(mirage_weights_path, hub_mirage_qh->q);
+        }
+
+        halo::ModelOrchestrator orch;
+        orch.init(self_exe, hub_config_path, hub_cfg);
+
+        halo::HeliosAdminController admin("sycl");
+        admin.ui_dir = ui_dir_path;
+        admin.attach_orchestrator(&orch);
+        admin.mirage_enabled_provider = [&]() { return hub_mirage.loaded; };
+        admin.npu_health_fragment = [&]() -> std::string {
+            if (npu_isolated && !npu_cfg.requested_models.empty()) {
+                auto hr = npu_sup.forward("GET", "/health", "", 1500);
+                return (hr.status == 200) ? hr.body : "{\"enabled\":true,\"worker_ready\":false}";
+            }
+            return npu_mgr.enabled() ? npu_mgr.health_json_fragment() : "";
+        };
+        admin.npu_model_ids_provider = [&]() -> std::vector<std::string> {
+            if (npu_isolated && !npu_cfg.requested_models.empty()) return npu_sup.configured_models;
+            return npu_mgr.model_ids();
+        };
+
+        halo::OpenAIServer srv;
+        srv.model_name = "none";
+        srv.default_reasoning_effort = default_reasoning_effort;
+        if (npu_isolated && !npu_cfg.requested_models.empty()) srv.npu_sup = &npu_sup;
+        else srv.npu = &npu_mgr;
+        if (hub_mirage.loaded) {
+            srv.mirage_enabled = true;
+            srv.mirage_vision_handler = [&](const std::string& p, const std::map<std::string, std::string>& hdrs, const std::string& b) {
+                return halo::mirage::handle_mirage_http_request(hub_mirage, p, hdrs, b);
+            };
+        }
+        srv.hub_models_provider = [&]() { return orch.list_advertised_names(); };
+        srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                     const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.handle_admin_http(cfd, m, p, q, hdrs, b);
+        };
+        srv.hub_proxy_handler = [&](int cfd, const std::string& m, const std::string& p,
+                                    const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.maybe_proxy_v1(cfd, m, p, hdrs, b);
+        };
+        srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
+                                   const std::map<std::string, std::string>& hdrs) {
+            return admin.serve_ui(cfd, m, p, hdrs);
+        };
+
+        static halo::OpenAIServer* g_hub_srv = nullptr;
+        g_hub_srv = &srv;
+        std::signal(SIGTERM, [](int) { if (g_hub_srv) g_hub_srv->stop_flag.store(true); });
+        std::signal(SIGINT,  [](int) { if (g_hub_srv) g_hub_srv->stop_flag.store(true); });
+
+        fprintf(stderr, "[helios-hub] Starting Helios Hub (SYCL) on http://%s:%d (config=%s, models=%zu)\n",
+                host.c_str(), port, hub_config_path.c_str(), hub_cfg.models.size());
+        srv.serve(host, port);
+        orch.shutdown();
+        npu_sup.stop();
+        npu_mgr.shutdown();
+        return 0;
+    }
+
     halo::Qwen4Engine eng;
     eng.draft_temp_scale     = draft_t_scale;
     eng.active_quant_profile = quant_profile;
@@ -6718,6 +6813,39 @@ int main(int argc, char** argv) {
         srv.handler = [&](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)> cb) {
             return sched.submit(req, std::move(cb));
         };
+
+        // Also expose Admin Telemetry API + Embedded Web UI in single-model --serve mode!
+        halo::HeliosAdminController standalone_admin("sycl");
+        standalone_admin.ui_dir = ui_dir_path;
+        standalone_admin.standalone_model_id = model_alias;
+        standalone_admin.standalone_quant_profile = quant_profile;
+        standalone_admin.standalone_kv_quant = kv_q8 ? "q8_0" : "fp16";
+        standalone_admin.standalone_ple_mode = ple_mode_str;
+        standalone_admin.standalone_ctx = max_ctx_len;
+        standalone_admin.standalone_vision = eng.vision.loaded;
+        standalone_admin.standalone_memory_json = [&]() { return srv.build_memory_json(); };
+        standalone_admin.mirage_enabled_provider = [&]() { return mirage_eng.loaded; };
+        standalone_admin.npu_health_fragment = [&]() -> std::string {
+            if (npu_isolated && !npu_cfg.requested_models.empty()) {
+                auto hr = npu_sup.forward("GET", "/health", "", 1500);
+                return (hr.status == 200) ? hr.body : "{\"enabled\":true,\"worker_ready\":false}";
+            }
+            return npu_mgr.enabled() ? npu_mgr.health_json_fragment() : "";
+        };
+        standalone_admin.npu_model_ids_provider = [&]() -> std::vector<std::string> {
+            if (npu_isolated && !npu_cfg.requested_models.empty()) return npu_sup.configured_models;
+            return npu_mgr.model_ids();
+        };
+        standalone_admin.local_logs.push("helios", "Standalone Helios (SYCL) serving model='" + model_alias + "' ctx=" + std::to_string(max_ctx_len));
+        srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                     const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return standalone_admin.handle_admin_http(cfd, m, p, q, hdrs, b);
+        };
+        srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
+                                   const std::map<std::string, std::string>& hdrs) {
+            return standalone_admin.serve_ui(cfd, m, p, hdrs);
+        };
+
         srv.serve(host, port);
         npu_sup.stop();
         npu_mgr.shutdown();
