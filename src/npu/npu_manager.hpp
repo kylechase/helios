@@ -1260,7 +1260,8 @@ struct NpuManager {
         r.status = 501;
         r.body = "{\"error\":{\"type\":\"weights_not_found\",\"model\":\"" + esc(spec->id) +
                  "\",\"kernel_family\":\"" + esc(spec->kernel_family) +
-                 "\",\"message\":\"Model weights for '" + esc(spec->id) +
+                 "\",\"phase\":" + std::to_string(spec->target_phase) +
+                 ",\"message\":\"Model weights for '" + esc(spec->id) +
                  "' were not found under --npu-dir (" + esc(cfg.models_dir) +
                  "). Place GGUF/safetensors weights there to enable this NPU model.\"}}";
         return r;

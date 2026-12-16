@@ -205,9 +205,10 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       setError(null);
       try {
         const res = await heliosApi.mirageInfer({
-          image_url: dataUrl,
-          masks: true,
-          ocr: true,
+          frame_base64: dataUrl,
+          include_masks: true,
+          include_ocr: true,
+          include_scene: true,
         });
         setVisionRes(res);
         drawMirageBoxes(dataUrl, res);
@@ -230,27 +231,46 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
-      const dets = (res.detections || res.objects || []) as Array<{
+      const visionObj = (res.vision || {}) as Record<string, unknown>;
+      const dets = ((visionObj.objects || res.detections || res.objects || []) as Array<{
         bbox?: number[];
         box?: number[];
+        name?: string;
         label?: string;
         score?: number;
-      }>;
+      }>);
+      const isNorm1000 = Boolean(visionObj.objects);
+      const scaleBox = (b: number[]) =>
+        isNorm1000
+          ? [
+              (b[0] / 1000) * img.width,
+              (b[1] / 1000) * img.height,
+              (b[2] / 1000) * img.width,
+              (b[3] / 1000) * img.height,
+            ]
+          : b;
       ctx.lineWidth = Math.max(2, img.width / 320);
       ctx.font = `600 ${Math.max(13, img.width / 45)}px Inter, sans-serif`;
       dets.forEach((d, idx) => {
-        const b = d.bbox || d.box;
-        if (!b || b.length < 4) return;
-        const [x1, y1, x2, y2] = b;
+        const rawB = d.bbox || d.box;
+        if (!rawB || rawB.length < 4) return;
+        const [x1, y1, x2, y2] = scaleBox(rawB);
         const color = idx % 2 === 0 ? '#38bdf8' : '#34d399';
         ctx.strokeStyle = color;
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-        const tag = `${d.label || 'obj'} ${d.score ? `${Math.round(d.score * 100)}%` : ''}`;
+        const tag = `${d.name || d.label || 'obj'} ${d.score ? `${Math.round(d.score * 100)}%` : ''}`;
         ctx.fillStyle = 'rgba(7,9,14,0.82)';
         const tw = ctx.measureText(tag).width + 10;
         ctx.fillRect(x1, Math.max(0, y1 - 22), tw, 22);
         ctx.fillStyle = color;
         ctx.fillText(tag, x1 + 5, Math.max(15, y1 - 6));
+      });
+      const texts = (visionObj.text || []) as Array<{ bbox?: number[]; text?: string }>;
+      texts.forEach((t) => {
+        if (!t.bbox || t.bbox.length < 4) return;
+        const [x1, y1, x2, y2] = scaleBox(t.bbox);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       });
     };
     img.src = dataUrl;
