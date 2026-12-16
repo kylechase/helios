@@ -76,7 +76,7 @@ export const App: React.FC = () => {
           onModelSelected={setChatModel}
         />
       )}
-      {activeTab === 'studio' && <Studio />}
+      {activeTab === 'studio' && <Studio models={models} />}
       {activeTab === 'registry' && (
         <Registry hubMode={!!system?.hub_mode} onConfigSaved={refreshNow} />
       )}
