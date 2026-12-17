@@ -24,6 +24,8 @@ export interface ChatMessageItem {
   images?: ChatAttachment[];
   tool_calls?: { id: string; function: { name: string; arguments: string } }[];
   model?: string;
+  format?: 'markdown' | 'openui';
+  openuiState?: Record<string, unknown>;
   stats?: ChatTurnStats;
   createdAt: number;
 }
@@ -33,6 +35,7 @@ export interface ChatSession {
   title: string;
   model: string;
   systemPrompt: string;
+  openuiMode?: boolean;
   messages: ChatMessageItem[];
   updatedAt: number;
 }

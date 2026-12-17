@@ -1,4 +1,6 @@
+@layer base, openui, components, utilities;
 @import "tailwindcss";
+@import "@openuidev/react-ui/layered/styles/index.css";
 
 @layer base {
   :root {
@@ -366,4 +368,17 @@ html.light .hljs-type, html.light .hljs-class .hljs-title { color: #9a3412; }
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* OpenUI generative UI container integration inside Helios Chat */
+.helios-openui-surface {
+  width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+}
+.helios-openui-surface .openui-card-standard {
+  width: 100%;
+}
+.helios-openui-surface > .openui-card {
+  gap: 16px;
 }

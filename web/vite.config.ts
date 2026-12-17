@@ -22,6 +22,7 @@ export default defineConfig({
         manualChunks: {
           vendor: ['react', 'react-dom', 'lucide-react'],
           markdown: ['marked', 'highlight.js'],
+          openui: ['@openuidev/react-lang', '@openuidev/react-ui'],
         },
       },
     },

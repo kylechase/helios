@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ActionEvent } from '@openuidev/react-lang';
 import { marked } from 'marked';
 import hljs from 'highlight.js/lib/core';
 import javascript from 'highlight.js/lib/languages/javascript';
@@ -15,8 +16,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Copy,
   ImagePlus,
+  LayoutGrid,
   Loader2,
   PanelLeft,
   PanelRight,
@@ -38,7 +41,15 @@ import {
   listChatSessions,
   saveChatSession,
 } from '../lib/chatDb';
+import {
+  OPENUI_STARTER_PROMPTS,
+  formatOpenUIActionMessage,
+} from '../lib/openuiMeta';
 import type { ManagedModel } from '../types/helios';
+
+const LazyOpenUIMessage = lazy(() =>
+  import('../components/OpenUIRenderer').then((m) => ({ default: m.OpenUIMessage }))
+);
 
 hljs.registerLanguage('javascript', javascript);
 hljs.registerLanguage('js', javascript);
@@ -122,6 +133,14 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [showParams, setShowParams] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
+  const [openuiMode, setOpenuiMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('helios_openui_mode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [showOpenUISource, setShowOpenUISource] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -129,6 +148,10 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const endRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesRef = useRef<ChatMessageItem[]>(messages);
+  messagesRef.current = messages;
+  const streamingRef = useRef<boolean>(streaming);
+  streamingRef.current = streaming;
 
   useEffect(() => {
     if (initialModel) setSelectedModel(initialModel);
@@ -148,6 +171,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         setActiveId(list[0].id);
         setMessages(list[0].messages);
         setSystemPrompt(list[0].systemPrompt || '');
+        if (list[0].openuiMode !== undefined) setOpenuiMode(list[0].openuiMode);
         if (!initialModel && list[0].model) setSelectedModel(list[0].model);
       } else {
         createNewSession();
@@ -180,6 +204,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       title: 'New conversation',
       model: selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next',
       systemPrompt: '',
+      openuiMode,
       messages: [],
       updatedAt: Date.now(),
     };
@@ -195,7 +220,30 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     setActiveId(s.id);
     setMessages(s.messages);
     setSystemPrompt(s.systemPrompt || '');
+    setOpenuiMode(Boolean(s.openuiMode));
     if (s.model) setSelectedModel(s.model);
+  };
+
+  const toggleOpenUIMode = () => {
+    setOpenuiMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('helios_openui_mode', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      if (activeId) {
+        setSessions((list) =>
+          list.map((s) => {
+            if (s.id !== activeId) return s;
+            const updated: ChatSession = { ...s, openuiMode: next };
+            saveChatSession(updated);
+            return updated;
+          })
+        );
+      }
+      return next;
+    });
   };
 
   const removeSession = async (id: string) => {
@@ -207,6 +255,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
           setActiveId(next[0].id);
           setMessages(next[0].messages);
           setSystemPrompt(next[0].systemPrompt || '');
+          setOpenuiMode(Boolean(next[0].openuiMode));
         } else {
           setActiveId('');
           setMessages([]);
@@ -216,7 +265,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     });
   };
 
-  const persistMessages = (nextMsgs: ChatMessageItem[], modelUsed: string) => {
+  const persistMessages = (nextMsgs: ChatMessageItem[], modelUsed: string, openuiFlag = openuiMode) => {
     const firstUser = nextMsgs.find((m) => m.role === 'user');
     const title = firstUser ? firstUser.content.slice(0, 42) || 'Image prompt' : 'New conversation';
     const sess: ChatSession = {
@@ -224,6 +273,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       title,
       model: modelUsed,
       systemPrompt,
+      openuiMode: openuiFlag,
       messages: nextMsgs,
       updatedAt: Date.now(),
     };
@@ -254,7 +304,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     setStreaming(false);
   };
 
-  const runCompletion = async (convoBefore: ChatMessageItem[]) => {
+  const runCompletion = async (convoBefore: ChatMessageItem[], useOpenUI = openuiMode) => {
     const modelId = selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next';
     setErrorMsg(null);
 
@@ -265,6 +315,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       content: '',
       reasoning: '',
       model: modelId,
+      format: useOpenUI ? 'openui' : 'markdown',
       createdAt: Date.now(),
     };
     const withAsst = [...convoBefore, asstMsg];
@@ -272,7 +323,13 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     setStreaming(true);
 
     const apiMessages: Record<string, unknown>[] = [];
-    if (systemPrompt.trim()) {
+    if (useOpenUI) {
+      const { buildOpenUISystemPrompt } = await import('../lib/openui');
+      apiMessages.push({
+        role: 'system',
+        content: buildOpenUISystemPrompt(systemPrompt, activeModelObj?.context_length),
+      });
+    } else if (systemPrompt.trim()) {
       apiMessages.push({ role: 'system', content: systemPrompt.trim() });
     }
     for (const m of convoBefore) {
@@ -300,9 +357,9 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
       reasoning_effort: effort,
       chat_template_kwargs: { enable_thinking: effort !== 'off', reasoning_effort: effort },
     };
-    if (responseFormat === 'json_object') {
+    if (!useOpenUI && responseFormat === 'json_object') {
       body.response_format = { type: 'json_object' };
-    } else if (responseFormat === 'json_schema') {
+    } else if (!useOpenUI && responseFormat === 'json_schema') {
       try {
         body.response_format = {
           type: 'json_schema',
@@ -422,14 +479,15 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
           : m
       );
       setMessages(finalArr);
-      persistMessages(finalArr, modelId);
+      persistMessages(finalArr, modelId, useOpenUI);
     } catch (e) {
       if ((e as Error).name !== 'AbortError') {
         setErrorMsg(e instanceof Error ? e.message : String(e));
       } else {
         persistMessages(
           withAsst.map((m) => (m.id === asstId ? { ...m, content: contentAcc, reasoning: reasonAcc } : m)),
-          modelId
+          modelId,
+          useOpenUI
         );
       }
     } finally {
@@ -460,6 +518,51 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     if (cut === 0) return;
     await runCompletion(messages.slice(0, cut));
   };
+
+  const handleOpenUIAction = useCallback(
+    (event: ActionEvent) => {
+      if (streamingRef.current) return;
+      const promptText = formatOpenUIActionMessage(event);
+      if (!promptText) return;
+      const userMsg: ChatMessageItem = {
+        id: `m-${Date.now()}-u`,
+        role: 'user',
+        content: promptText,
+        createdAt: Date.now(),
+      };
+      void runCompletion([...messagesRef.current, userMsg], true);
+    },
+    [selectedModel, chatModels, systemPrompt, activeModelObj, temperature, topP, topK, minP, maxTokens, effort, toolsJsonStr, selectedLora, activeId]
+  );
+
+  const handleOpenUIStateUpdate = useCallback(
+    (msgId: string, nextState: Record<string, unknown>) => {
+      setMessages((prev) => {
+        const updated = prev.map((m) => (m.id === msgId ? { ...m, openuiState: nextState } : m));
+        if (activeId) {
+          setSessions((list) =>
+            list.map((s) => {
+              if (s.id !== activeId) return s;
+              const nextSess: ChatSession = { ...s, messages: updated };
+              saveChatSession(nextSess);
+              return nextSess;
+            })
+          );
+        }
+        return updated;
+      });
+    },
+    [activeId]
+  );
+
+  const wideLayout = openuiMode || messages.some((m) => m.format === 'openui');
+  const starterPrompts = openuiMode
+    ? OPENUI_STARTER_PROMPTS
+    : [
+        'Write a lock-free ring buffer in C++20 with unit tests',
+        'Explain Gated DeltaNet vs full attention memory scaling at 262K ctx',
+        'Review a SQL query for index usage and locking bottlenecks',
+      ];
 
   return (
     <div className="relative flex flex-1 min-h-0 w-full overflow-hidden">
@@ -518,8 +621,21 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                   >
                     <div className="min-w-0">
                       <div className="truncate text-[13px] font-medium">{s.title}</div>
-                      <div className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
-                        {s.model}
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                          {s.model}
+                        </span>
+                        {s.openuiMode && (
+                          <span
+                            className="shrink-0 rounded px-1 py-0.5 font-mono text-[9.5px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent-text)',
+                            }}
+                          >
+                            UI
+                          </span>
+                        )}
                       </div>
                     </div>
                     <button
@@ -657,6 +773,31 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             </div>
 
             <button
+              type="button"
+              onClick={toggleOpenUIMode}
+              aria-pressed={openuiMode}
+              aria-label="Toggle OpenUI generative UI mode"
+              title={
+                openuiMode
+                  ? 'OpenUI generative UI active — click to switch back to Markdown'
+                  : 'Enable OpenUI generative UI (interactive cards, charts, tables & forms)'
+              }
+              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
+              style={
+                openuiMode
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }
+                  : undefined
+              }
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">OpenUI</span>
+            </button>
+
+            <button
               onClick={() => setShowParams((v) => !v)}
               aria-label="Toggle inference parameters"
               className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
@@ -707,26 +848,39 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
 
         {/* Messages */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-          <div className="mx-auto max-w-[720px] space-y-5">
+          <div className={`mx-auto ${wideLayout ? 'max-w-[920px]' : 'max-w-[720px]'} space-y-5 transition-[max-width] duration-200`}>
             {messages.length === 0 && (
               <div className="py-12 space-y-5">
                 <div>
-                  <h2 className="text-[18px] font-semibold tracking-tight">
-                    {activeModelObj?.display_name || selectedModel || 'Start a conversation'}
-                  </h2>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-[18px] font-semibold tracking-tight">
+                      {activeModelObj?.display_name || selectedModel || 'Start a conversation'}
+                    </h2>
+                    {openuiMode && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-medium border"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-text)',
+                        }}
+                      >
+                        <LayoutGrid className="h-3 w-3" />
+                        OpenUI
+                      </span>
+                    )}
+                  </div>
                   <p className="mt-1 text-[13px] font-mono" style={{ color: 'var(--ink-muted)' }}>
                     {activeModelObj
-                      ? `${activeModelObj.id} · ${Math.round(activeModelObj.context_length / 1024)}K ctx · reasoning ${effort}`
-                      : 'Local OpenAI-compatible streaming chat'}
+                      ? `${activeModelObj.id} · ${Math.round(activeModelObj.context_length / 1024)}K ctx · reasoning ${effort}${openuiMode ? ' · generative UI' : ''}`
+                      : openuiMode
+                        ? 'OpenUI streaming generative UI chat'
+                        : 'Local OpenAI-compatible streaming chat'}
                   </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {[
-                    'Write a lock-free ring buffer in C++20 with unit tests',
-                    'Explain Gated DeltaNet vs full attention memory scaling at 262K ctx',
-                    'Review a SQL query for index usage and locking bottlenecks',
-                  ].map((prompt) => (
+                  {starterPrompts.map((prompt) => (
                     <button
                       key={prompt}
                       onClick={() => setInput(prompt)}
@@ -815,14 +969,40 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                     {isUser ? (
                       <div className="whitespace-pre-wrap text-[14.5px] leading-relaxed">{m.content}</div>
                     ) : m.content ? (
-                      <div
-                        className="helios-prose"
-                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
-                      />
+                      m.format === 'openui' ? (
+                        <Suspense
+                          fallback={
+                            <div className="flex items-center gap-2 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent-text)' }} />
+                              Loading OpenUI runtime...
+                            </div>
+                          }
+                        >
+                          <LazyOpenUIMessage
+                            content={m.content}
+                            isStreaming={streaming && messages[messages.length - 1]?.id === m.id}
+                            showSource={Boolean(showOpenUISource[m.id])}
+                            initialState={m.openuiState}
+                            onStateUpdate={(st) => handleOpenUIStateUpdate(m.id, st)}
+                            onAction={handleOpenUIAction}
+                            renderFallbackMarkdown={(md) => (
+                              <div
+                                className="helios-prose"
+                                dangerouslySetInnerHTML={{ __html: renderMarkdown(md) }}
+                              />
+                            )}
+                          />
+                        </Suspense>
+                      ) : (
+                        <div
+                          className="helios-prose"
+                          dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
+                        />
+                      )
                     ) : streaming ? (
                       <div className="flex items-center gap-2 text-[13px]" style={{ color: 'var(--ink-muted)' }}>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent-text)' }} />
-                        Generating...
+                        {m.format === 'openui' ? 'Generating OpenUI...' : 'Generating...'}
                       </div>
                     ) : null}
 
@@ -875,6 +1055,28 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                         </div>
 
                         <div className="flex items-center gap-3">
+                          {m.format === 'openui' && m.content && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowOpenUISource((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                              }
+                              className="inline-flex items-center gap-1 hover:text-[var(--ink)] transition-colors cursor-pointer"
+                              title={showOpenUISource[m.id] ? 'Show rendered OpenUI' : 'Inspect raw openui-lang source'}
+                            >
+                              {showOpenUISource[m.id] ? (
+                                <>
+                                  <LayoutGrid className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
+                                  UI
+                                </>
+                              ) : (
+                                <>
+                                  <Code2 className="h-3.5 w-3.5" />
+                                  Source
+                                </>
+                              )}
+                            </button>
+                          )}
                           {!streaming && messages[messages.length - 1]?.id === m.id && (
                             <button
                               onClick={regenerateLast}
@@ -930,7 +1132,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
           className="shrink-0 border-t px-3 sm:px-4 pt-2.5 pb-2.5 md:pb-[max(0.75rem,env(safe-area-inset-bottom))]"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="mx-auto max-w-[720px] space-y-2">
+          <div className={`mx-auto ${wideLayout ? 'max-w-[920px]' : 'max-w-[720px]'} space-y-2 transition-[max-width] duration-200`}>
             {attachments.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {attachments.map((im) => (
@@ -991,7 +1193,11 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                   }
                 }}
                 aria-label="Message input"
-                placeholder="Message... (Shift+Enter for newline, paste or drop images)"
+                placeholder={
+                  openuiMode
+                    ? 'Ask for charts, tables, forms, or interactive cards... (Shift+Enter for newline)'
+                    : 'Message... (Shift+Enter for newline, paste or drop images)'
+                }
                 className="max-h-40 flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none"
                 style={{ color: 'var(--ink)' }}
               />
@@ -1037,13 +1243,63 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               </button>
             </div>
 
+            <div
+              className="rounded-md border p-2.5 space-y-1.5"
+              style={{
+                backgroundColor: openuiMode ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: openuiMode ? 'var(--accent-border)' : 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                  <LayoutGrid
+                    className="h-3.5 w-3.5"
+                    style={{ color: openuiMode ? 'var(--accent-text)' : 'var(--ink-muted)' }}
+                  />
+                  OpenUI Generative UI
+                </span>
+                <button
+                  type="button"
+                  onClick={toggleOpenUIMode}
+                  aria-pressed={openuiMode}
+                  className="h-btn px-2 py-1 text-[11.5px]"
+                  style={
+                    openuiMode
+                      ? {
+                          backgroundColor: 'var(--accent)',
+                          color: 'var(--accent-ink)',
+                          fontWeight: 600,
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--ink-secondary)',
+                          border: '1px solid var(--border-subtle)',
+                        }
+                  }
+                >
+                  {openuiMode ? 'On' : 'Off'}
+                </button>
+              </div>
+              <p className="text-[11.5px] leading-snug" style={{ color: 'var(--ink-secondary)' }}>
+                {openuiMode
+                  ? 'Injects the openuiChatLibrary prompt so the model streams interactive cards, charts, tables, and forms. JSON response_format is bypassed while active.'
+                  : 'Switch on to let the model respond with live interactive OpenUI components instead of plain Markdown.'}
+              </p>
+            </div>
+
             <label className="block space-y-1">
-              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>System prompt</span>
+              <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                {openuiMode ? 'Additional system prompt' : 'System prompt'}
+              </span>
               <textarea
                 rows={4}
                 value={systemPrompt}
                 onChange={(e) => setSystemPrompt(e.target.value)}
-                placeholder="Optional system instructions..."
+                placeholder={
+                  openuiMode
+                    ? 'Optional extra instructions appended after the OpenUI schema...'
+                    : 'Optional system instructions...'
+                }
                 className="h-input w-full p-2"
               />
             </label>
