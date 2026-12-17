@@ -1,4 +1,5 @@
 #pragma once
+#include "auth_audit.hpp"
 #include "config_store.hpp"
 #include "http_proxy.hpp"
 #include "log_ring.hpp"
@@ -85,6 +86,9 @@ public:
     ModelOrchestrator*      orchestrator = nullptr; // non-null in Hub mode
     SystemTelemetryCollector telemetry;
     LogRingBuffer           local_logs;
+    AuthStore               auth;
+    AuditLogStore           audit;
+    std::string             data_dir;
     std::string             ui_dir;                 // optional --ui-dir live override
     std::string             version_str = "helios-2.0";
 
@@ -103,6 +107,78 @@ public:
 
     explicit HeliosAdminController(const std::string& backend_name = "cpu")
         : telemetry(backend_name) {}
+
+    void init_auth_audit(const std::string& dir) {
+        data_dir = dir.empty() ? "." : dir;
+        while (data_dir.size() > 1 && data_dir.back() == '/') data_dir.pop_back();
+        auth.init(data_dir + "/users.json");
+        auto st = auth.get_settings();
+        audit.init(data_dir + "/audit_logs.jsonl", size_t(st.log_max_entries));
+    }
+
+    // Gate /v1/* inference requests: validates API token / UI session & quotas.
+    // Returns true if rejected (HTTP error response already written to fd).
+    bool check_v1_auth(int fd,
+                       const std::string& /*method*/,
+                       const std::string& path,
+                       const std::map<std::string, std::string>& headers_lower) {
+        auto chk = auth.authenticate_v1(headers_lower);
+        if (chk.allowed) return false;
+
+        auto st = auth.get_settings();
+        if (st.log_prompts) {
+            AuditLogEntry e;
+            e.ts_ms = now_epoch_ms();
+            e.endpoint = path;
+            e.status = chk.http_status;
+            e.error_message = chk.error_message;
+            e.username = chk.identity.username.empty() ? "anonymous" : chk.identity.username;
+            e.user_id = chk.identity.user_id;
+            auto cip = headers_lower.find("x-helios-client-ip");
+            if (cip != headers_lower.end()) e.client_ip = cip->second;
+            audit.append(std::move(e));
+        }
+
+        std::string err_json = "{\"error\":{\"type\":\"" + json_escape(chk.error_type) +
+                               "\",\"message\":\"" + json_escape(chk.error_message) + "\"}}";
+        send_api_json(fd, chk.http_status, err_json);
+        return true;
+    }
+
+    // Record standalone / local NPU / Mirage /v1/* requests into AuthStore usage + AuditLogStore.
+    void record_local_v1_audit(const std::map<std::string, std::string>& headers_lower,
+                               const OpenAIServer::LocalAuditRecord& rec) {
+        auto chk = auth.authenticate_v1(headers_lower);
+        auth.record_usage(chk.identity, rec.prompt_tokens, rec.completion_tokens);
+
+        auto st = auth.get_settings();
+        if (!st.log_prompts) return;
+
+        AuditLogEntry e;
+        e.ts_ms              = now_epoch_ms();
+        e.user_id            = chk.identity.user_id;
+        e.username           = chk.identity.username.empty() ? "anonymous" : chk.identity.username;
+        e.token_id           = chk.identity.token_id;
+        e.token_name         = chk.identity.token_name;
+        e.token_prefix       = chk.identity.token_prefix;
+        e.model              = rec.model;
+        e.stream             = rec.stream;
+        e.status             = rec.status;
+        e.duration_ms        = rec.duration_ms;
+        e.prompt_tokens      = rec.prompt_tokens;
+        e.completion_tokens  = rec.completion_tokens;
+        e.total_tokens       = rec.prompt_tokens + rec.completion_tokens;
+        e.cached_tokens      = rec.cached_tokens;
+        e.tg_tps             = rec.tg_tps;
+        e.pp_tps             = rec.pp_tps;
+        e.response_content   = truncate_utf8_safe(rec.resp_content, size_t(st.log_max_body_chars));
+        e.response_reasoning = truncate_utf8_safe(rec.resp_reasoning, size_t(st.log_max_body_chars));
+        e.error_message      = rec.error_message;
+        auto cip = headers_lower.find("x-helios-client-ip");
+        if (cip != headers_lower.end()) e.client_ip = cip->second;
+        extract_request_audit_fields(rec.endpoint, rec.req_body, st.log_max_body_chars, e);
+        audit.append(std::move(e));
+    }
 
     void attach_orchestrator(ModelOrchestrator* orch) {
         orchestrator = orch;
@@ -240,9 +316,282 @@ public:
                            const std::string& method,
                            const std::string& path,
                            const std::string& query,
-                           const std::map<std::string, std::string>& /*headers*/,
+                           const std::map<std::string, std::string>& headers_lower,
                            const std::string& body) {
         if (path.rfind("/api/", 0) != 0) return false;
+
+        // ---- Public Auth endpoints (always accessible even when require_ui_auth is enabled) ----
+        AuthIdentity caller = auth.resolve_request_identity(headers_lower);
+        AuthSettings auth_cfg = auth.get_settings();
+
+        if (method == "GET" && path == "/api/auth/status") {
+            send_api_json(fd, 200, auth.auth_status_json(caller));
+            return true;
+        }
+        if (method == "POST" && path == "/api/auth/login") {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string uname = (root.type == JsonVal::J_OBJ && root.has("username") && root.at("username").type == JsonVal::J_STR)
+                                    ? root.at("username").str : "";
+            std::string pass  = (root.type == JsonVal::J_OBJ && root.has("password") && root.at("password").type == JsonVal::J_STR)
+                                    ? root.at("password").str : "";
+            std::string sess_tok, err;
+            AuthIdentity logged_in;
+            if (!auth.login(uname, pass, sess_tok, logged_in, err)) {
+                send_api_json(fd, 401, "{\"error\":{\"type\":\"invalid_credentials\",\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            std::string cookie_hdr = "Set-Cookie: helios_session=" + sess_tok +
+                                     "; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800\r\n";
+            std::string resp = "{\"ok\":true,\"token\":\"" + json_escape(sess_tok) +
+                               "\",\"status\":" + auth.auth_status_json(logged_in) + "}";
+            send_api_json(fd, 200, resp, cookie_hdr);
+            return true;
+        }
+        if (method == "POST" && path == "/api/auth/logout") {
+            auth.logout(headers_lower);
+            std::string clear_cookie = "Set-Cookie: helios_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n";
+            send_api_json(fd, 200, "{\"ok\":true}", clear_cookie);
+            return true;
+        }
+
+        // ---- Enforce Web UI Auth gate when enabled ----
+        const bool ui_auth_on = auth_cfg.require_ui_auth;
+        if (ui_auth_on && !caller.authenticated) {
+            send_api_json(fd, 401, "{\"error\":{\"type\":\"authentication_required\",\"message\":\"Sign in required to access Helios Control Plane.\"}}");
+            return true;
+        }
+        auto require_admin = [&]() -> bool {
+            if (!ui_auth_on) return true;
+            if (caller.authenticated && caller.is_admin) return true;
+            send_api_json(fd, 403, "{\"error\":{\"type\":\"forbidden\",\"message\":\"Administrator role required.\"}}");
+            return false;
+        };
+
+        // ---- Auth Settings ----
+        if (method == "PUT" && path == "/api/auth/settings") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Settings body must be a JSON object\"}}");
+                return true;
+            }
+            std::string err;
+            if (!auth.update_settings(root, err)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            audit.set_max_entries(size_t(auth.get_settings().log_max_entries));
+            send_api_json(fd, 200, "{\"ok\":true,\"status\":" + auth.auth_status_json(caller) + "}");
+            return true;
+        }
+
+        // ---- Users & Per-User Tokens ----
+        if (method == "GET" && path == "/api/users") {
+            std::string only_uid = (ui_auth_on && !caller.is_admin) ? caller.user_id : "";
+            send_api_json(fd, 200, auth.list_users_json(only_uid));
+            return true;
+        }
+        if (method == "POST" && path == "/api/users") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"User body must be a JSON object\"}}");
+                return true;
+            }
+            UserRecord created;
+            std::string err;
+            if (!auth.create_user(root, created, err)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            send_api_json(fd, 200, "{\"ok\":true,\"user\":" + AuthStore::user_public_json(created) + "}");
+            return true;
+        }
+        const std::string users_pref = "/api/users/";
+        if (path.rfind(users_pref, 0) == 0) {
+            std::string rest = path.substr(users_pref.size());
+            std::vector<std::string> segs;
+            size_t pos = 0;
+            while (pos < rest.size()) {
+                size_t sl = rest.find('/', pos);
+                if (sl == std::string::npos) sl = rest.size();
+                if (sl > pos) segs.push_back(rest.substr(pos, sl - pos));
+                pos = sl + 1;
+            }
+            if (segs.size() == 1) {
+                const std::string& uid = segs[0];
+                if (method == "PUT") {
+                    if (!require_admin()) return true;
+                    JsonParser jp{body, 0};
+                    JsonVal root = jp.parse();
+                    UserRecord updated;
+                    std::string err;
+                    if (!auth.update_user(uid, root, updated, err)) {
+                        send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                        return true;
+                    }
+                    send_api_json(fd, 200, "{\"ok\":true,\"user\":" + AuthStore::user_public_json(updated) + "}");
+                    return true;
+                }
+                if (method == "DELETE") {
+                    if (!require_admin()) return true;
+                    std::string err;
+                    if (!auth.delete_user(uid, err)) {
+                        send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                        return true;
+                    }
+                    send_api_json(fd, 200, "{\"ok\":true}");
+                    return true;
+                }
+            } else if (segs.size() == 2 && segs[1] == "reset-usage" && method == "POST") {
+                if (!require_admin()) return true;
+                std::string err;
+                if (!auth.reset_user_usage(segs[0], err)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true}");
+                return true;
+            } else if (segs.size() == 2 && segs[1] == "tokens" && method == "POST") {
+                const std::string& uid = segs[0];
+                if (ui_auth_on && !caller.is_admin && caller.user_id != uid) {
+                    send_api_json(fd, 403, "{\"error\":{\"message\":\"Cannot create tokens for another user.\"}}");
+                    return true;
+                }
+                JsonParser jp{body, 0};
+                JsonVal root = body.empty() ? JsonVal{} : jp.parse();
+                ApiTokenRecord tok;
+                std::string plaintext, err;
+                if (!auth.create_token(uid, root, tok, plaintext, err)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true,\"plaintext_token\":\"" + json_escape(plaintext) +
+                                       "\",\"token\":" + AuthStore::token_public_json(tok) + "}");
+                return true;
+            } else if (segs.size() == 3 && segs[1] == "tokens" && method == "DELETE") {
+                const std::string& uid = segs[0];
+                if (ui_auth_on && !caller.is_admin && caller.user_id != uid) {
+                    send_api_json(fd, 403, "{\"error\":{\"message\":\"Cannot delete another user's token.\"}}");
+                    return true;
+                }
+                std::string err;
+                if (!auth.delete_token(uid, segs[2], err)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true}");
+                return true;
+            } else if (segs.size() == 4 && segs[1] == "tokens" && segs[3] == "toggle" && method == "POST") {
+                const std::string& uid = segs[0];
+                if (ui_auth_on && !caller.is_admin && caller.user_id != uid) {
+                    send_api_json(fd, 403, "{\"error\":{\"message\":\"Cannot modify another user's token.\"}}");
+                    return true;
+                }
+                bool set_en = false, en_val = false;
+                if (!body.empty()) {
+                    JsonParser jp{body, 0};
+                    JsonVal r = jp.parse();
+                    if (r.type == JsonVal::J_OBJ && r.has("enabled") && r.at("enabled").type == JsonVal::J_BOOL) {
+                        set_en = true; en_val = r.at("enabled").b;
+                    }
+                }
+                ApiTokenRecord tok;
+                std::string err;
+                if (!auth.toggle_token(uid, segs[2], set_en, en_val, tok, err)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true,\"token\":" + AuthStore::token_public_json(tok) + "}");
+                return true;
+            }
+        }
+
+        // ---- Prompt Request & Response Audit Logs + Review ----
+        auto build_audit_filter = [&]() {
+            auto qp = parse_query_params(query);
+            AuditFilter f;
+            if (qp.count("user_id"))       f.user_id       = qp["user_id"];
+            if (qp.count("token_id"))      f.token_id      = qp["token_id"];
+            if (qp.count("model"))         f.model         = qp["model"];
+            if (qp.count("review_status")) f.review_status = qp["review_status"];
+            if (qp.count("status"))        f.status_filter = qp["status"];
+            if (qp.count("q"))             f.query         = qp["q"];
+            if (qp.count("limit"))         f.limit         = size_t(std::max(1, std::atoi(qp["limit"].c_str())));
+            if (qp.count("offset"))        f.offset        = size_t(std::max(0, std::atoi(qp["offset"].c_str())));
+            if (ui_auth_on && !caller.is_admin) {
+                f.user_id = caller.user_id;
+            }
+            return f;
+        };
+
+        if (method == "GET" && path == "/api/audit/logs") {
+            send_api_json(fd, 200, audit.query_json(build_audit_filter()));
+            return true;
+        }
+        if (method == "GET" && path == "/api/audit/logs/export") {
+            auto qp = parse_query_params(query);
+            std::string fmt = qp.count("format") ? qp["format"] : "json";
+            auto f = build_audit_filter();
+            if (fmt == "csv") {
+                send_download(fd, "text/csv; charset=utf-8", "helios-audit-logs.csv", audit.export_csv(f));
+            } else {
+                send_download(fd, "application/json; charset=utf-8", "helios-audit-logs.json", audit.export_json(f));
+            }
+            return true;
+        }
+        if (method == "POST" && path == "/api/audit/logs/clear") {
+            if (!require_admin()) return true;
+            size_t removed = audit.clear_all();
+            send_api_json(fd, 200, "{\"ok\":true,\"cleared\":" + std::to_string(removed) + "}");
+            return true;
+        }
+        const std::string audit_pref = "/api/audit/logs/";
+        if (path.rfind(audit_pref, 0) == 0) {
+            std::string rest = path.substr(audit_pref.size());
+            size_t sl = rest.find('/');
+            std::string id_str = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+            std::string action = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+            uint64_t eid = std::strtoull(id_str.c_str(), nullptr, 10);
+            std::string restrict_uid = (ui_auth_on && !caller.is_admin) ? caller.user_id : "";
+
+            if (eid > 0 && action.empty() && method == "GET") {
+                std::string detail;
+                if (!audit.get_detail_json(eid, restrict_uid, detail)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Audit log entry not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, detail);
+                return true;
+            }
+            if (eid > 0 && action.empty() && method == "DELETE") {
+                if (!require_admin()) return true;
+                if (!audit.delete_entry(eid)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Audit log entry not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true}");
+                return true;
+            }
+            if (eid > 0 && action == "review" && (method == "POST" || method == "PATCH" || method == "PUT")) {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                std::string rstat = (root.type == JsonVal::J_OBJ && root.has("review_status") && root.at("review_status").type == JsonVal::J_STR)
+                                        ? root.at("review_status").str : "unreviewed";
+                std::string rnote = (root.type == JsonVal::J_OBJ && root.has("review_note") && root.at("review_note").type == JsonVal::J_STR)
+                                        ? root.at("review_note").str : "";
+                std::string updated_json;
+                if (!audit.update_review(eid, rstat, rnote, restrict_uid, updated_json)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Audit log entry not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true,\"entry\":" + updated_json + "}");
+                return true;
+            }
+        }
 
         if (method == "GET" && path == "/api/events") {
             handle_sse_events(fd);
@@ -359,6 +708,7 @@ public:
             return true;
         }
         if (method == "PUT" && path == "/api/config") {
+            if (!require_admin()) return true;
             JsonParser jp{body, 0};
             JsonVal root = jp.parse();
             if (root.type != JsonVal::J_OBJ) {
@@ -382,6 +732,7 @@ public:
             return true;
         }
         if (method == "POST" && path == "/api/config/import-llama-swap") {
+            if (!require_admin()) return true;
             std::string yaml_txt = body;
             bool apply = false;
             bool merge = true;
@@ -591,16 +942,47 @@ public:
         }
 
         // Acquire upstream (auto-loads + smart eviction + coalescing)
+        auto auth_res = auth.authenticate_v1(headers_lower);
+        auto auth_st  = auth.get_settings();
+        AuditLogEntry audit_entry;
+        audit_entry.ts_ms        = now_epoch_ms();
+        audit_entry.user_id      = auth_res.identity.user_id;
+        audit_entry.username     = auth_res.identity.username.empty() ? "anonymous" : auth_res.identity.username;
+        audit_entry.token_id     = auth_res.identity.token_id;
+        audit_entry.token_name   = auth_res.identity.token_name;
+        audit_entry.token_prefix = auth_res.identity.token_prefix;
+        audit_entry.model        = resolved;
+        auto cip_it = headers_lower.find("x-helios-client-ip");
+        if (cip_it != headers_lower.end()) audit_entry.client_ip = cip_it->second;
+        extract_request_audit_fields(path, body, auth_st.log_max_body_chars, audit_entry);
+
         auto lease = orchestrator->acquire(resolved);
         if (!lease.ok) {
+            audit_entry.status = 503;
+            audit_entry.error_message = lease.error;
+            if (auth_st.log_prompts) audit.append(std::move(audit_entry));
             send_api_json(fd, 503, "{\"error\":{\"type\":\"model_load_failed\",\"message\":\"" + json_escape(lease.error) + "\"}}");
             return true;
         }
 
-        bool ok = http_proxy_stream(fd, lease.host, lease.port, method, path, headers_lower, fwd_body);
+        HttpResponseTap tap(size_t(auth_st.log_max_body_chars));
+        bool ok = http_proxy_stream(
+            fd, lease.host, lease.port, method, path, headers_lower, fwd_body,
+            5000, 600000,
+            [&](const char* data, size_t len) { tap.feed(data, len); });
         orchestrator->release(lease.model_id);
+
+        tap.apply_to(audit_entry);
         if (!ok) {
+            audit_entry.status = 502;
+            if (audit_entry.error_message.empty()) {
+                audit_entry.error_message = "Failed to proxy request to worker for '" + lease.model_id + "'";
+            }
             send_api_json(fd, 502, "{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}");
+        }
+        auth.record_usage(auth_res.identity, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+        if (auth_st.log_prompts) {
+            audit.append(std::move(audit_entry));
         }
         return true;
     }
@@ -697,21 +1079,38 @@ private:
         }
     }
 
-    static void send_api_json(int fd, int code, const std::string& body) {
+    static void send_api_json(int fd, int code, const std::string& body, const std::string& extra_headers = "") {
         const char* reason = (code == 200) ? "OK" : (code == 202) ? "Accepted" : (code == 400) ? "Bad Request" :
+                             (code == 401) ? "Unauthorized" : (code == 403) ? "Forbidden" :
                              (code == 404) ? "Not Found" : (code == 409) ? "Conflict" :
+                             (code == 429) ? "Too Many Requests" :
                              (code == 502) ? "Bad Gateway" : (code == 503) ? "Service Unavailable" : "Internal Server Error";
         std::ostringstream o;
         o << "HTTP/1.1 " << code << " " << reason << "\r\n"
           << "Content-Type: application/json\r\n"
           << "Access-Control-Allow-Origin: *\r\n"
-          << "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-          << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+          << "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
+          << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\n"
           << "Cache-Control: no-store\r\n"
+          << extra_headers
           << "Content-Length: " << body.size() << "\r\n"
           << "Connection: close\r\n\r\n"
           << body;
         OpenAIServer::send_str(fd, o.str());
+    }
+
+    static void send_download(int fd, const std::string& mime, const std::string& filename, const std::string& data) {
+        std::ostringstream o;
+        o << "HTTP/1.1 200 OK\r\n"
+          << "Content-Type: " << mime << "\r\n"
+          << "Content-Disposition: attachment; filename=\"" << filename << "\"\r\n"
+          << "Cache-Control: no-store\r\n"
+          << "Content-Length: " << data.size() << "\r\n"
+          << "Connection: close\r\n\r\n";
+        OpenAIServer::send_str(fd, o.str());
+        if (!data.empty()) {
+            send_all_raw(fd, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+        }
     }
 
     static std::string log_entry_to_json(const LogEntry& e) {

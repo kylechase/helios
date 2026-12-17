@@ -6620,6 +6620,14 @@ int main(int argc, char** argv) {
 
         halo::HeliosAdminController admin("hip");
         admin.ui_dir = ui_dir_path;
+        {
+            std::string auth_dir = std::getenv("HELIOS_DATA_DIR") ? std::string(std::getenv("HELIOS_DATA_DIR")) : "";
+            if (auth_dir.empty()) {
+                std::filesystem::path cp(hub_config_path);
+                auth_dir = cp.has_parent_path() ? cp.parent_path().string() : ".";
+            }
+            admin.init_auth_audit(auth_dir);
+        }
         admin.attach_orchestrator(&orch);
         admin.mirage_enabled_provider = [&]() { return hub_mirage.loaded; };
         admin.npu_health_fragment = [&]() -> std::string {
@@ -6653,6 +6661,14 @@ int main(int argc, char** argv) {
         srv.hub_proxy_handler = [&](int cfd, const std::string& m, const std::string& p,
                                     const std::map<std::string, std::string>& hdrs, const std::string& b) {
             return admin.maybe_proxy_v1(cfd, m, p, hdrs, b);
+        };
+        srv.v1_auth_gate = [&](int cfd, const std::string& m, const std::string& p,
+                               const std::map<std::string, std::string>& hdrs) {
+            return admin.check_v1_auth(cfd, m, p, hdrs);
+        };
+        srv.v1_local_audit = [&](const std::map<std::string, std::string>& hdrs,
+                                 const halo::OpenAIServer::LocalAuditRecord& rec) {
+            admin.record_local_v1_audit(hdrs, rec);
         };
         srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
                                    const std::map<std::string, std::string>& hdrs) {
@@ -6810,6 +6826,19 @@ int main(int argc, char** argv) {
             return npu_mgr.model_ids();
         };
         standalone_admin.local_logs.push("helios", "Standalone Helios (HIP) serving model='" + model_alias + "' ctx=" + std::to_string(max_ctx_len));
+        const bool is_hub_worker = (std::getenv("HELIOS_HUB_WORKER") != nullptr);
+        if (!is_hub_worker) {
+            std::string auth_dir = std::getenv("HELIOS_DATA_DIR") ? std::string(std::getenv("HELIOS_DATA_DIR")) : "./.helios";
+            standalone_admin.init_auth_audit(auth_dir);
+            srv.v1_auth_gate = [&](int cfd, const std::string& m, const std::string& p,
+                                   const std::map<std::string, std::string>& hdrs) {
+                return standalone_admin.check_v1_auth(cfd, m, p, hdrs);
+            };
+            srv.v1_local_audit = [&](const std::map<std::string, std::string>& hdrs,
+                                     const halo::OpenAIServer::LocalAuditRecord& rec) {
+                standalone_admin.record_local_v1_audit(hdrs, rec);
+            };
+        }
         srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
                                      const std::map<std::string, std::string>& hdrs, const std::string& b) {
             return standalone_admin.handle_admin_http(cfd, m, p, q, hdrs, b);

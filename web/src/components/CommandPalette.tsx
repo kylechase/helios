@@ -6,6 +6,7 @@ import {
   Play,
   Power,
   Search,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Terminal,
@@ -71,6 +72,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'nav-models', group: 'Navigate', label: 'Models', hint: 'Fleet & memory budget', icon: Layers, run: () => onNavigate('models') },
       { id: 'nav-chat', group: 'Navigate', label: 'Chat', hint: 'Streaming & reasoning', icon: MessageSquare, run: () => onNavigate('playground') },
       { id: 'nav-studio', group: 'Navigate', label: 'Studio', hint: 'Images, audio, vision & rank', icon: Sparkles, run: () => onNavigate('studio') },
+      { id: 'nav-access', group: 'Navigate', label: 'Access & Review', hint: 'Users, API tokens & prompt logs', icon: ShieldCheck, run: () => onNavigate('access') },
       { id: 'nav-reg', group: 'Navigate', label: 'Registry', hint: 'Profiles, scanner & YAML', icon: Sliders, run: () => onNavigate('registry') },
       { id: 'nav-diag', group: 'Navigate', label: 'Diagnostics', hint: 'Telemetry & console logs', icon: Terminal, run: () => onNavigate('diagnostics') },
     ];

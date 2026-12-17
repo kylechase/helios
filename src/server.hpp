@@ -996,6 +996,28 @@ struct OpenAIServer {
                        const std::map<std::string, std::string>&)> ui_asset_handler;
     std::function<std::vector<std::string>()> hub_models_provider;
 
+    // Optional Auth & Prompt Audit hooks (applied to /v1/* inference requests in both Hub and standalone mode)
+    // v1_auth_gate returns true if the request was rejected (HTTP 401/403/429 already written to fd).
+    std::function<bool(int, const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&)> v1_auth_gate;
+    struct LocalAuditRecord {
+        std::string endpoint;
+        std::string model;
+        int         status = 200;
+        bool        stream = false;
+        std::string req_body;
+        std::string resp_content;
+        std::string resp_reasoning;
+        std::string error_message;
+        int64_t     prompt_tokens = 0;
+        int64_t     completion_tokens = 0;
+        int64_t     cached_tokens = 0;
+        double      duration_ms = 0.0;
+        double      tg_tps = 0.0;
+        double      pp_tps = 0.0;
+    };
+    std::function<void(const std::map<std::string, std::string>&, const LocalAuditRecord&)> v1_local_audit;
+
     static std::string read_proc_mem_json() {
         long long vm_rss_kb = 0, rss_anon_kb = 0, rss_file_kb = 0, rss_shmem_kb = 0;
         if (FILE* f = std::fopen("/proc/self/status", "r")) {
@@ -1474,12 +1496,38 @@ struct OpenAIServer {
             }
         }
 
+        // Attach client IP (X-Forwarded-For first hop or peer socket IP) for audit attribution
+        {
+            std::string cip;
+            auto xff = headers_lower.find("x-forwarded-for");
+            if (xff != headers_lower.end() && !xff->second.empty()) {
+                size_t comma = xff->second.find(',');
+                cip = (comma == std::string::npos) ? xff->second : xff->second.substr(0, comma);
+                while (!cip.empty() && cip.front() == ' ') cip.erase(cip.begin());
+                while (!cip.empty() && cip.back() == ' ') cip.pop_back();
+            }
+            if (cip.empty()) {
+                sockaddr_storage ss{};
+                socklen_t slen = sizeof(ss);
+                if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0) {
+                    char ipbuf[INET6_ADDRSTRLEN] = {};
+                    if (ss.ss_family == AF_INET) {
+                        ::inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(&ss)->sin_addr, ipbuf, sizeof(ipbuf));
+                    } else if (ss.ss_family == AF_INET6) {
+                        ::inet_ntop(AF_INET6, &reinterpret_cast<sockaddr_in6*>(&ss)->sin6_addr, ipbuf, sizeof(ipbuf));
+                    }
+                    cip = ipbuf;
+                }
+            }
+            if (!cip.empty()) headers_lower["x-helios-client-ip"] = cip;
+        }
+
         if (method == "OPTIONS") {
             std::string pre =
                 "HTTP/1.1 204 No Content\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\n"
                 "Access-Control-Max-Age: 86400\r\n"
                 "Connection: close\r\n\r\n";
             send_str(fd, pre);
@@ -1571,6 +1619,24 @@ struct OpenAIServer {
             ::close(fd);
             return;
         }
+        // Enforce user/token authentication and quotas on all /v1/* inference POST requests
+        if (v1_auth_gate && method == "POST" &&
+            (path == "/v1/chat/completions" || path == "/chat/completions" ||
+             path == "/v1/completions" || path == "/completions" ||
+             path == "/v1/responses" || path == "/responses" ||
+             path == "/v1/embeddings" || path == "/embeddings" ||
+             path == "/v1/rerank" || path == "/rerank" ||
+             path == "/v1/systemone" || path == "/systemone" ||
+             path == "/v1/images/generations" || path == "/images/generations" ||
+             path == "/v1/audio/speech" || path == "/audio/speech" ||
+             path == "/v1/audio/transcriptions" || path == "/audio/transcriptions" ||
+             path == "/v1/vision/infer" || path == "/vision/infer" ||
+             path == "/v1/vision/infer_batch" || path == "/vision/infer_batch")) {
+            if (v1_auth_gate(fd, method, path, headers_lower)) {
+                ::close(fd);
+                return;
+            }
+        }
         // In Hub mode, route managed model requests via ModelOrchestrator before local NPU/engine dispatch
         if (hub_proxy_handler && hub_proxy_handler(fd, method, path, headers_lower, body)) {
             ::close(fd);
@@ -1579,11 +1645,26 @@ struct OpenAIServer {
         // --- Native GPU Cactus Mirage 51.3M Vision Detection / Masks / OCR Endpoints ---
         if (method == "POST" && (path == "/v1/vision/infer" || path == "/vision/infer" ||
                                  path == "/v1/vision/infer_batch" || path == "/vision/infer_batch")) {
+            auto t0 = std::chrono::steady_clock::now();
+            int st_code = 503;
+            std::string resp_preview;
             if (mirage_vision_handler) {
                 auto r = mirage_vision_handler(path, headers_lower, body);
+                st_code = r.status;
+                resp_preview = r.body;
                 send_response(fd, r.status, r.content_type, r.body);
             } else {
                 send_json(fd, 503, "{\"error\":{\"type\":\"mirage_disabled\",\"message\":\"Mirage vision detector not enabled. Start helios with --mirage-weights or HELIOS_MIRAGE_WEIGHTS.\"}}");
+            }
+            if (v1_local_audit) {
+                LocalAuditRecord rec;
+                rec.endpoint = path;
+                rec.model = "cactus-mirage-51m";
+                rec.status = st_code;
+                rec.req_body = body;
+                rec.resp_content = resp_preview;
+                rec.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                v1_local_audit(headers_lower, rec);
             }
             ::close(fd);
             return;
@@ -1596,8 +1677,18 @@ struct OpenAIServer {
                                   path == "/v1/audio/transcriptions" || path == "/audio/transcriptions" ||
                                   path == "/v1/audio/speech" || path == "/audio/speech" ||
                                   path == "/v1/images/generations" || path == "/images/generations"))) {
+            auto t0 = std::chrono::steady_clock::now();
             auto r = route_npu(method, path, body);
             send_response(fd, r.status, r.content_type, r.body);
+            if (method == "POST" && v1_local_audit) {
+                LocalAuditRecord rec;
+                rec.endpoint = path;
+                rec.status = r.status;
+                rec.req_body = body;
+                rec.resp_content = (r.content_type.find("json") != std::string::npos) ? r.body : ("[" + r.content_type + " " + std::to_string(r.body.size()) + " bytes]");
+                rec.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                v1_local_audit(headers_lower, rec);
+            }
             ::close(fd);
             return;
         }
@@ -1928,6 +2019,24 @@ struct OpenAIServer {
                         << "data: [DONE]\n\n";
                     send_str(fd, fin.str());
                 }
+                if (v1_local_audit) {
+                    int eval_n = std::max(0, st.prompt_n - st.cached_n);
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = true;
+                    rec.req_body = body;
+                    rec.resp_content = st.content;
+                    rec.resp_reasoning = st.reasoning;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.pp_tps = st.prompt_ms > 0 ? (eval_n * 1000.0 / st.prompt_ms) : 0.0;
+                    rec.tg_tps = st.pred_ms > 0 ? (st.pred_n * 1000.0 / st.pred_ms) : 0.0;
+                    v1_local_audit(headers_lower, rec);
+                }
             } else {
                 GenStats st = handler(gr, nullptr);
                 if (st.cancelled || cancelled_flag->load(std::memory_order_relaxed)) {
@@ -1979,6 +2088,23 @@ struct OpenAIServer {
                      << ",\"draft_n\":" << st.draft_n
                      << ",\"draft_n_accepted\":" << st.draft_accepted << "}}";
                 send_json(fd, 200, resp.str());
+                if (v1_local_audit) {
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = false;
+                    rec.req_body = body;
+                    rec.resp_content = st.content;
+                    rec.resp_reasoning = st.reasoning;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.pp_tps = pp_tps;
+                    rec.tg_tps = tg_tps;
+                    v1_local_audit(headers_lower, rec);
+                }
             }
             ::close(fd);
             return;
@@ -2086,6 +2212,21 @@ struct OpenAIServer {
                         << "data: [DONE]\n\n";
                     send_str(fd, fin.str());
                 }
+                if (v1_local_audit) {
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = true;
+                    rec.req_body = body;
+                    rec.resp_content = st.content;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.tg_tps = st.pred_ms > 0 ? (st.pred_n * 1000.0 / st.pred_ms) : 0.0;
+                    v1_local_audit(headers_lower, rec);
+                }
             } else {
                 GenStats st = handler(gr, nullptr);
                 if (st.cancelled || cancelled_flag->load(std::memory_order_relaxed)) { ::close(fd); return; }
@@ -2099,6 +2240,21 @@ struct OpenAIServer {
                      << st.prompt_n << ",\"completion_tokens\":" << st.pred_n
                      << ",\"total_tokens\":" << (st.prompt_n + st.pred_n) << "}}";
                 send_json(fd, 200, resp.str());
+                if (v1_local_audit) {
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = false;
+                    rec.req_body = body;
+                    rec.resp_content = out_txt;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.tg_tps = st.pred_ms > 0 ? (st.pred_n * 1000.0 / st.pred_ms) : 0.0;
+                    v1_local_audit(headers_lower, rec);
+                }
             }
             ::close(fd);
             return;
@@ -2322,6 +2478,22 @@ struct OpenAIServer {
                                     + "}\n\n";
                     send_str(fd, fin);
                 }
+                if (v1_local_audit) {
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = true;
+                    rec.req_body = body;
+                    rec.resp_content = st.content;
+                    rec.resp_reasoning = st.reasoning;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.tg_tps = st.pred_ms > 0 ? (st.pred_n * 1000.0 / st.pred_ms) : 0.0;
+                    v1_local_audit(headers_lower, rec);
+                }
             } else {
                 GenStats st = handler(gr, nullptr);
                 if (st.cancelled || cancelled_flag->load(std::memory_order_relaxed)) { ::close(fd); return; }
@@ -2332,6 +2504,22 @@ struct OpenAIServer {
                     if (!calls.empty()) st.content = std::move(cleaned);
                 }
                 send_json(fd, 200, build_response_json(st, calls, st.finish_reason == "length" ? "incomplete" : "completed"));
+                if (v1_local_audit) {
+                    LocalAuditRecord rec;
+                    rec.endpoint = path;
+                    rec.model = gr.model;
+                    rec.status = 200;
+                    rec.stream = false;
+                    rec.req_body = body;
+                    rec.resp_content = st.content;
+                    rec.resp_reasoning = st.reasoning;
+                    rec.prompt_tokens = st.prompt_n;
+                    rec.completion_tokens = st.pred_n;
+                    rec.cached_tokens = st.cached_n;
+                    rec.duration_ms = st.prompt_ms + st.pred_ms;
+                    rec.tg_tps = st.pred_ms > 0 ? (st.pred_n * 1000.0 / st.pred_ms) : 0.0;
+                    v1_local_audit(headers_lower, rec);
+                }
             }
             ::close(fd);
             return;

@@ -2,15 +2,18 @@ import React, { useEffect, useState } from 'react';
 import {
   Cpu,
   Layers,
+  LogIn,
+  LogOut,
   MessageSquare,
   Moon,
   Search,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { ManagedModel, SystemTelemetry, WorkspaceTab } from '../types/helios';
+import type { AuthStatus, ManagedModel, SystemTelemetry, WorkspaceTab } from '../types/helios';
 
 interface AppShellProps {
   activeTab: WorkspaceTab;
@@ -19,6 +22,9 @@ interface AppShellProps {
   connected: boolean;
   system: SystemTelemetry | null;
   models: ManagedModel[];
+  authStatus?: AuthStatus | null;
+  onRequestLogin?: () => void;
+  onLogout?: () => void;
   children: React.ReactNode;
 }
 
@@ -26,6 +32,7 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; shortLabel: string; icon: Re
   { id: 'models', label: 'Models', shortLabel: 'Models', icon: Layers },
   { id: 'playground', label: 'Chat', shortLabel: 'Chat', icon: MessageSquare },
   { id: 'studio', label: 'Studio', shortLabel: 'Studio', icon: Sparkles },
+  { id: 'access', label: 'Access & Logs', shortLabel: 'Access', icon: ShieldCheck },
   { id: 'registry', label: 'Registry', shortLabel: 'Config', icon: Sliders },
   { id: 'diagnostics', label: 'Diagnostics', shortLabel: 'Logs', icon: Terminal },
 ];
@@ -37,6 +44,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   connected,
   system,
   models,
+  authStatus,
+  onRequestLogin,
+  onLogout,
   children,
 }) => {
   const [lightMode, setLightMode] = useState<boolean>(() => {
@@ -213,6 +223,37 @@ export const AppShell: React.FC<AppShellProps> = ({
           className="border-t p-3.5 space-y-2.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
+          {authStatus?.authenticated && authStatus.user ? (
+            <div
+              className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[12px]"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="min-w-0">
+                <div className="truncate font-medium">{authStatus.user.display_name || authStatus.user.username}</div>
+                <div className="font-mono text-[10.5px] uppercase" style={{ color: 'var(--accent-text)' }}>
+                  {authStatus.user.role}
+                </div>
+              </div>
+              {onLogout && (
+                <button
+                  onClick={onLogout}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="h-btn h-btn-ghost p-1"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          ) : authStatus?.has_admin_with_password && onRequestLogin ? (
+            <button
+              onClick={onRequestLogin}
+              className="h-btn h-btn-secondary w-full justify-center py-1.5 text-[12px]"
+            >
+              <LogIn className="h-3.5 w-3.5" /> Sign In
+            </button>
+          ) : null}
+
           <div className="flex items-center justify-between text-[12px]">
             <span className="flex items-center gap-1.5" style={{ color: 'var(--ink-secondary)' }}>
               <span

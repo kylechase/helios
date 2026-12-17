@@ -1,10 +1,82 @@
-import type { DiscoveredBundle, HubConfig, LogEntry, ManagedModel, SystemTelemetry } from '../types/helios';
+import type {
+  ApiTokenRecord,
+  AuditLogEntryDetail,
+  AuditLogsResponse,
+  AuthStatus,
+  DiscoveredBundle,
+  HubConfig,
+  LogEntry,
+  ManagedModel,
+  ReviewStatus,
+  SystemTelemetry,
+  UserQuota,
+  UserRecord,
+} from '../types/helios';
+
+const SESSION_KEY = 'helios_session_token';
+const ACTIVE_API_KEY = 'helios_active_api_token';
+
+export function getStoredSessionToken(): string {
+  try {
+    return localStorage.getItem(SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredSessionToken(tok: string): void {
+  try {
+    if (tok) localStorage.setItem(SESSION_KEY, tok);
+    else localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getActiveApiToken(): string {
+  try {
+    return localStorage.getItem(ACTIVE_API_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setActiveApiToken(tok: string): void {
+  try {
+    if (tok) localStorage.setItem(ACTIVE_API_KEY, tok);
+    else localStorage.removeItem(ACTIVE_API_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Auth headers for /v1/* inference calls (prefers explicit user API token if
+ * configured in Access settings, otherwise falls back to signed-in UI session).
+ */
+export function getInferenceAuthHeaders(): Record<string, string> {
+  const apiTok = getActiveApiToken();
+  if (apiTok) return { Authorization: `Bearer ${apiTok}` };
+  const sess = getStoredSessionToken();
+  if (sess) return { Authorization: `Bearer ${sess}` };
+  return {};
+}
+
+function getAdminAuthHeaders(): Record<string, string> {
+  const sess = getStoredSessionToken();
+  if (sess) return { Authorization: `Bearer ${sess}` };
+  return {};
+}
 
 async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const isV1 = url.startsWith('/v1/');
+  const authHeaders = isV1 ? getInferenceAuthHeaders() : getAdminAuthHeaders();
   const res = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...authHeaders,
       ...(init?.headers ?? {}),
     },
   });
@@ -104,7 +176,8 @@ export const heliosApi = {
   textToSpeech: async (payload: { model: string; input: string; voice: string; response_format?: string }) => {
     const res = await fetch('/v1/audio/speech', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', ...getInferenceAuthHeaders() },
       body: JSON.stringify({ response_format: 'wav', ...payload }),
     });
     if (!res.ok) throw new Error(await res.text());
@@ -115,7 +188,12 @@ export const heliosApi = {
     fd.append('file', file, file instanceof File ? file.name : 'recording.wav');
     fd.append('model', model);
     if (language) fd.append('language', language);
-    const res = await fetch('/v1/audio/transcriptions', { method: 'POST', body: fd });
+    const res = await fetch('/v1/audio/transcriptions', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: getInferenceAuthHeaders(),
+      body: fd,
+    });
     const txt = await res.text();
     if (!res.ok) throw new Error(txt);
     return JSON.parse(txt) as { text: string; language?: string; duration?: number };
@@ -125,4 +203,132 @@ export const heliosApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // ---- Auth, Users, Per-User API Tokens & Prompt Audit Review ----
+  getAuthStatus: () => jsonReq<AuthStatus>('/api/auth/status'),
+  login: async (username: string, password: string) => {
+    const res = await jsonReq<{ ok: boolean; token: string; status: AuthStatus }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    if (res.token) setStoredSessionToken(res.token);
+    return res;
+  },
+  logout: async () => {
+    try {
+      await jsonReq<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: '{}' });
+    } finally {
+      setStoredSessionToken('');
+    }
+  },
+  updateAuthSettings: (payload: {
+    require_api_auth?: boolean;
+    require_ui_auth?: boolean;
+    log_prompts?: boolean;
+    log_max_entries?: number;
+    log_max_body_chars?: number;
+  }) =>
+    jsonReq<{ ok: boolean; status: AuthStatus }>('/api/auth/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getUsers: () => jsonReq<{ users: UserRecord[] }>('/api/users'),
+  createUser: (payload: {
+    username: string;
+    display_name?: string;
+    role?: 'admin' | 'user';
+    password?: string;
+    notes?: string;
+    quota?: Partial<UserQuota>;
+  }) =>
+    jsonReq<{ ok: boolean; user: UserRecord }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (
+    userId: string,
+    payload: {
+      display_name?: string;
+      role?: 'admin' | 'user';
+      enabled?: boolean;
+      password?: string;
+      notes?: string;
+      quota?: Partial<UserQuota>;
+    }
+  ) =>
+    jsonReq<{ ok: boolean; user: UserRecord }>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (userId: string) =>
+    jsonReq<{ ok: boolean }>(`/api/users/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  resetUserUsage: (userId: string) =>
+    jsonReq<{ ok: boolean }>(`/api/users/${encodeURIComponent(userId)}/reset-usage`, {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  createUserToken: (userId: string, payload: { name: string; expires_in_days?: number }) =>
+    jsonReq<{ ok: boolean; plaintext_token: string; token: ApiTokenRecord }>(
+      `/api/users/${encodeURIComponent(userId)}/tokens`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  toggleUserToken: (userId: string, tokenId: string, enabled?: boolean) =>
+    jsonReq<{ ok: boolean; token: ApiTokenRecord }>(
+      `/api/users/${encodeURIComponent(userId)}/tokens/${encodeURIComponent(tokenId)}/toggle`,
+      { method: 'POST', body: JSON.stringify(enabled === undefined ? {} : { enabled }) }
+    ),
+  deleteUserToken: (userId: string, tokenId: string) =>
+    jsonReq<{ ok: boolean }>(
+      `/api/users/${encodeURIComponent(userId)}/tokens/${encodeURIComponent(tokenId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getAuditLogs: (params: {
+    user_id?: string;
+    token_id?: string;
+    model?: string;
+    review_status?: string;
+    status?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const q = new URLSearchParams();
+    if (params.user_id) q.set('user_id', params.user_id);
+    if (params.token_id) q.set('token_id', params.token_id);
+    if (params.model) q.set('model', params.model);
+    if (params.review_status && params.review_status !== 'all') q.set('review_status', params.review_status);
+    if (params.status && params.status !== 'all') q.set('status', params.status);
+    if (params.q) q.set('q', params.q);
+    if (params.limit) q.set('limit', String(params.limit));
+    if (params.offset) q.set('offset', String(params.offset));
+    return jsonReq<AuditLogsResponse>(`/api/audit/logs?${q.toString()}`);
+  },
+  getAuditLogDetail: (id: number) => jsonReq<AuditLogEntryDetail>(`/api/audit/logs/${id}`),
+  reviewAuditLog: (id: number, review_status: ReviewStatus, review_note: string) =>
+    jsonReq<{ ok: boolean; entry: AuditLogEntryDetail }>(`/api/audit/logs/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ review_status, review_note }),
+    }),
+  deleteAuditLog: (id: number) => jsonReq<{ ok: boolean }>(`/api/audit/logs/${id}`, { method: 'DELETE' }),
+  clearAuditLogs: () => jsonReq<{ ok: boolean; cleared: number }>('/api/audit/logs/clear', { method: 'POST', body: '{}' }),
+  exportAuditLogs: async (
+    format: 'json' | 'csv',
+    params: { user_id?: string; model?: string; review_status?: string; status?: string; q?: string }
+  ) => {
+    const q = new URLSearchParams({ format });
+    if (params.user_id) q.set('user_id', params.user_id);
+    if (params.model) q.set('model', params.model);
+    if (params.review_status && params.review_status !== 'all') q.set('review_status', params.review_status);
+    if (params.status && params.status !== 'all') q.set('status', params.status);
+    if (params.q) q.set('q', params.q);
+    const res = await fetch(`/api/audit/logs/export?${q.toString()}`, {
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return await res.blob();
+  },
 };

@@ -181,4 +181,124 @@ export interface DiscoveredBundle {
   profile: ModelProfile;
 }
 
-export type WorkspaceTab = 'models' | 'playground' | 'studio' | 'registry' | 'diagnostics';
+export type WorkspaceTab = 'models' | 'playground' | 'studio' | 'access' | 'registry' | 'diagnostics';
+
+export interface AuthUserSummary {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'user' | string;
+  auth_method: 'session' | 'api_token' | string;
+}
+
+export interface AuthStatus {
+  require_api_auth: boolean;
+  require_ui_auth: boolean;
+  log_prompts: boolean;
+  log_max_entries: number;
+  log_max_body_chars: number;
+  has_admin_with_password: boolean;
+  user_count: number;
+  authenticated: boolean;
+  user: AuthUserSummary | null;
+}
+
+export interface UserQuota {
+  daily_token_limit: number;
+  monthly_token_limit: number;
+  total_token_limit: number;
+}
+
+export interface UserUsage {
+  total_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  daily_tokens: number;
+  monthly_tokens: number;
+  last_used_ms: number;
+}
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  prefix: string;
+  enabled: boolean;
+  expires_at_ms: number;
+  created_at_ms: number;
+  last_used_ms: number;
+  total_requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'user' | string;
+  enabled: boolean;
+  has_password: boolean;
+  notes: string;
+  created_at_ms: number;
+  quota: UserQuota;
+  usage: UserUsage;
+  tokens: ApiTokenRecord[];
+}
+
+export type ReviewStatus = 'unreviewed' | 'approved' | 'flagged';
+
+export interface AuditLogEntrySummary {
+  id: number;
+  ts_ms: number;
+  user_id: string;
+  username: string;
+  token_id: string;
+  token_name: string;
+  token_prefix: string;
+  endpoint: string;
+  model: string;
+  client_ip: string;
+  stream: boolean;
+  status: number;
+  duration_ms: number;
+  ttft_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  tg_tps: number;
+  pp_tps: number;
+  prompt_preview: string;
+  response_preview: string;
+  error_message: string;
+  review_status: ReviewStatus;
+  review_note: string;
+  reviewed_at_ms: number;
+}
+
+export interface AuditLogEntryDetail extends AuditLogEntrySummary {
+  request_messages: { role: string; content: string }[];
+  request_params: Record<string, unknown>;
+  response_content: string;
+  response_reasoning: string;
+}
+
+export interface AuditLogsResponse {
+  total: number;
+  offset: number;
+  limit: number;
+  summary: {
+    total_requests: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    avg_tg_tps: number;
+    flagged_count: number;
+    approved_count: number;
+    error_count: number;
+  };
+  models: string[];
+  entries: AuditLogEntrySummary[];
+}

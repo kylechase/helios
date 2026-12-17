@@ -22,7 +22,7 @@ export interface HeliosLiveState {
   clearLogsLocal: () => void;
 }
 
-export function useHeliosEvents(): HeliosLiveState {
+export function useHeliosEvents(enabled = true): HeliosLiveState {
   const [connected, setConnected] = useState(false);
   const [system, setSystem] = useState<SystemTelemetry | null>(null);
   const [models, setModels] = useState<ManagedModel[]>([]);
@@ -42,6 +42,10 @@ export function useHeliosEvents(): HeliosLiveState {
   };
 
   useEffect(() => {
+    if (!enabled) {
+      setConnected(false);
+      return;
+    }
     let alive = true;
     let retryTimer: number | null = null;
     let backoffMs = 800;
@@ -136,7 +140,7 @@ export function useHeliosEvents(): HeliosLiveState {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       esRef.current?.close();
     };
-  }, []);
+  }, [enabled]);
 
   return {
     connected,

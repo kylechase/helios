@@ -485,6 +485,7 @@ public:
                     "HELIOS_LORA", "HALO_LORA"
                 };
                 for (const char* v : scrub_vars) ::unsetenv(v);
+                ::setenv("HELIOS_HUB_WORKER", "1", 1);
             }
             for (const auto& kv : prof.env) {
                 ::setenv(kv.first.c_str(), kv.second.c_str(), 1);

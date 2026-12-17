@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -186,6 +187,7 @@ inline SimpleHttpResp http_request_simple(const std::string& method,
 }
 
 // Zero-buffering HTTP/1.1 streaming reverse proxy (supports SSE, chunked transfer, and instant client disconnect abort).
+// Optional `on_upstream_chunk` taps raw upstream response bytes without adding buffering latency.
 inline bool http_proxy_stream(int client_fd,
                               const std::string& upstream_host,
                               int upstream_port,
@@ -194,7 +196,8 @@ inline bool http_proxy_stream(int client_fd,
                               const std::map<std::string, std::string>& req_headers,
                               const std::string& req_body,
                               int connect_timeout_ms = 5000,
-                              int idle_timeout_ms = 600000) {
+                              int idle_timeout_ms = 600000,
+                              std::function<void(const char*, size_t)> on_upstream_chunk = nullptr) {
     int ufd = tcp_connect_timeout(upstream_host, upstream_port, connect_timeout_ms);
     if (ufd < 0) return false;
 
@@ -205,7 +208,13 @@ inline bool http_proxy_stream(int client_fd,
     for (const auto& kv : req_headers) {
         std::string lk = kv.first;
         for (char& c : lk) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding") continue;
+        if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" ||
+            lk == "cookie" || lk == "x-helios-client-ip") continue;
+        if (lk == "authorization") {
+            // Never forward Helios-issued user API tokens or UI session tokens to upstream workers
+            if (kv.second.find("hls_") != std::string::npos || kv.second.find("hlss_") != std::string::npos) continue;
+        }
+        if (lk == "x-api-key" && (kv.second.rfind("hls_", 0) == 0 || kv.second.rfind("hlss_", 0) == 0)) continue;
         req << kv.first << ": " << kv.second << "\r\n";
     }
     if (!req_body.empty() || method == "POST" || method == "PUT" || method == "PATCH") {
@@ -248,6 +257,7 @@ inline bool http_proxy_stream(int client_fd,
             }
             if (n == 0) break;
             if (!tcp_send_all(client_fd, buf, size_t(n))) break;
+            if (on_upstream_chunk) on_upstream_chunk(buf, size_t(n));
             any_sent = true;
         }
     }

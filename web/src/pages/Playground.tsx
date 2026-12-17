@@ -31,7 +31,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { heliosApi } from '../lib/api';
+import { getInferenceAuthHeaders, heliosApi } from '../lib/api';
 import {
   type ChatAttachment,
   type ChatMessageItem,
@@ -395,7 +395,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     try {
       const res = await fetch('/v1/chat/completions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...getInferenceAuthHeaders() },
         body: JSON.stringify(body),
         signal: ac.signal,
       });

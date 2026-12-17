@@ -2670,6 +2670,170 @@ static int run_mock_http_worker(int port) {
     return 0;
 }
 
+static void test_auth_users_tokens_and_audit_review() {
+    // 1. SHA-256 NIST test vectors + password hashing
+    assert(halo::sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert(halo::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    std::string ph = halo::hash_password("helios-secret-123");
+    assert(ph.rfind("s256$", 0) == 0);
+    assert(halo::verify_password("helios-secret-123", ph));
+    assert(!halo::verify_password("wrong-password", ph));
+
+    // 2. AuthStore: users, multiple API tokens per user, progressive vs strict auth, quotas, persistence
+    std::string dir = "/tmp/helios_test_auth_" + std::to_string(::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        halo::AuthStore store;
+        assert(store.init(dir + "/users.json"));
+
+        // Progressive default: anonymous allowed when require_api_auth=false
+        auto anon_chk = store.authenticate_v1({});
+        assert(anon_chk.allowed && anon_chk.identity.username == "anonymous");
+
+        // Cannot enable require_ui_auth without an admin user with password
+        {
+            halo::JsonParser jp{"{\"require_ui_auth\":true}", 0};
+            std::string err;
+            assert(!store.update_settings(jp.parse(), err));
+        }
+
+        // Create admin user with password + daily quota
+        halo::UserRecord admin_u;
+        {
+            std::string ujson = "{\"username\":\"kyle\",\"display_name\":\"Kyle\",\"role\":\"admin\",\"password\":\"adminpass\",\"quota\":{\"daily_token_limit\":1000}}";
+            halo::JsonParser jp{ujson, 0};
+            std::string err;
+            assert(store.create_user(jp.parse(), admin_u, err));
+            assert(admin_u.role == "admin" && !admin_u.id.empty());
+        }
+
+        // Login succeeds and resolves session cookie
+        std::string sess_tok, login_err;
+        halo::AuthIdentity logged;
+        assert(store.login("kyle", "adminpass", sess_tok, logged, login_err));
+        assert(logged.authenticated && logged.is_admin && sess_tok.rfind("hlss_", 0) == 0);
+        auto sid = store.resolve_request_identity({{"cookie", "helios_session=" + sess_tok}});
+        assert(sid.authenticated && sid.user_id == admin_u.id);
+
+        // Create two API tokens for user
+        halo::ApiTokenRecord tok1, tok2;
+        std::string plain1, plain2, terr;
+        {
+            halo::JsonParser jp{"{\"name\":\"Cursor\"}", 0};
+            assert(store.create_token(admin_u.id, jp.parse(), tok1, plain1, terr));
+            assert(plain1.rfind("hls_", 0) == 0);
+        }
+        {
+            halo::JsonParser jp{"{\"name\":\"CLI\"}", 0};
+            assert(store.create_token(admin_u.id, jp.parse(), tok2, plain2, terr));
+            assert(plain2 != plain1);
+        }
+
+        // Valid token authenticates & attributes
+        auto chk1 = store.authenticate_v1({{"authorization", "Bearer " + plain1}});
+        assert(chk1.allowed && chk1.identity.authenticated && chk1.identity.user_id == admin_u.id && chk1.identity.token_id == tok1.id);
+
+        // Unknown hls_ token is rejected even in progressive mode
+        auto chk_bad = store.authenticate_v1({{"authorization", "Bearer hls_000000000000000000000000000000000000000000000000"}});
+        assert(!chk_bad.allowed && chk_bad.http_status == 401);
+
+        // Non-hls placeholder token stays anonymous when require_api_auth=false
+        auto chk_dummy = store.authenticate_v1({{"authorization", "Bearer sk-local-dummy"}});
+        assert(chk_dummy.allowed && !chk_dummy.identity.authenticated);
+
+        // Enable strict API auth + UI auth -> missing or dummy token returns 401
+        {
+            halo::JsonParser jp{"{\"require_api_auth\":true,\"require_ui_auth\":true}", 0};
+            std::string err;
+            assert(store.update_settings(jp.parse(), err));
+        }
+        assert(!store.authenticate_v1({}).allowed);
+        assert(!store.authenticate_v1({{"authorization", "Bearer sk-local-dummy"}}).allowed);
+
+        // Revoke tok2 -> 401
+        halo::ApiTokenRecord toggled;
+        assert(store.toggle_token(admin_u.id, tok2.id, true, false, toggled, terr));
+        assert(!toggled.enabled);
+        auto chk2 = store.authenticate_v1({{"authorization", "Bearer " + plain2}});
+        assert(!chk2.allowed && chk2.http_status == 401);
+
+        // Record token usage up to daily quota -> 429 on next check
+        store.record_usage(chk1.identity, 600, 450);
+        auto chk_quota = store.authenticate_v1({{"authorization", "Bearer " + plain1}});
+        assert(!chk_quota.allowed && chk_quota.http_status == 429);
+
+        // Persistence roundtrip reload
+        halo::AuthStore reloaded;
+        assert(reloaded.init(dir + "/users.json"));
+        assert(reloaded.get_settings().require_api_auth == true);
+        assert(reloaded.get_settings().require_ui_auth == true);
+        auto rchk = reloaded.authenticate_v1({{"authorization", "Bearer " + plain1}});
+        assert(!rchk.allowed && rchk.http_status == 429);
+    }
+
+    // 3. AuditLogStore + HttpResponseTap (chunked SSE + JSON + review + export)
+    {
+        halo::AuditLogStore logs;
+        assert(logs.init(dir + "/audit_logs.jsonl", 500));
+
+        halo::HttpResponseTap tap(65536);
+        std::string chunk1 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Thinking...\"}}]}\n\n";
+        std::string chunk2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"
+                             "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":12,\"total_tokens\":54},\"timings\":{\"predicted_per_second\":88.5}}\n\n"
+                             "data: [DONE]\n\n";
+        auto make_chunk = [](const std::string& s) {
+            std::ostringstream o;
+            o << std::hex << s.size() << "\r\n" << s << "\r\n";
+            return o.str();
+        };
+        std::string raw_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                              + make_chunk(chunk1) + make_chunk(chunk2) + "0\r\n\r\n";
+        tap.feed(raw_sse.data(), raw_sse.size());
+
+        halo::AuditLogEntry e;
+        e.user_id = "usr_1";
+        e.username = "kyle";
+        e.token_id = "tok_1";
+        e.token_name = "Cursor";
+        e.token_prefix = "hls_1234...abcd";
+        e.model = "qwen3.8-flash-next";
+        e.stream = true;
+        std::string req_body = "{\"model\":\"qwen3.8-flash-next\",\"temperature\":0.7,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}";
+        halo::extract_request_audit_fields("/v1/chat/completions", req_body, 65536, e);
+        tap.apply_to(e);
+
+        assert(e.status == 200);
+        assert(e.response_content == "Hello world!");
+        assert(e.response_reasoning == "Thinking...");
+        assert(e.prompt_tokens == 42 && e.completion_tokens == 12 && e.total_tokens == 54);
+        assert(std::fabs(e.tg_tps - 88.5) < 1e-6);
+
+        uint64_t id = logs.append(e);
+        assert(id == 1);
+
+        // Update review status & note, then verify persistence across reload
+        std::string updated_json;
+        assert(logs.update_review(id, "flagged", "Check reasoning verbosity", "", updated_json));
+        assert(updated_json.find("\"review_status\":\"flagged\"") != std::string::npos);
+
+        halo::AuditLogStore logs2;
+        assert(logs2.init(dir + "/audit_logs.jsonl", 500));
+        halo::AuditFilter f;
+        f.review_status = "flagged";
+        f.query = "hello";
+        std::string qj = logs2.query_json(f);
+        assert(qj.find("\"total\":1") != std::string::npos);
+        assert(qj.find("\"flagged_count\":1") != std::string::npos);
+
+        std::string csv = logs2.export_csv(f);
+        assert(csv.find("kyle") != std::string::npos && csv.find("Check reasoning verbosity") != std::string::npos);
+    }
+
+    std::filesystem::remove_all(dir);
+    fprintf(stderr, "[PASS] test_auth_users_tokens_and_audit_review (SHA-256 + passwords + multi-tokens + quotas + SSE tap + JSONL audit)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -2728,6 +2892,7 @@ int main(int argc, char** argv) {
     test_hub_config_roundtrip_scan_and_llama_swap_import();
     test_orchestrator_eviction_planner_and_command_proxy(argv[0]);
     test_admin_api_telemetry_sse_and_hub_routing(argv[0]);
-    fprintf(stderr, "ALL 34 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN UNIT TESTS PASSED!\n");
+    test_auth_users_tokens_and_audit_review();
+    fprintf(stderr, "ALL 35 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT UNIT TESTS PASSED!\n");
     return 0;
 }
