@@ -100,12 +100,25 @@ function isChatModel(m: ManagedModel): boolean {
   return true;
 }
 
+function pickLoadedChatModel(chatModels: ManagedModel[]): ManagedModel | undefined {
+  return (
+    chatModels.find((m) => m.runner !== 'npu' && m.state === 'ready') ||
+    chatModels.find((m) => m.runner !== 'npu' && m.state === 'loading') ||
+    chatModels.find((m) => m.state === 'ready') ||
+    chatModels.find((m) => m.runner !== 'npu') ||
+    chatModels[0]
+  );
+}
+
 export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, onModelSelected }) => {
   const chatModels = useMemo(() => models.filter(isChatModel), [models]);
+  const loadedChatModel = useMemo(() => pickLoadedChatModel(chatModels), [chatModels]);
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState<string>('');
-  const [selectedModel, setSelectedModel] = useState<string>(initialModel || '');
+  const [selectedModel, setSelectedModel] = useState<string>(
+    () => initialModel || pickLoadedChatModel(models.filter(isChatModel))?.id || ''
+  );
   const [systemPrompt, setSystemPrompt] = useState('');
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [input, setInput] = useState('');
@@ -152,17 +165,24 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   messagesRef.current = messages;
   const streamingRef = useRef<boolean>(streaming);
   streamingRef.current = streaming;
+  const userPickedModelRef = useRef<boolean>(Boolean(initialModel));
 
   useEffect(() => {
-    if (initialModel) setSelectedModel(initialModel);
+    if (initialModel) {
+      userPickedModelRef.current = true;
+      setSelectedModel(initialModel);
+    }
   }, [initialModel]);
 
+  // Default to the currently loaded model (and follow newly loaded models until the user manually picks one)
   useEffect(() => {
-    if (!selectedModel && chatModels.length > 0) {
-      const ready = chatModels.find((m) => m.state === 'ready');
-      setSelectedModel(ready ? ready.id : chatModels[0].id);
+    if (!loadedChatModel) return;
+    if (!selectedModel || !userPickedModelRef.current) {
+      if (selectedModel !== loadedChatModel.id) {
+        setSelectedModel(loadedChatModel.id);
+      }
     }
-  }, [chatModels, selectedModel]);
+  }, [loadedChatModel, selectedModel]);
 
   useEffect(() => {
     listChatSessions().then((list) => {
@@ -172,7 +192,6 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         setMessages(list[0].messages);
         setSystemPrompt(list[0].systemPrompt || '');
         if (list[0].openuiMode !== undefined) setOpenuiMode(list[0].openuiMode);
-        if (!initialModel && list[0].model) setSelectedModel(list[0].model);
       } else {
         createNewSession();
       }
@@ -199,10 +218,13 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
 
   const createNewSession = () => {
     const id = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const defaultModel = loadedChatModel?.id || selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next';
+    userPickedModelRef.current = false;
+    setSelectedModel(defaultModel);
     const s: ChatSession = {
       id,
       title: 'New conversation',
-      model: selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next',
+      model: defaultModel,
       systemPrompt: '',
       openuiMode,
       messages: [],
@@ -221,7 +243,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
     setMessages(s.messages);
     setSystemPrompt(s.systemPrompt || '');
     setOpenuiMode(Boolean(s.openuiMode));
-    if (s.model) setSelectedModel(s.model);
+    if (!loadedChatModel && s.model) setSelectedModel(s.model);
   };
 
   const toggleOpenUIMode = () => {
@@ -305,7 +327,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   };
 
   const runCompletion = async (convoBefore: ChatMessageItem[], useOpenUI = openuiMode) => {
-    const modelId = selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next';
+    const modelId = selectedModel || loadedChatModel?.id || chatModels[0]?.id || 'qwen3.8-flash-next';
     setErrorMsg(null);
 
     const asstId = `m-${Date.now()}-a`;
@@ -686,6 +708,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 value={selectedModel}
                 aria-label="Select chat model"
                 onChange={(e) => {
+                  userPickedModelRef.current = true;
                   setSelectedModel(e.target.value);
                   onModelSelected?.(e.target.value);
                 }}

@@ -1595,14 +1595,22 @@ inline std::string serialize_vision_record_json(const MirageVisionRecord& r) {
         o << "]";
     }
     o << ",\"text\":[";
+    std::string joined_text;
     for (size_t i = 0; i < r.text.size(); ++i) {
         const auto& t = r.text[i];
         if (i) o << ",";
         o << "{\"score\":" << t.score
           << ",\"bbox\":[" << t.bbox[0] << "," << t.bbox[1] << "," << t.bbox[2] << "," << t.bbox[3] << "]"
           << ",\"text\":\"" << mirage_json_escape(t.text) << "\"}";
+        if (!t.text.empty()) {
+            if (!joined_text.empty()) joined_text.push_back('\n');
+            joined_text += t.text;
+        }
     }
     o << "]";
+    if (!joined_text.empty()) {
+        o << ",\"detected_text\":\"" << mirage_json_escape(joined_text) << "\"";
+    }
     if (!r.relations.empty()) {
         o << ",\"relations\":[";
         for (size_t i = 0; i < r.relations.size(); ++i) {

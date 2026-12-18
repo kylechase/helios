@@ -181,10 +181,18 @@ export const App: React.FC = () => {
     );
   }
 
+  const handleSelectTab = (tab: WorkspaceTab) => {
+    if (tab === 'playground') {
+      // Clear explicit override so opening Chat from navigation defaults to the currently loaded model
+      setChatModel('');
+    }
+    setActiveTab(tab);
+  };
+
   return (
     <AppShell
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={handleSelectTab}
       onOpenPalette={() => setPaletteOpen(true)}
       connected={connected}
       system={system}
@@ -312,7 +320,7 @@ export const App: React.FC = () => {
         onClose={() => setPaletteOpen(false)}
         models={models}
         hubMode={!!system?.hub_mode}
-        onNavigate={setActiveTab}
+        onNavigate={handleSelectTab}
         onLoadModel={handleLoad}
         onUnloadModel={handleUnload}
         onChatWithModel={handleChatWith}

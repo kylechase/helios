@@ -1,21 +1,42 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
+  Check,
+  Copy,
   Download,
   Eye,
   Image as ImageIcon,
   Layers,
   Loader2,
   Mic,
+  Plus,
+  RefreshCw,
+  Search,
   Sparkles,
   Square,
+  Type,
   Upload,
   Volume2,
+  X,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
 import type { ManagedModel } from '../types/helios';
 
 type StudioTab = 'image' | 'audio' | 'vision' | 'embed';
+type MirageMode = 'default' | 'search';
+
+const MIRAGE_PRESET_OBJECTS = [
+  'hot dog',
+  'person',
+  'dog',
+  'cat',
+  'car',
+  'laptop',
+  'coffee mug',
+  'package',
+] as const;
+
+const MIRAGE_DEFAULT_SEARCH_OBJECTS = ['hot dog', 'person', 'dog', 'car', 'laptop'];
 
 interface StudioProps {
   models: ManagedModel[];
@@ -79,6 +100,12 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   // Mirage Vision
   const [visionImgUrl, setVisionImgUrl] = useState<string | null>(null);
   const [visionRes, setVisionRes] = useState<Record<string, unknown> | null>(null);
+  const [visionMode, setVisionMode] = useState<MirageMode>('default');
+  const [visionObjects, setVisionObjects] = useState<string[]>(MIRAGE_DEFAULT_SEARCH_OBJECTS);
+  const [visionObjectInput, setVisionObjectInput] = useState('');
+  const [visionFilterWatch, setVisionFilterWatch] = useState(true);
+  const [visionThreshold, setVisionThreshold] = useState(0.24);
+  const [copiedVisionText, setCopiedVisionText] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Embed & Rank
@@ -213,29 +240,93 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     }
   };
 
+  const runMirageDetection = async (
+    dataUrl: string,
+    opts?: {
+      mode?: MirageMode;
+      objects?: string[];
+      filterWatch?: boolean;
+      threshold?: number;
+    }
+  ) => {
+    const mode = opts?.mode ?? visionMode;
+    const objects = opts?.objects ?? visionObjects;
+    const filterWatch = opts?.filterWatch ?? visionFilterWatch;
+    const threshold = opts?.threshold ?? visionThreshold;
+
+    setBusy(true);
+    setError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        frame_base64: dataUrl,
+        include_masks: true,
+        include_ocr: true,
+      };
+      if (mode === 'search' && objects.length > 0) {
+        payload.include_scene = false;
+        payload.fast_names = true;
+        payload.watch_list = objects.join(', ');
+        payload.filter_watch = filterWatch;
+        payload.watch_threshold = threshold;
+      } else {
+        payload.include_scene = true;
+      }
+      const res = await heliosApi.mirageInfer(payload);
+      setVisionRes(res);
+      drawMirageBoxes(dataUrl, res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleVisionFile = (file: File) => {
     const reader = new FileReader();
     reader.onload = async () => {
       const dataUrl = reader.result as string;
       setVisionImgUrl(dataUrl);
-      setBusy(true);
-      setError(null);
-      try {
-        const res = await heliosApi.mirageInfer({
-          frame_base64: dataUrl,
-          include_masks: true,
-          include_ocr: true,
-          include_scene: true,
-        });
-        setVisionRes(res);
-        drawMirageBoxes(dataUrl, res);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        setBusy(false);
-      }
+      await runMirageDetection(dataUrl);
     };
     reader.readAsDataURL(file);
+  };
+
+  const addVisionObjectsFromInput = () => {
+    const parts = visionObjectInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    const next = [...visionObjects];
+    for (const p of parts) {
+      if (!next.some((x) => x.toLowerCase() === p.toLowerCase())) {
+        next.push(p);
+      }
+    }
+    setVisionObjects(next);
+    setVisionObjectInput('');
+    if (visionMode !== 'search') setVisionMode('search');
+    if (visionImgUrl) {
+      void runMirageDetection(visionImgUrl, { mode: 'search', objects: next });
+    }
+  };
+
+  const toggleVisionObject = (label: string) => {
+    let next: string[];
+    if (visionMode !== 'search') {
+      // Clicking a preset from Default detection jumps straight to searching for that object
+      next = [label];
+      setVisionMode('search');
+    } else {
+      const exists = visionObjects.some((x) => x.toLowerCase() === label.toLowerCase());
+      next = exists
+        ? visionObjects.filter((x) => x.toLowerCase() !== label.toLowerCase())
+        : [...visionObjects, label];
+    }
+    setVisionObjects(next);
+    if (visionImgUrl && next.length > 0) {
+      void runMirageDetection(visionImgUrl, { mode: 'search', objects: next });
+    }
   };
 
   const drawMirageBoxes = (dataUrl: string, res: Record<string, unknown>) => {
@@ -255,6 +346,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         name?: string;
         label?: string;
         score?: number;
+        label_score?: number;
       }>;
       const isNorm1000 = Boolean(visionObj.objects);
       const scaleBox = (b: number[]) =>
@@ -275,19 +367,33 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         const color = idx % 2 === 0 ? '#e5a00d' : '#22c55e';
         ctx.strokeStyle = color;
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-        const tag = `${d.name || d.label || 'obj'} ${d.score ? `${Math.round(d.score * 100)}%` : ''}`;
+        const pct =
+          typeof d.label_score === 'number' && d.label_score > 0
+            ? `${Math.round(d.label_score * 100)}%`
+            : d.score
+              ? `${Math.round(d.score * 100)}%`
+              : '';
+        const tag = `${d.name || d.label || 'obj'}${pct ? ` ${pct}` : ''}`;
         ctx.fillStyle = 'rgba(9,9,11,0.84)';
         const tw = ctx.measureText(tag).width + 10;
         ctx.fillRect(x1, Math.max(0, y1 - 22), tw, 22);
         ctx.fillStyle = color;
         ctx.fillText(tag, x1 + 5, Math.max(15, y1 - 6));
       });
-      const texts = (visionObj.text || []) as Array<{ bbox?: number[]; text?: string }>;
+      const texts = (visionObj.text || []) as Array<{ bbox?: number[]; text?: string; score?: number }>;
       texts.forEach((t) => {
         if (!t.bbox || t.bbox.length < 4) return;
         const [x1, y1, x2, y2] = scaleBox(t.bbox);
-        ctx.strokeStyle = '#f5b942';
+        ctx.strokeStyle = '#38bdf8';
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+        const txt = (t.text || '').trim();
+        if (txt) {
+          ctx.fillStyle = 'rgba(9,9,11,0.86)';
+          const tw = ctx.measureText(txt).width + 10;
+          ctx.fillRect(x1, Math.max(0, y1 - 22), tw, 22);
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillText(txt, x1 + 5, Math.max(15, y1 - 6));
+        }
       });
     };
     img.src = dataUrl;
@@ -641,59 +747,384 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       )}
 
       {/* MIRAGE VISION */}
-      {tab === 'vision' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-7 h-panel p-4 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[14px] font-semibold">Cactus Mirage 54.1M</h2>
-                <span
-                  className="font-mono text-[12px]"
-                  style={{ color: hasMirage ? 'var(--status-ok-text)' : 'var(--ink-muted)' }}
-                >
-                  {hasMirage ? 'GPU ready' : 'Not mounted'}
-                </span>
-              </div>
-              <label className="h-btn h-btn-primary px-3 py-1.5">
-                <Upload className="h-3.5 w-3.5" />
-                Select image
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => e.target.files?.[0] && handleVisionFile(e.target.files[0])}
-                />
-              </label>
-            </div>
-            <div
-              className="flex min-h-[340px] items-center justify-center rounded-md border overflow-hidden p-2"
-              style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-subtle)' }}
-            >
-              {visionImgUrl ? (
-                <canvas ref={canvasRef} className="max-h-[460px] max-w-full rounded" />
-              ) : (
-                <span className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
-                  Select an image to run object detection, masks, scene graph, and OCR.
-                </span>
-              )}
-            </div>
-          </div>
+      {tab === 'vision' && (() => {
+        const visionObj = ((visionRes?.vision as Record<string, unknown>) || {}) as Record<string, unknown>;
+        const detectedObjs = (visionObj.objects || visionRes?.objects || []) as Array<{
+          name?: string;
+          label?: string;
+          score?: number;
+          label_score?: number;
+        }>;
+        const detectedTexts = ((visionObj.text || []) as Array<{
+          text?: string;
+          score?: number;
+          bbox?: number[];
+        }>).filter((t) => (t.text || '').trim().length > 0);
+        const joinedDetectedText =
+          typeof visionObj.detected_text === 'string' && visionObj.detected_text.trim().length > 0
+            ? visionObj.detected_text
+            : detectedTexts.map((t) => (t.text || '').trim()).join('\n');
+        const latencyMs = typeof visionRes?.latency_ms === 'number' ? visionRes.latency_ms : null;
 
-          <div className="lg:col-span-5 h-panel p-4 space-y-3">
-            <h2 className="text-[14px] font-semibold">Detection payload</h2>
-            <pre
-              className="h-[380px] overflow-auto rounded-md border p-3 font-mono text-[12px]"
-              style={{
-                backgroundColor: 'var(--code-bg)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              {visionRes ? JSON.stringify(visionRes, null, 2) : 'Detections, OCR lines, and timings appear here.'}
-            </pre>
+        const formattedPayload = visionRes
+          ? JSON.stringify(
+              joinedDetectedText
+                ? { detected_text: joinedDetectedText, ...visionRes }
+                : visionRes,
+              (key, val) =>
+                key === 'mask_16x16' && Array.isArray(val) ? `[${val.length} mask values]` : val,
+              2
+            )
+          : '';
+
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-7 h-panel p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-[14px] font-semibold">Cactus Mirage 54.1M</h2>
+                  <span
+                    className="font-mono text-[12px]"
+                    style={{ color: hasMirage ? 'var(--status-ok-text)' : 'var(--ink-muted)' }}
+                  >
+                    {hasMirage ? 'GPU ready' : 'Not mounted'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {visionImgUrl && (
+                    <button
+                      type="button"
+                      disabled={busy || (visionMode === 'search' && visionObjects.length === 0)}
+                      onClick={() => void runMirageDetection(visionImgUrl)}
+                      className="h-btn h-btn-secondary px-3 py-1.5"
+                    >
+                      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                      Detect
+                    </button>
+                  )}
+                  <label className="h-btn h-btn-primary px-3 py-1.5">
+                    <Upload className="h-3.5 w-3.5" />
+                    Select image
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => e.target.files?.[0] && handleVisionFile(e.target.files[0])}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Detection Mode & Object Search Controls */}
+              <div
+                className="rounded-md border p-3 space-y-3"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    className="inline-flex rounded-md border p-0.5 text-[12px]"
+                    style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVisionMode('default');
+                        if (visionImgUrl) void runMirageDetection(visionImgUrl, { mode: 'default' });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: visionMode === 'default' ? 'var(--bg-elevated)' : 'transparent',
+                        color: visionMode === 'default' ? 'var(--accent-text)' : 'var(--ink-secondary)',
+                      }}
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      Default detection
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVisionMode('search');
+                        if (visionImgUrl && visionObjects.length > 0) {
+                          void runMirageDetection(visionImgUrl, { mode: 'search' });
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor: visionMode === 'search' ? 'var(--bg-elevated)' : 'transparent',
+                        color: visionMode === 'search' ? 'var(--accent-text)' : 'var(--ink-secondary)',
+                      }}
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      Search objects
+                    </button>
+                  </div>
+
+                  {visionMode === 'search' && (
+                    <div className="flex flex-wrap items-center gap-3 text-[12px]">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                        <input
+                          type="checkbox"
+                          checked={visionFilterWatch}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setVisionFilterWatch(next);
+                            if (visionImgUrl && visionObjects.length > 0) {
+                              void runMirageDetection(visionImgUrl, { mode: 'search', filterWatch: next });
+                            }
+                          }}
+                          style={{ accentColor: 'var(--accent)' }}
+                        />
+                        Only matches
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 font-mono" style={{ color: 'var(--ink-secondary)' }}>
+                        <span>Min sim</span>
+                        <input
+                          type="range"
+                          min="0.10"
+                          max="0.60"
+                          step="0.02"
+                          value={visionThreshold}
+                          onChange={(e) => setVisionThreshold(Number(e.target.value))}
+                          onMouseUp={() => {
+                            if (visionImgUrl && visionObjects.length > 0) {
+                              void runMirageDetection(visionImgUrl, { mode: 'search', threshold: visionThreshold });
+                            }
+                          }}
+                          className="w-20"
+                          style={{ accentColor: 'var(--accent)' }}
+                        />
+                        <span className="tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                          {visionThreshold.toFixed(2)}
+                        </span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Custom Object Entry + Quick Default Preset Chips */}
+                <div className="space-y-2">
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={visionObjectInput}
+                      onChange={(e) => setVisionObjectInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addVisionObjectsFromInput();
+                        }
+                      }}
+                      placeholder="Enter objects to search for (e.g. hot dog, pizza, backpack)..."
+                      className="h-input flex-1 px-2.5 py-1.5 text-[12.5px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={addVisionObjectsFromInput}
+                      disabled={!visionObjectInput.trim()}
+                      className="h-btn h-btn-primary px-3 py-1.5 text-[12px]"
+                    >
+                      <Plus className="h-3.5 w-3.5" /> Add
+                    </button>
+                  </div>
+
+                  {/* Quick preset chips */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                    <span className="font-mono" style={{ color: 'var(--ink-muted)' }}>
+                      Quick:
+                    </span>
+                    {MIRAGE_PRESET_OBJECTS.map((preset) => {
+                      const active =
+                        visionMode === 'search' &&
+                        visionObjects.some((x) => x.toLowerCase() === preset.toLowerCase());
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => toggleVisionObject(preset)}
+                          className="rounded border px-2 py-0.5 font-mono transition-colors cursor-pointer"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--accent-soft)',
+                                  borderColor: 'var(--accent-border)',
+                                  color: 'var(--accent-text)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-surface)',
+                                  borderColor: 'var(--border-subtle)',
+                                  color: 'var(--ink-secondary)',
+                                }
+                          }
+                        >
+                          {preset}
+                        </button>
+                      );
+                    })}
+                    {visionMode === 'search' && visionObjects.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setVisionObjects([])}
+                        className="ml-auto font-mono underline cursor-pointer"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Active custom (non-preset) objects */}
+                  {visionMode === 'search' &&
+                    visionObjects.some(
+                      (o) => !MIRAGE_PRESET_OBJECTS.some((p) => p.toLowerCase() === o.toLowerCase())
+                    ) && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                        <span className="font-mono" style={{ color: 'var(--ink-muted)' }}>
+                          Custom:
+                        </span>
+                        {visionObjects
+                          .filter((o) => !MIRAGE_PRESET_OBJECTS.some((p) => p.toLowerCase() === o.toLowerCase()))
+                          .map((obj) => (
+                            <span
+                              key={obj}
+                              className="inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono"
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-border)',
+                                color: 'var(--accent-text)',
+                              }}
+                            >
+                              {obj}
+                              <button
+                                type="button"
+                                onClick={() => toggleVisionObject(obj)}
+                                aria-label={`Remove ${obj}`}
+                                className="cursor-pointer hover:opacity-80"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                      </div>
+                    )}
+                </div>
+              </div>
+
+              <div
+                className="flex min-h-[340px] items-center justify-center rounded-md border overflow-hidden p-2"
+                style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-subtle)' }}
+              >
+                {visionImgUrl ? (
+                  <canvas ref={canvasRef} className="max-h-[460px] max-w-full rounded" />
+                ) : (
+                  <span className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                    Select an image to run {visionMode === 'search' ? 'custom object search' : 'default object detection, masks, scene graph, and OCR'}.
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 h-panel p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-[14px] font-semibold">Detection payload</h2>
+                {latencyMs !== null && (
+                  <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--accent-text)' }}>
+                    {latencyMs.toFixed(1)} ms
+                  </span>
+                )}
+              </div>
+
+              {visionRes && (
+                <div className="flex flex-wrap gap-1.5">
+                  {detectedObjs.length === 0 ? (
+                    <span
+                      className="rounded border px-2 py-1 font-mono text-[12px]"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--ink-muted)',
+                      }}
+                    >
+                      {visionMode === 'search' ? 'No matching objects found' : 'No objects detected'}
+                    </span>
+                  ) : (
+                    detectedObjs.map((o, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded border px-2 py-0.5 font-mono text-[11.5px]"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-text)',
+                        }}
+                      >
+                        {o.name || o.label || 'object'}{' '}
+                        {typeof o.label_score === 'number' && o.label_score > 0
+                          ? `${Math.round(o.label_score * 100)}%`
+                          : o.score
+                            ? `${Math.round(o.score * 100)}%`
+                            : ''}
+                      </span>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {detectedTexts.length > 0 && (
+                <div
+                  className="rounded-md border p-3 space-y-2"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold">
+                      <Type className="h-3.5 w-3.5" style={{ color: '#38bdf8' }} />
+                      Detected text ({detectedTexts.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(joinedDetectedText);
+                        setCopiedVisionText(true);
+                        window.setTimeout(() => setCopiedVisionText(false), 1500);
+                      }}
+                      className="h-btn h-btn-ghost px-2 py-0.5 text-[11.5px]"
+                    >
+                      {copiedVisionText ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {copiedVisionText ? 'Copied' : 'Copy text'}
+                    </button>
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {detectedTexts.map((t, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-baseline justify-between gap-2 rounded px-2 py-1 font-mono text-[12px]"
+                        style={{ backgroundColor: 'var(--code-bg)' }}
+                      >
+                        <span className="break-words">{(t.text || '').trim()}</span>
+                        {typeof t.score === 'number' && (
+                          <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                            {Math.round(t.score * 100)}%
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <pre
+                className="h-[380px] overflow-auto rounded-md border p-3 font-mono text-[12px]"
+                style={{
+                  backgroundColor: 'var(--code-bg)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                {visionRes ? formattedPayload : 'Detections, OCR lines, and timings appear here.'}
+              </pre>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* EMBED & RANK */}
       {tab === 'embed' && (
