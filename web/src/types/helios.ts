@@ -181,7 +181,7 @@ export interface DiscoveredBundle {
   profile: ModelProfile;
 }
 
-export type WorkspaceTab = 'models' | 'playground' | 'studio' | 'access' | 'registry' | 'diagnostics';
+export type WorkspaceTab = 'models' | 'playground' | 'studio' | 'account' | 'access' | 'registry' | 'diagnostics';
 
 export interface AuthUserSummary {
   id: string;

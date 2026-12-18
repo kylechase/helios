@@ -5,6 +5,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { useHeliosEvents } from './hooks/useHeliosEvents';
 import { heliosApi } from './lib/api';
 import { AccessPage } from './pages/AccessPage';
+import { AccountPage } from './pages/AccountPage';
 import { Diagnostics } from './pages/Diagnostics';
 import { ModelsPage } from './pages/ModelsPage';
 import { Playground } from './pages/Playground';
@@ -215,8 +216,24 @@ export const App: React.FC = () => {
         />
       )}
       {activeTab === 'studio' && <Studio models={models} />}
+      {activeTab === 'account' && (
+        <AccountPage
+          authStatus={authStatus}
+          onAuthStatusChanged={refreshAuthStatus}
+          onRequestLogin={() => {
+            setLoginError(null);
+            setShowLoginModal(true);
+          }}
+          onLogout={handleLogout}
+          onOpenAccess={() => setActiveTab('access')}
+        />
+      )}
       {activeTab === 'access' && (
-        <AccessPage authStatus={authStatus} onAuthStatusChanged={refreshAuthStatus} />
+        <AccessPage
+          authStatus={authStatus}
+          onAuthStatusChanged={refreshAuthStatus}
+          onOpenAccount={() => setActiveTab('account')}
+        />
       )}
       {activeTab === 'registry' && (
         <Registry hubMode={!!system?.hub_mode} onConfigSaved={refreshNow} />

@@ -233,6 +233,34 @@ export const heliosApi = {
       body: JSON.stringify(payload),
     }),
 
+  // ---- Self-service Account (Credentials & Personal API Tokens) ----
+  getMe: () => jsonReq<{ user: UserRecord }>('/api/me'),
+  updateMe: (payload: {
+    username?: string;
+    display_name?: string;
+    notes?: string;
+    current_password?: string;
+    new_password?: string;
+  }) =>
+    jsonReq<{ ok: boolean; user: UserRecord; status: AuthStatus }>('/api/me', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  createMyToken: (payload: { name: string; expires_in_days?: number }) =>
+    jsonReq<{ ok: boolean; plaintext_token: string; token: ApiTokenRecord }>('/api/me/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleMyToken: (tokenId: string, enabled?: boolean) =>
+    jsonReq<{ ok: boolean; token: ApiTokenRecord }>(
+      `/api/me/tokens/${encodeURIComponent(tokenId)}/toggle`,
+      { method: 'POST', body: JSON.stringify(enabled === undefined ? {} : { enabled }) }
+    ),
+  deleteMyToken: (tokenId: string) =>
+    jsonReq<{ ok: boolean }>(`/api/me/tokens/${encodeURIComponent(tokenId)}`, {
+      method: 'DELETE',
+    }),
+
   getUsers: () => jsonReq<{ users: UserRecord[] }>('/api/users'),
   createUser: (payload: {
     username: string;
@@ -249,6 +277,7 @@ export const heliosApi = {
   updateUser: (
     userId: string,
     payload: {
+      username?: string;
       display_name?: string;
       role?: 'admin' | 'user';
       enabled?: boolean;

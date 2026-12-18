@@ -368,6 +368,90 @@ public:
             return false;
         };
 
+        // ---- Self-Service Account: Credentials & Personal API Tokens (/api/me*) ----
+        if (path == "/api/me" || path.rfind("/api/me/", 0) == 0) {
+            if (!caller.authenticated) {
+                send_api_json(fd, 401, "{\"error\":{\"type\":\"authentication_required\",\"message\":\"Sign in to manage your account and API tokens.\"}}");
+                return true;
+            }
+            if (method == "GET" && path == "/api/me") {
+                UserRecord me;
+                if (!auth.get_user_by_id(caller.user_id, me)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"User not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"user\":" + AuthStore::user_public_json(me) + "}");
+                return true;
+            }
+            if ((method == "PUT" || method == "PATCH") && path == "/api/me") {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                if (root.type != JsonVal::J_OBJ) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"Body must be a JSON object\"}}");
+                    return true;
+                }
+                UserRecord updated;
+                std::string err;
+                if (!auth.update_self_credentials(caller.user_id, root, updated, err)) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                AuthIdentity refreshed = auth.resolve_request_identity(headers_lower);
+                send_api_json(fd, 200, "{\"ok\":true,\"user\":" + AuthStore::user_public_json(updated) +
+                                       ",\"status\":" + auth.auth_status_json(refreshed) + "}");
+                return true;
+            }
+            if (method == "POST" && path == "/api/me/tokens") {
+                JsonParser jp{body, 0};
+                JsonVal root = body.empty() ? JsonVal{} : jp.parse();
+                ApiTokenRecord tok;
+                std::string plaintext, err;
+                if (!auth.create_token(caller.user_id, root, tok, plaintext, err)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, "{\"ok\":true,\"plaintext_token\":\"" + json_escape(plaintext) +
+                                       "\",\"token\":" + AuthStore::token_public_json(tok) + "}");
+                return true;
+            }
+            const std::string me_tok_pref = "/api/me/tokens/";
+            if (path.rfind(me_tok_pref, 0) == 0) {
+                std::string rest = path.substr(me_tok_pref.size());
+                size_t sl = rest.find('/');
+                std::string tid = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+                std::string act = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+                if (!tid.empty() && act.empty() && method == "DELETE") {
+                    std::string err;
+                    if (!auth.delete_token(caller.user_id, tid, err)) {
+                        send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                        return true;
+                    }
+                    send_api_json(fd, 200, "{\"ok\":true}");
+                    return true;
+                }
+                if (!tid.empty() && act == "toggle" && method == "POST") {
+                    bool set_en = false, en_val = false;
+                    if (!body.empty()) {
+                        JsonParser jp{body, 0};
+                        JsonVal r = jp.parse();
+                        if (r.type == JsonVal::J_OBJ && r.has("enabled") && r.at("enabled").type == JsonVal::J_BOOL) {
+                            set_en = true; en_val = r.at("enabled").b;
+                        }
+                    }
+                    ApiTokenRecord tok;
+                    std::string err;
+                    if (!auth.toggle_token(caller.user_id, tid, set_en, en_val, tok, err)) {
+                        send_api_json(fd, 404, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                        return true;
+                    }
+                    send_api_json(fd, 200, "{\"ok\":true,\"token\":" + AuthStore::token_public_json(tok) + "}");
+                    return true;
+                }
+            }
+            send_api_json(fd, 404, "{\"error\":{\"message\":\"Unknown /api/me endpoint\"}}");
+            return true;
+        }
+
         // ---- Auth Settings ----
         if (method == "PUT" && path == "/api/auth/settings") {
             if (!require_admin()) return true;

@@ -2716,6 +2716,24 @@ static void test_auth_users_tokens_and_audit_review() {
         auto sid = store.resolve_request_identity({{"cookie", "helios_session=" + sess_tok}});
         assert(sid.authenticated && sid.user_id == admin_u.id);
 
+        // Self-service credential modification: wrong current_password rejected, valid accepted
+        {
+            halo::UserRecord upd;
+            std::string uerr;
+            halo::JsonParser jp_bad{"{\"current_password\":\"wrong\",\"new_password\":\"newpass123\"}", 0};
+            assert(!store.update_self_credentials(admin_u.id, jp_bad.parse(), upd, uerr));
+
+            halo::JsonParser jp_ok{"{\"username\":\"kyle.admin\",\"display_name\":\"Kyle C\",\"current_password\":\"adminpass\",\"new_password\":\"newpass123\"}", 0};
+            assert(store.update_self_credentials(admin_u.id, jp_ok.parse(), upd, uerr));
+            assert(upd.username == "kyle.admin" && upd.display_name == "Kyle C");
+
+            std::string sess2;
+            halo::AuthIdentity logged2;
+            assert(!store.login("kyle.admin", "adminpass", sess2, logged2, uerr));
+            assert(store.login("kyle.admin", "newpass123", sess2, logged2, uerr));
+            assert(logged2.authenticated && logged2.username == "kyle.admin");
+        }
+
         // Create two API tokens for user
         halo::ApiTokenRecord tok1, tok2;
         std::string plain1, plain2, terr;

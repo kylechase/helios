@@ -12,6 +12,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  UserCircle,
 } from 'lucide-react';
 import type { AuthStatus, ManagedModel, SystemTelemetry, WorkspaceTab } from '../types/helios';
 
@@ -225,34 +226,75 @@ export const AppShell: React.FC<AppShellProps> = ({
         >
           {authStatus?.authenticated && authStatus.user ? (
             <div
-              className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[12px]"
-              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              className="flex items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 text-[12px]"
+              style={{
+                backgroundColor: activeTab === 'account' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: activeTab === 'account' ? 'var(--accent-border)' : 'var(--border-subtle)',
+              }}
             >
-              <div className="min-w-0">
-                <div className="truncate font-medium">{authStatus.user.display_name || authStatus.user.username}</div>
-                <div className="font-mono text-[10.5px] uppercase" style={{ color: 'var(--accent-text)' }}>
-                  {authStatus.user.role}
+              <button
+                type="button"
+                onClick={() => onSelectTab('account')}
+                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                title="Manage your credentials & API tokens"
+              >
+                <UserCircle
+                  className="h-4 w-4 shrink-0"
+                  style={{ color: activeTab === 'account' ? 'var(--accent-text)' : 'var(--ink-secondary)' }}
+                />
+                <div className="min-w-0">
+                  <div className="truncate font-medium">
+                    {authStatus.user.display_name || authStatus.user.username}
+                  </div>
+                  <div className="font-mono text-[10.5px]" style={{ color: 'var(--accent-text)' }}>
+                    Account &amp; Keys
+                  </div>
                 </div>
-              </div>
+              </button>
               {onLogout && (
                 <button
                   onClick={onLogout}
                   title="Sign out"
                   aria-label="Sign out"
-                  className="h-btn h-btn-ghost p-1"
+                  className="h-btn h-btn-ghost p-1 shrink-0"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
-          ) : authStatus?.has_admin_with_password && onRequestLogin ? (
-            <button
-              onClick={onRequestLogin}
-              className="h-btn h-btn-secondary w-full justify-center py-1.5 text-[12px]"
-            >
-              <LogIn className="h-3.5 w-3.5" /> Sign In
-            </button>
-          ) : null}
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSelectTab('account')}
+                className="h-btn h-btn-secondary flex-1 justify-start px-2.5 py-1.5 text-[12px]"
+                style={
+                  activeTab === 'account'
+                    ? {
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }
+                    : undefined
+                }
+                title="Manage user credentials & API tokens"
+              >
+                <UserCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Account &amp; Keys</span>
+              </button>
+              {authStatus?.has_admin_with_password && onRequestLogin && (
+                <button
+                  type="button"
+                  onClick={onRequestLogin}
+                  title="Sign in"
+                  aria-label="Sign in"
+                  className="h-btn h-btn-secondary p-1.5 shrink-0"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="flex items-center justify-between text-[12px]">
             <span className="flex items-center gap-1.5" style={{ color: 'var(--ink-secondary)' }}>
@@ -322,13 +364,28 @@ export const AppShell: React.FC<AppShellProps> = ({
               <circle cx="12" cy="12" r="2.4" fill="var(--accent)" />
             </svg>
             <span className="font-semibold text-[14px] tracking-tight">Helios</span>
-            {activeNav && (
+            {activeTab === 'account' ? (
               <span className="text-[13px] truncate" style={{ color: 'var(--ink-muted)' }}>
-                / {activeNav.label}
+                / Account
               </span>
+            ) : (
+              activeNav && (
+                <span className="text-[13px] truncate" style={{ color: 'var(--ink-muted)' }}>
+                  / {activeNav.label}
+                </span>
+              )
             )}
           </div>
           <div className="flex items-center gap-1">
+            <button
+              onClick={() => onSelectTab('account')}
+              aria-label="Account and API tokens"
+              title="Account & API Tokens"
+              className="h-btn h-btn-ghost p-2"
+              style={activeTab === 'account' ? { color: 'var(--accent-text)' } : undefined}
+            >
+              <UserCircle className="h-4 w-4" />
+            </button>
             <button
               onClick={onOpenPalette}
               aria-label="Open command palette"

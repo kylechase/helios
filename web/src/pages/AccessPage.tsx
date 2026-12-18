@@ -13,25 +13,18 @@ import {
   KeyRound,
   Loader2,
   Lock,
-  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Settings,
   Shield,
-  ShieldAlert,
   Trash2,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import {
-  getActiveApiToken,
-  heliosApi,
-  setActiveApiToken,
-} from '../lib/api';
+import { heliosApi } from '../lib/api';
 import type {
-  ApiTokenRecord,
   AuditLogEntryDetail,
   AuditLogEntrySummary,
   AuditLogsResponse,
@@ -45,6 +38,7 @@ type AccessSubTab = 'review' | 'users' | 'settings';
 interface AccessPageProps {
   authStatus: AuthStatus | null;
   onAuthStatusChanged: () => Promise<void>;
+  onOpenAccount?: () => void;
 }
 
 function fmtNum(n: number): string {
@@ -91,16 +85,23 @@ function reviewBadgeStyle(status: ReviewStatus): React.CSSProperties {
   };
 }
 
-export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatusChanged }) => {
+export const AccessPage: React.FC<AccessPageProps> = ({
+  authStatus,
+  onAuthStatusChanged,
+  onOpenAccount,
+}) => {
+  const isAdmin = !authStatus?.require_ui_auth || authStatus.user?.role === 'admin';
   const [subTab, setSubTab] = useState<AccessSubTab>('review');
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
-  const isAdmin = !authStatus?.require_ui_auth || authStatus.user?.role === 'admin';
+  // If non-admin, keep on prompt review
+  useEffect(() => {
+    if (!isAdmin && subTab !== 'review') setSubTab('review');
+  }, [isAdmin, subTab]);
 
-  // ---- Users & Tokens state ----
+  // ---- Users (admin directory) state ----
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
-  const [expandedUsers, setExpandedUsers] = useState<Record<string, boolean>>({});
   const [showNewUser, setShowNewUser] = useState(false);
   const [newUserForm, setNewUserForm] = useState({
     username: '',
@@ -114,6 +115,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
   });
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [editUserForm, setEditUserForm] = useState({
+    username: '',
     display_name: '',
     role: 'user' as 'admin' | 'user',
     password: '',
@@ -122,13 +124,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
     total_limit: '',
     notes: '',
   });
-  const [newTokenDraft, setNewTokenDraft] = useState<Record<string, { name: string; days: string }>>({});
-  const [createdSecret, setCreatedSecret] = useState<{
-    username: string;
-    tokenName: string;
-    plaintext: string;
-  } | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
 
   // ---- Prompt Review / Audit state ----
   const [auditData, setAuditData] = useState<AuditLogsResponse | null>(null);
@@ -158,7 +153,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
     log_max_body_chars: 65536,
   });
   const [savingSettings, setSavingSettings] = useState(false);
-  const [activeTokenInput, setActiveTokenInput] = useState(getActiveApiToken);
 
   const notify = (kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -209,8 +203,8 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
   }, [filterUserId, filterModel, filterReview, filterStatus, filterQuery, pageOffset]);
 
   useEffect(() => {
-    void loadUsers();
-  }, [loadUsers]);
+    if (isAdmin) void loadUsers();
+  }, [isAdmin, loadUsers]);
 
   useEffect(() => {
     if (subTab === 'review') {
@@ -312,7 +306,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
     }
   };
 
-  // ---- User & Token handlers ----
+  // ---- User Directory Admin handlers ----
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -339,7 +333,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
         total_limit: '',
         notes: '',
       });
-      setExpandedUsers((prev) => ({ ...prev, [res.user.id]: true }));
       notify('ok', `Created user '${res.user.username}'`);
       await Promise.all([loadUsers(), onAuthStatusChanged()]);
     } catch (err) {
@@ -350,6 +343,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
   const beginEditUser = (u: UserRecord) => {
     setEditingUserId(u.id);
     setEditUserForm({
+      username: u.username,
       display_name: u.display_name,
       role: u.role === 'admin' ? 'admin' : 'user',
       password: '',
@@ -363,6 +357,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
   const handleSaveEditUser = async (userId: string) => {
     try {
       await heliosApi.updateUser(userId, {
+        username: editUserForm.username.trim() || undefined,
         display_name: editUserForm.display_name.trim(),
         role: editUserForm.role,
         password: editUserForm.password || undefined,
@@ -413,46 +408,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
     }
   };
 
-  const handleCreateToken = async (u: UserRecord) => {
-    const draft = newTokenDraft[u.id] || { name: '', days: '' };
-    const name = draft.name.trim() || `Token ${(u.tokens?.length || 0) + 1}`;
-    const expires_in_days = Number(draft.days) > 0 ? Number(draft.days) : undefined;
-    try {
-      const res = await heliosApi.createUserToken(u.id, { name, expires_in_days });
-      setCreatedSecret({
-        username: u.username,
-        tokenName: res.token.name,
-        plaintext: res.plaintext_token,
-      });
-      setCopiedSecret(false);
-      setNewTokenDraft((prev) => ({ ...prev, [u.id]: { name: '', days: '' } }));
-      await loadUsers();
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleToggleToken = async (u: UserRecord, t: ApiTokenRecord) => {
-    try {
-      await heliosApi.toggleUserToken(u.id, t.id, !t.enabled);
-      notify('ok', `${t.enabled ? 'Revoked' : 'Re-enabled'} token '${t.name}'`);
-      await loadUsers();
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleDeleteToken = async (u: UserRecord, t: ApiTokenRecord) => {
-    if (!window.confirm(`Permanently delete API token '${t.name}' (${t.prefix})?`)) return;
-    try {
-      await heliosApi.deleteUserToken(u.id, t.id);
-      notify('ok', `Deleted token '${t.name}'`);
-      await loadUsers();
-    } catch (err) {
-      notify('err', err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleSaveSettings = async () => {
     setSavingSettings(true);
     try {
@@ -474,46 +429,54 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
 
   const summary = auditData?.summary;
 
+  const visibleSubTabs: { id: AccessSubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = isAdmin
+    ? [
+        { id: 'review', label: 'Prompt Review', icon: FileSearch },
+        { id: 'users', label: 'Users', icon: Users },
+        { id: 'settings', label: 'Auth & Logging', icon: Settings },
+      ]
+    : [{ id: 'review', label: 'Prompt Review', icon: FileSearch }];
+
   return (
     <div className="mx-auto max-w-[1360px] px-4 sm:px-6 py-5 space-y-5">
       {/* Header & Sub-tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold tracking-tight">Access & Prompt Review</h1>
+          <h1 className="text-[20px] font-semibold tracking-tight">Access &amp; Prompt Review</h1>
           <p className="text-[13px]" style={{ color: 'var(--ink-muted)' }}>
-            Manage users, revocable API tokens, token quotas, and review logged prompts & responses.
+            {isAdmin
+              ? 'Review logged prompts & responses, manage user accounts and quotas, and configure enforcement.'
+              : 'Review your logged prompts & responses. Manage your credentials and API tokens in Account.'}
           </p>
         </div>
 
-        <div
-          className="inline-flex items-center gap-1 rounded-md border p-1"
-          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-        >
-          {(
-            [
-              { id: 'review', label: 'Prompt Review', icon: FileSearch },
-              { id: 'users', label: 'Users & Tokens', icon: Users },
-              { id: 'settings', label: 'Auth & Logging', icon: Settings },
-            ] as const
-          ).map((t) => {
-            const Icon = t.icon;
-            const active = subTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setSubTab(t.id)}
-                className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
-                  color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
-                }}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {t.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2">
+          {visibleSubTabs.length > 1 && (
+            <div
+              className="inline-flex items-center gap-1 rounded-md border p-1"
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+            >
+              {visibleSubTabs.map((t) => {
+                const Icon = t.icon;
+                const active = subTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setSubTab(t.id)}
+                    className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
+                    }}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -540,65 +503,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
           <button onClick={() => setToast(null)} className="h-btn h-btn-ghost p-0.5">
             <X className="h-3.5 w-3.5" />
           </button>
-        </div>
-      )}
-
-      {/* One-time Created Token Secret Banner */}
-      {createdSecret && (
-        <div
-          className="rounded-[10px] border p-4 space-y-2.5"
-          style={{
-            backgroundColor: 'var(--accent-soft)',
-            borderColor: 'var(--accent-border)',
-          }}
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: 'var(--accent-text)' }}>
-                <KeyRound className="h-4 w-4" />
-                API Token Created for {createdSecret.username} ({createdSecret.tokenName})
-              </div>
-              <p className="text-[12.5px]" style={{ color: 'var(--ink-secondary)' }}>
-                Copy this secret now — Helios only stores a SHA-256 hash and will never show it again.
-              </p>
-            </div>
-            <button onClick={() => setCreatedSecret(null)} className="h-btn h-btn-ghost p-1" aria-label="Dismiss">
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <code
-              className="flex-1 min-w-0 break-all rounded-md border px-3 py-2 font-mono text-[12.5px]"
-              style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
-            >
-              {createdSecret.plaintext}
-            </code>
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(createdSecret.plaintext);
-                setCopiedSecret(true);
-              }}
-              className="h-btn h-btn-primary px-3 py-2 text-[12.5px]"
-            >
-              {copiedSecret ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedSecret ? 'Copied' : 'Copy token'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveApiToken(createdSecret.plaintext);
-                setActiveTokenInput(createdSecret.plaintext);
-                notify('ok', 'Set as active browser Playground / Studio API token');
-              }}
-              className="h-btn h-btn-secondary px-3 py-2 text-[12.5px]"
-            >
-              Use in Playground
-            </button>
-          </div>
-          <div className="font-mono text-[11.5px] break-all" style={{ color: 'var(--ink-muted)' }}>
-            curl {window.location.origin}/v1/chat/completions -H &quot;Authorization: Bearer {createdSecret.plaintext}&quot; ...
-          </div>
         </div>
       )}
 
@@ -1143,34 +1047,44 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
       )}
 
       {/* ================================================================== */}
-      {/* SUB-TAB 2: USERS & PER-USER API TOKENS + QUOTAS                    */}
+      {/* SUB-TAB 2: ADMIN USER DIRECTORY & QUOTAS (NO API TOKEN ISSUANCE)   */}
       {/* ================================================================== */}
-      {subTab === 'users' && (
+      {subTab === 'users' && isAdmin && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-[13px]" style={{ color: 'var(--ink-secondary)' }}>
-              {users.length} user{users.length === 1 ? '' : 's'} configured ·{' '}
-              {users.reduce((acc, u) => acc + (u.tokens?.length || 0), 0)} API token(s)
+              {users.length} user{users.length === 1 ? '' : 's'} configured · Personal credentials &amp; API tokens are managed per user in{' '}
+              {onOpenAccount ? (
+                <button
+                  type="button"
+                  onClick={onOpenAccount}
+                  className="underline cursor-pointer font-medium"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  Account
+                </button>
+              ) : (
+                <span>Account</span>
+              )}
+              .
             </div>
             <div className="flex items-center gap-2">
               <button onClick={() => void loadUsers()} className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]">
                 <RefreshCw className={`h-3.5 w-3.5 ${usersLoading ? 'animate-spin' : ''}`} />
                 Refresh
               </button>
-              {isAdmin && (
-                <button
-                  onClick={() => setShowNewUser((v) => !v)}
-                  className="h-btn h-btn-primary px-3 py-1.5 text-[12.5px]"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  New User
-                </button>
-              )}
+              <button
+                onClick={() => setShowNewUser((v) => !v)}
+                className="h-btn h-btn-primary px-3 py-1.5 text-[12.5px]"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                New User
+              </button>
             </div>
           </div>
 
           {/* Create User Form */}
-          {showNewUser && isAdmin && (
+          {showNewUser && (
             <form onSubmit={handleCreateUser} className="h-panel p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-[14px] font-semibold">Create User</h2>
@@ -1210,12 +1124,12 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                   </select>
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Web UI Password (optional)</span>
+                  <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Initial password (optional)</span>
                   <input
                     type="password"
                     value={newUserForm.password}
                     onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
-                    placeholder="Optional for Web UI login"
+                    placeholder="User can change later in Account"
                     className="h-input w-full px-2.5 py-1.5"
                   />
                 </label>
@@ -1273,25 +1187,24 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
             </form>
           )}
 
-          {/* User Cards */}
+          {/* User Directory Cards */}
           {users.length === 0 ? (
             <div className="h-panel p-10 text-center space-y-3">
               <Users className="h-8 w-8 mx-auto" style={{ color: 'var(--ink-muted)' }} />
               <div className="text-[15px] font-medium">No users created yet</div>
               <p className="text-[13px] max-w-md mx-auto" style={{ color: 'var(--ink-muted)' }}>
-                Create users to issue revocable API tokens (`hls_...`), set optional token quotas, and attribute logged prompts per user.
+                Create user accounts with roles and optional token quotas. Users can then manage their own credentials and API tokens from Account.
               </p>
-              {isAdmin && (
-                <button onClick={() => setShowNewUser(true)} className="h-btn h-btn-primary px-3.5 py-2">
-                  <UserPlus className="h-4 w-4" /> Create First User
-                </button>
-              )}
+              <button onClick={() => setShowNewUser(true)} className="h-btn h-btn-primary px-3.5 py-2">
+                <UserPlus className="h-4 w-4" /> Create First User
+              </button>
             </div>
           ) : (
             <div className="space-y-3">
               {users.map((u) => {
-                const expanded = expandedUsers[u.id] ?? true;
-                const tokDraft = newTokenDraft[u.id] || { name: '', days: '' };
+                const activeTokens = (u.tokens || []).filter(
+                  (t) => t.enabled && !(t.expires_at_ms > 0 && Date.now() > t.expires_at_ms)
+                ).length;
                 const dailyPct =
                   u.quota.daily_token_limit > 0
                     ? Math.min(100, Math.round((u.usage.daily_tokens / u.quota.daily_token_limit) * 100))
@@ -1304,60 +1217,58 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                 return (
                   <div key={u.id} className="h-panel overflow-hidden">
                     <div className="p-4 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedUsers((prev) => ({ ...prev, [u.id]: !expanded }))}
-                          className="h-btn h-btn-ghost p-1"
-                        >
-                          {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                        </button>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[15px] font-semibold">{u.display_name || u.username}</span>
-                            <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-                              @{u.username}
-                            </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[15px] font-semibold">{u.display_name || u.username}</span>
+                          <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                            @{u.username}
+                          </span>
+                          <span
+                            className="rounded px-1.5 py-0.5 font-mono text-[11px] uppercase font-medium"
+                            style={
+                              u.role === 'admin'
+                                ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                                : { backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }
+                            }
+                          >
+                            {u.role}
+                          </span>
+                          {!u.enabled && (
                             <span
-                              className="rounded px-1.5 py-0.5 font-mono text-[11px] uppercase font-medium"
-                              style={
-                                u.role === 'admin'
-                                  ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
-                                  : { backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }
-                              }
+                              className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                              style={{ backgroundColor: 'var(--status-err-soft)', color: 'var(--status-err-text)' }}
                             >
-                              {u.role}
+                              Disabled
                             </span>
-                            {!u.enabled && (
-                              <span
-                                className="rounded px-1.5 py-0.5 font-mono text-[11px]"
-                                style={{ backgroundColor: 'var(--status-err-soft)', color: 'var(--status-err-text)' }}
-                              >
-                                Disabled
-                              </span>
-                            )}
-                            {u.has_password && (
-                              <span
-                                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px]"
-                                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
-                                title="Web UI login password configured"
-                              >
-                                <Lock className="h-2.5 w-2.5" /> Password
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-3 font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
-                            <span>{fmtNum(u.usage.total_requests)} reqs</span>
-                            <span>
-                              {fmtNum(u.usage.prompt_tokens)} in / {fmtNum(u.usage.completion_tokens)} out
+                          )}
+                          {u.has_password && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
+                              title="Web UI login password configured"
+                            >
+                              <Lock className="h-2.5 w-2.5" /> Password
                             </span>
-                            <span style={{ color: 'var(--accent-text)' }}>
-                              {fmtNum(u.usage.total_tokens)} total tok
-                            </span>
-                            <span style={{ color: 'var(--ink-muted)' }}>
-                              Last: {fmtTime(u.usage.last_used_ms)}
-                            </span>
-                          </div>
+                          )}
+                          <span
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                            style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
+                            title="Active personal API tokens (managed in user Account)"
+                          >
+                            <KeyRound className="h-2.5 w-2.5" /> {activeTokens} active key{activeTokens === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
+                          <span>{fmtNum(u.usage.total_requests)} reqs</span>
+                          <span>
+                            {fmtNum(u.usage.prompt_tokens)} in / {fmtNum(u.usage.completion_tokens)} out
+                          </span>
+                          <span style={{ color: 'var(--accent-text)' }}>
+                            {fmtNum(u.usage.total_tokens)} total tok
+                          </span>
+                          <span style={{ color: 'var(--ink-muted)' }}>
+                            Last: {fmtTime(u.usage.last_used_ms)}
+                          </span>
                         </div>
                       </div>
 
@@ -1372,36 +1283,32 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                         >
                           <FileSearch className="h-3.5 w-3.5" /> Logs
                         </button>
-                        {isAdmin && (
-                          <>
-                            <button
-                              onClick={() => (editingUserId === u.id ? setEditingUserId(null) : beginEditUser(u))}
-                              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              onClick={() => void handleResetUsage(u)}
-                              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
-                              title="Reset usage counters"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              onClick={() => void handleToggleUserEnabled(u)}
-                              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
-                            >
-                              {u.enabled ? 'Disable' : 'Enable'}
-                            </button>
-                            <button
-                              onClick={() => void handleDeleteUser(u)}
-                              className="h-btn h-btn-danger px-2 py-1.5 text-[12px]"
-                              aria-label={`Delete ${u.username}`}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </>
-                        )}
+                        <button
+                          onClick={() => (editingUserId === u.id ? setEditingUserId(null) : beginEditUser(u))}
+                          className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => void handleResetUsage(u)}
+                          className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
+                          title="Reset usage counters"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          onClick={() => void handleToggleUserEnabled(u)}
+                          className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12px]"
+                        >
+                          {u.enabled ? 'Disable' : 'Enable'}
+                        </button>
+                        <button
+                          onClick={() => void handleDeleteUser(u)}
+                          className="h-btn h-btn-danger px-2.5 py-1.5 text-[12px]"
+                          aria-label={`Delete ${u.username}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
 
@@ -1460,12 +1367,20 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                     )}
 
                     {/* Inline Edit User Drawer */}
-                    {editingUserId === u.id && isAdmin && (
+                    {editingUserId === u.id && (
                       <div
                         className="border-t p-4 space-y-3"
                         style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                       >
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                          <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Username</span>
+                            <input
+                              value={editUserForm.username}
+                              onChange={(e) => setEditUserForm({ ...editUserForm, username: e.target.value })}
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
                           <label className="space-y-1">
                             <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Display name</span>
                             <input
@@ -1486,20 +1401,12 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                             </select>
                           </label>
                           <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>New password (blank = keep)</span>
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Reset password (blank = keep)</span>
                             <input
                               type="password"
                               value={editUserForm.password}
                               onChange={(e) => setEditUserForm({ ...editUserForm, password: e.target.value })}
                               placeholder="Leave blank to keep"
-                              className="h-input w-full px-2.5 py-1.5"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Notes</span>
-                            <input
-                              value={editUserForm.notes}
-                              onChange={(e) => setEditUserForm({ ...editUserForm, notes: e.target.value })}
                               className="h-input w-full px-2.5 py-1.5"
                             />
                           </label>
@@ -1533,6 +1440,14 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                               className="h-input w-full px-2.5 py-1.5 font-mono"
                             />
                           </label>
+                          <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Notes</span>
+                            <input
+                              value={editUserForm.notes}
+                              onChange={(e) => setEditUserForm({ ...editUserForm, notes: e.target.value })}
+                              className="h-input w-full px-2.5 py-1.5"
+                            />
+                          </label>
                         </div>
                         <div className="flex justify-end gap-2">
                           <button onClick={() => setEditingUserId(null)} className="h-btn h-btn-secondary px-3 py-1.5">
@@ -1544,124 +1459,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                         </div>
                       </div>
                     )}
-
-                    {/* Per-User API Tokens Section */}
-                    {expanded && (
-                      <div className="border-t p-4 space-y-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 text-[12.5px] font-semibold">
-                            <KeyRound className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
-                            API Tokens ({u.tokens.length})
-                          </span>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={tokDraft.name}
-                              onChange={(e) =>
-                                setNewTokenDraft((prev) => ({
-                                  ...prev,
-                                  [u.id]: { ...tokDraft, name: e.target.value },
-                                }))
-                              }
-                              placeholder="Token label (e.g. Cursor, CI)"
-                              className="h-input px-2.5 py-1 text-[12.5px] w-48"
-                            />
-                            <input
-                              type="number"
-                              min="0"
-                              value={tokDraft.days}
-                              onChange={(e) =>
-                                setNewTokenDraft((prev) => ({
-                                  ...prev,
-                                  [u.id]: { ...tokDraft, days: e.target.value },
-                                }))
-                              }
-                              placeholder="Expiry days"
-                              title="Optional expiry in days (blank = never)"
-                              className="h-input px-2 py-1 text-[12.5px] font-mono w-28"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handleCreateToken(u)}
-                              className="h-btn h-btn-primary px-2.5 py-1.5 text-[12px]"
-                            >
-                              <Plus className="h-3.5 w-3.5" /> Generate Token
-                            </button>
-                          </div>
-                        </div>
-
-                        {u.tokens.length === 0 ? (
-                          <div className="text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
-                            No API tokens issued for {u.username} yet.
-                          </div>
-                        ) : (
-                          <div className="overflow-x-auto">
-                            <table className="w-full text-left border-collapse text-[12.5px]">
-                              <thead>
-                                <tr
-                                  className="border-b text-[11px] font-mono uppercase"
-                                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
-                                >
-                                  <th className="py-1.5 pr-3">Name</th>
-                                  <th className="py-1.5 pr-3">Prefix</th>
-                                  <th className="py-1.5 pr-3">Status</th>
-                                  <th className="py-1.5 pr-3 text-right">Requests</th>
-                                  <th className="py-1.5 pr-3 text-right">Tokens (in / out)</th>
-                                  <th className="py-1.5 pr-3">Last Used</th>
-                                  <th className="py-1.5 text-right">Actions</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-                                {u.tokens.map((t) => {
-                                  const expired = t.expires_at_ms > 0 && Date.now() > t.expires_at_ms;
-                                  return (
-                                    <tr key={t.id}>
-                                      <td className="py-2 pr-3 font-medium">{t.name}</td>
-                                      <td className="py-2 pr-3 font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
-                                        {t.prefix}
-                                      </td>
-                                      <td className="py-2 pr-3 font-mono text-[11.5px]">
-                                        {expired ? (
-                                          <span style={{ color: 'var(--status-err-text)' }}>Expired</span>
-                                        ) : t.enabled ? (
-                                          <span style={{ color: 'var(--status-ok-text)' }}>Active</span>
-                                        ) : (
-                                          <span style={{ color: 'var(--status-err-text)' }}>Revoked</span>
-                                        )}
-                                      </td>
-                                      <td className="py-2 pr-3 text-right font-mono tabular-nums">
-                                        {fmtNum(t.total_requests)}
-                                      </td>
-                                      <td className="py-2 pr-3 text-right font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
-                                        {fmtNum(t.prompt_tokens)} / {fmtNum(t.completion_tokens)}
-                                      </td>
-                                      <td className="py-2 pr-3 font-mono text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
-                                        {fmtTime(t.last_used_ms)}
-                                      </td>
-                                      <td className="py-2 text-right space-x-1.5 whitespace-nowrap">
-                                        <button
-                                          onClick={() => void handleToggleToken(u, t)}
-                                          className="h-btn h-btn-secondary px-2 py-1 text-[11.5px]"
-                                        >
-                                          {t.enabled ? 'Revoke' : 'Enable'}
-                                        </button>
-                                        <button
-                                          onClick={() => void handleDeleteToken(u, t)}
-                                          className="h-btn h-btn-danger px-2 py-1 text-[11.5px]"
-                                          aria-label={`Delete token ${t.name}`}
-                                        >
-                                          <Trash2 className="h-3 w-3" />
-                                        </button>
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
                 );
               })}
@@ -1671,26 +1468,25 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
       )}
 
       {/* ================================================================== */}
-      {/* SUB-TAB 3: AUTHENTICATION & LOGGING SETTINGS                       */}
+      {/* SUB-TAB 3: SERVER AUTHENTICATION & LOGGING POLICY                  */}
       {/* ================================================================== */}
-      {subTab === 'settings' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {subTab === 'settings' && isAdmin && (
+        <div className="max-w-2xl">
           <div className="h-panel p-5 space-y-4">
             <div className="flex items-center gap-2">
               <Shield className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
-              <h2 className="text-[15px] font-semibold">Enforcement & Prompt Logging</h2>
+              <h2 className="text-[15px] font-semibold">Enforcement &amp; Prompt Logging Policy</h2>
             </div>
 
             <label className="flex items-start justify-between gap-4 cursor-pointer">
               <div className="space-y-0.5">
                 <div className="text-[13.5px] font-medium">Require API token for /v1/* inference endpoints</div>
                 <p className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-                  When off (progressive mode), valid <code>hls_...</code> tokens attribute usage & enforce quotas while existing unauthenticated local clients continue working as <code>anonymous</code>. When on, all <code>/v1/*</code> POST requests require a valid token (or signed-in UI session).
+                  When off (progressive mode), valid <code>hls_...</code> tokens attribute usage &amp; enforce quotas while existing unauthenticated local clients continue working as <code>anonymous</code>. When on, all <code>/v1/*</code> POST requests require a valid token (or signed-in UI session).
                 </p>
               </div>
               <input
                 type="checkbox"
-                disabled={!isAdmin}
                 checked={settingsDraft.require_api_auth}
                 onChange={(e) => setSettingsDraft({ ...settingsDraft, require_api_auth: e.target.checked })}
                 className="mt-1 h-4 w-4"
@@ -1702,7 +1498,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
               <div className="space-y-0.5">
                 <div className="text-[13.5px] font-medium">Require sign-in for Helios Web Control Plane</div>
                 <p className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-                  Protects <code>/api/*</code> and the dashboard behind username/password login. Non-admin users only see their own tokens and prompt logs.
+                  Protects <code>/api/*</code> and the dashboard behind username/password login. Non-admin users only see their own prompt logs and manage their own credentials &amp; API tokens under Account.
                 </p>
                 {!authStatus?.has_admin_with_password && (
                   <div className="mt-1 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--accent-text)' }}>
@@ -1713,7 +1509,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
               </div>
               <input
                 type="checkbox"
-                disabled={!isAdmin || (!authStatus?.has_admin_with_password && !settingsDraft.require_ui_auth)}
+                disabled={!authStatus?.has_admin_with_password && !settingsDraft.require_ui_auth}
                 checked={settingsDraft.require_ui_auth}
                 onChange={(e) => setSettingsDraft({ ...settingsDraft, require_ui_auth: e.target.checked })}
                 className="mt-1 h-4 w-4"
@@ -1723,14 +1519,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
 
             <label className="flex items-start justify-between gap-4 cursor-pointer border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
               <div className="space-y-0.5">
-                <div className="text-[13.5px] font-medium">Log prompt requests & model responses</div>
+                <div className="text-[13.5px] font-medium">Log prompt requests &amp; model responses</div>
                 <p className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                   Persists structured messages, responses, reasoning traces, token counts, and latencies to <code>audit_logs.jsonl</code> alongside <code>helios.json</code>.
                 </p>
               </div>
               <input
                 type="checkbox"
-                disabled={!isAdmin}
                 checked={settingsDraft.log_prompts}
                 onChange={(e) => setSettingsDraft({ ...settingsDraft, log_prompts: e.target.checked })}
                 className="mt-1 h-4 w-4"
@@ -1745,7 +1540,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                   type="number"
                   min={50}
                   max={20000}
-                  disabled={!isAdmin}
                   value={settingsDraft.log_max_entries}
                   onChange={(e) => setSettingsDraft({ ...settingsDraft, log_max_entries: Number(e.target.value) })}
                   className="h-input w-full px-2.5 py-1.5 font-mono"
@@ -1758,7 +1552,6 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
                   min={2048}
                   max={524288}
                   step={4096}
-                  disabled={!isAdmin}
                   value={settingsDraft.log_max_body_chars}
                   onChange={(e) => setSettingsDraft({ ...settingsDraft, log_max_body_chars: Number(e.target.value) })}
                   className="h-input w-full px-2.5 py-1.5 font-mono"
@@ -1766,58 +1559,15 @@ export const AccessPage: React.FC<AccessPageProps> = ({ authStatus, onAuthStatus
               </label>
             </div>
 
-            {isAdmin && (
-              <div className="flex justify-end pt-2">
-                <button
-                  disabled={savingSettings}
-                  onClick={() => void handleSaveSettings()}
-                  className="h-btn h-btn-primary px-4 py-2"
-                >
-                  {savingSettings ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-                  Save Settings
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Browser Active API Token Card */}
-          <div className="h-panel p-5 space-y-4">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
-              <h2 className="text-[15px] font-semibold">Browser Playground / Studio API Token</h2>
-            </div>
-            <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-              Optionally paste one of your <code>hls_...</code> user API tokens here so requests sent from Helios Chat Playground and Studio are attributed directly to that token (stored only in your browser&apos;s <code>localStorage</code>). Leave empty to use your signed-in Web UI session or anonymous mode.
-            </p>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={activeTokenInput}
-                onChange={(e) => setActiveTokenInput(e.target.value)}
-                placeholder="hls_..."
-                className="h-input flex-1 px-2.5 py-1.5 font-mono"
-              />
+            <div className="flex justify-end pt-2">
               <button
-                onClick={() => {
-                  setActiveApiToken(activeTokenInput.trim());
-                  notify('ok', activeTokenInput.trim() ? 'Saved active Playground API token' : 'Cleared Playground API token');
-                }}
-                className="h-btn h-btn-primary px-3 py-1.5"
+                disabled={savingSettings}
+                onClick={() => void handleSaveSettings()}
+                className="h-btn h-btn-primary px-4 py-2"
               >
-                Save
+                {savingSettings ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                Save Settings
               </button>
-              {activeTokenInput && (
-                <button
-                  onClick={() => {
-                    setActiveTokenInput('');
-                    setActiveApiToken('');
-                    notify('ok', 'Cleared Playground API token');
-                  }}
-                  className="h-btn h-btn-secondary px-3 py-1.5"
-                >
-                  Clear
-                </button>
-              )}
             </div>
           </div>
         </div>

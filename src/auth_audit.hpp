@@ -710,33 +710,67 @@ public:
         save_locked();
     }
 
+    bool get_user_by_id(const std::string& user_id, UserRecord& out) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& u : users_) {
+            if (u.id == user_id) {
+                out = u;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Self-service credential & profile update for an authenticated user.
+    // Requires current_password verification whenever a password is already set.
+    bool update_self_credentials(const std::string& user_id, const JsonVal& body,
+                                 UserRecord& out, std::string& err_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto* u = find_user_locked(user_id);
+        if (!u) { err_out = "User not found."; return false; }
+
+        if (body.has("username") && body.at("username").type == JsonVal::J_STR) {
+            std::string uname = body.at("username").str;
+            if (!validate_username_locked(uname, u->id, err_out)) return false;
+            u->username = uname;
+        }
+        if (body.has("display_name") && body.at("display_name").type == JsonVal::J_STR) {
+            u->display_name = body.at("display_name").str.empty() ? u->username : body.at("display_name").str;
+        }
+        if (body.has("notes") && body.at("notes").type == JsonVal::J_STR) {
+            u->notes = body.at("notes").str;
+        }
+        std::string new_pw;
+        if (body.has("new_password") && body.at("new_password").type == JsonVal::J_STR) {
+            new_pw = body.at("new_password").str;
+        } else if (body.has("password") && body.at("password").type == JsonVal::J_STR) {
+            new_pw = body.at("password").str;
+        }
+        if (!new_pw.empty()) {
+            if (new_pw.size() < 4) {
+                err_out = "New password must be at least 4 characters.";
+                return false;
+            }
+            if (!u->password_hash.empty()) {
+                std::string cur_pw = (body.has("current_password") && body.at("current_password").type == JsonVal::J_STR)
+                                         ? body.at("current_password").str : "";
+                if (!verify_password(cur_pw, u->password_hash)) {
+                    err_out = "Current password is incorrect.";
+                    return false;
+                }
+            }
+            u->password_hash = hash_password(new_pw);
+        }
+        out = *u;
+        save_locked();
+        return true;
+    }
+
     // ---- User CRUD ----
     bool create_user(const JsonVal& body, UserRecord& out, std::string& err_out) {
         std::lock_guard<std::mutex> lk(mu_);
         std::string uname = (body.has("username") && body.at("username").type == JsonVal::J_STR) ? body.at("username").str : "";
-        while (!uname.empty() && std::isspace(static_cast<unsigned char>(uname.front()))) uname.erase(uname.begin());
-        while (!uname.empty() && std::isspace(static_cast<unsigned char>(uname.back()))) uname.pop_back();
-        if (uname.empty() || uname.size() > 64) {
-            err_out = "Username must be 1..64 characters.";
-            return false;
-        }
-        for (char c : uname) {
-            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '@')) {
-                err_out = "Username may only contain letters, digits, and - _ . @";
-                return false;
-            }
-        }
-        std::string uname_l = to_lower_copy(uname);
-        if (uname_l == "anonymous") {
-            err_out = "Username 'anonymous' is reserved.";
-            return false;
-        }
-        for (const auto& u : users_) {
-            if (to_lower_copy(u.username) == uname_l) {
-                err_out = "User '" + uname + "' already exists.";
-                return false;
-            }
-        }
+        if (!validate_username_locked(uname, "", err_out)) return false;
 
         UserRecord u;
         u.id = "usr_" + random_hex(8);
@@ -774,6 +808,11 @@ public:
         if (!u) { err_out = "User not found."; return false; }
 
         UserRecord backup = *u;
+        if (body.has("username") && body.at("username").type == JsonVal::J_STR && !body.at("username").str.empty()) {
+            std::string uname = body.at("username").str;
+            if (!validate_username_locked(uname, u->id, err_out)) return false;
+            u->username = uname;
+        }
         if (body.has("display_name") && body.at("display_name").type == JsonVal::J_STR) u->display_name = body.at("display_name").str;
         if (body.has("role") && body.at("role").type == JsonVal::J_STR) u->role = (body.at("role").str == "admin") ? "admin" : "user";
         if (body.has("enabled") && body.at("enabled").type == JsonVal::J_BOOL) u->enabled = body.at("enabled").b;
@@ -995,6 +1034,33 @@ private:
     UserRecord* find_user_locked(const std::string& id) {
         for (auto& u : users_) if (u.id == id) return &u;
         return nullptr;
+    }
+
+    bool validate_username_locked(std::string& uname, const std::string& ignore_user_id, std::string& err_out) const {
+        while (!uname.empty() && std::isspace(static_cast<unsigned char>(uname.front()))) uname.erase(uname.begin());
+        while (!uname.empty() && std::isspace(static_cast<unsigned char>(uname.back()))) uname.pop_back();
+        if (uname.empty() || uname.size() > 64) {
+            err_out = "Username must be 1..64 characters.";
+            return false;
+        }
+        for (char c : uname) {
+            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '@')) {
+                err_out = "Username may only contain letters, digits, and - _ . @";
+                return false;
+            }
+        }
+        std::string uname_l = to_lower_copy(uname);
+        if (uname_l == "anonymous") {
+            err_out = "Username 'anonymous' is reserved.";
+            return false;
+        }
+        for (const auto& u : users_) {
+            if (u.id != ignore_user_id && to_lower_copy(u.username) == uname_l) {
+                err_out = "User '" + uname + "' already exists.";
+                return false;
+            }
+        }
+        return true;
     }
 
     bool has_admin_with_password_locked() const {
