@@ -77,16 +77,32 @@ struct ModelProfile {
     std::string cwd;
     std::map<std::string, std::string> env;
 
-    // Proxy / shared health & lifecycle hooks
+    // Proxy / multi-node remote worker pool & shared health/lifecycle hooks
     std::string  proxy_url;
+    std::vector<std::string> proxy_urls; // optional multi-node remote worker endpoints (load-balanced + failover)
     std::string  health_path = "/health";
     HttpHookSpec start_hook;
     HttpHookSpec evict_hook;
+
+    // Optional per-model fallback chain (ordered model IDs to try if load/upstream fails)
+    std::vector<std::string> fallback_models;
 
     // Request rewriting & sampling overrides (llama-swap parity: useModelName / stripParams / setParams)
     std::string use_model_name;
     std::vector<std::string> strip_params;
     std::map<std::string, JsonVal> override_params;
+
+    std::vector<std::string> effective_proxy_urls() const {
+        if (!proxy_urls.empty()) return proxy_urls;
+        if (!proxy_url.empty()) return {proxy_url};
+        return {};
+    }
+};
+
+struct ModelRoute {
+    std::string name;                  // virtual alias e.g. "default", "fast", "coding", "claude-sonnet-4-5", "gpt-4o"
+    std::vector<std::string> targets;  // ordered candidate model IDs
+    std::string strategy = "fallback"; // "fallback" | "round_robin"
 };
 
 struct HubConfig {
@@ -96,6 +112,7 @@ struct HubConfig {
     std::string compact_dir = "/run/halogen-compact";
     std::string models_scan_dir = "/models";
     std::vector<ModelProfile> models;
+    std::vector<ModelRoute>   routes;
 
     const ModelProfile* find_by_id_or_alias(const std::string& name) const {
         for (const auto& m : models) {
@@ -107,6 +124,50 @@ struct HubConfig {
             }
         }
         return nullptr;
+    }
+
+    const ModelRoute* find_route(const std::string& name) const {
+        for (const auto& r : routes) {
+            if (r.name == name) return &r;
+        }
+        return nullptr;
+    }
+
+    // Resolve a requested model name, alias, or virtual route into an ordered list of candidate model IDs.
+    std::vector<std::string> resolve_candidate_chain(const std::string& name, std::string* strategy_out = nullptr) const {
+        std::vector<std::string> out;
+        auto push_unique = [&](const std::string& id) {
+            if (id.empty()) return;
+            for (const auto& ex : out) if (ex == id) return;
+            out.push_back(id);
+        };
+        auto expand_profile = [&](const ModelProfile* m) {
+            if (!m) return;
+            push_unique(m->id);
+            for (const auto& fb : m->fallback_models) {
+                if (const auto* fm = find_by_id_or_alias(fb)) push_unique(fm->id);
+            }
+        };
+
+        if (const auto* r = find_route(name)) {
+            if (strategy_out) *strategy_out = r->strategy.empty() ? "fallback" : r->strategy;
+            for (const auto& t : r->targets) {
+                expand_profile(find_by_id_or_alias(t));
+            }
+            return out;
+        }
+        if (const auto* m = find_by_id_or_alias(name)) {
+            if (strategy_out) *strategy_out = "fallback";
+            expand_profile(m);
+            return out;
+        }
+        if (name == "default") {
+            if (strategy_out) *strategy_out = "fallback";
+            for (const auto& m : models) {
+                if (m.runner != "npu") push_unique(m.id);
+            }
+        }
+        return out;
     }
 
     bool validate(std::string& err_out) const {
@@ -148,8 +209,8 @@ struct HubConfig {
                 err_out = "Command model '" + m.id + "' requires command";
                 return false;
             }
-            if (m.runner == "proxy" && m.proxy_url.empty()) {
-                err_out = "Proxy model '" + m.id + "' requires proxy_url";
+            if (m.runner == "proxy" && m.proxy_url.empty() && m.proxy_urls.empty()) {
+                err_out = "Proxy model '" + m.id + "' requires proxy_url or proxy_urls";
                 return false;
             }
             if (m.context_length < 2048) {
@@ -243,6 +304,8 @@ inline JsonVal model_profile_to_json(const ModelProfile& m) {
         o.obj["env"] = ev;
     }
     if (!m.proxy_url.empty()) o.obj["proxy_url"] = jstr(m.proxy_url);
+    if (!m.proxy_urls.empty()) o.obj["proxy_urls"] = jarr(m.proxy_urls);
+    if (!m.fallback_models.empty()) o.obj["fallback_models"] = jarr(m.fallback_models);
     o.obj["health_path"] = jstr(m.health_path);
     if (m.start_hook.active()) o.obj["start_hook"] = hook_to_json(m.start_hook);
     if (m.evict_hook.active()) o.obj["evict_hook"] = hook_to_json(m.evict_hook);
@@ -328,6 +391,8 @@ inline ModelProfile model_profile_from_json(const JsonVal& o) {
         }
     }
     m.proxy_url = gs("proxy_url");
+    m.proxy_urls = ga("proxy_urls");
+    m.fallback_models = ga("fallback_models");
     m.health_path = gs("health_path", "/health");
     if (o.has("start_hook")) m.start_hook = hook_from_json(o.at("start_hook"));
     if (o.has("evict_hook")) m.evict_hook = hook_from_json(o.at("evict_hook"));
@@ -352,6 +417,19 @@ inline JsonVal hub_config_to_json(const HubConfig& cfg) {
     JsonVal arr; arr.type = JsonVal::J_ARR;
     for (const auto& m : cfg.models) arr.arr.push_back(model_profile_to_json(m));
     o.obj["models"] = arr;
+    if (!cfg.routes.empty()) {
+        JsonVal rarr; rarr.type = JsonVal::J_ARR;
+        for (const auto& r : cfg.routes) {
+            JsonVal ro; ro.type = JsonVal::J_OBJ;
+            ro.obj["name"] = jstr(r.name);
+            ro.obj["strategy"] = jstr(r.strategy.empty() ? "fallback" : r.strategy);
+            JsonVal tarr; tarr.type = JsonVal::J_ARR;
+            for (const auto& t : r.targets) tarr.arr.push_back(jstr(t));
+            ro.obj["targets"] = std::move(tarr);
+            rarr.arr.push_back(std::move(ro));
+        }
+        o.obj["routes"] = std::move(rarr);
+    }
     return o;
 }
 
@@ -371,6 +449,22 @@ inline bool hub_config_from_json_str(const std::string& raw, HubConfig& out, std
     if (root.has("models") && root.at("models").type == JsonVal::J_ARR) {
         for (const auto& item : root.at("models").arr) {
             cfg.models.push_back(model_profile_from_json(item));
+        }
+    }
+    if (root.has("routes") && root.at("routes").type == JsonVal::J_ARR) {
+        for (const auto& item : root.at("routes").arr) {
+            if (item.type != JsonVal::J_OBJ) continue;
+            ModelRoute r;
+            if (item.has("name") && item.at("name").type == JsonVal::J_STR) r.name = item.at("name").str;
+            if (item.has("strategy") && item.at("strategy").type == JsonVal::J_STR && !item.at("strategy").str.empty()) {
+                r.strategy = item.at("strategy").str;
+            }
+            if (item.has("targets") && item.at("targets").type == JsonVal::J_ARR) {
+                for (const auto& t : item.at("targets").arr) {
+                    if (t.type == JsonVal::J_STR && !t.str.empty()) r.targets.push_back(t.str);
+                }
+            }
+            if (!r.name.empty() && !r.targets.empty()) cfg.routes.push_back(std::move(r));
         }
     }
     if (!cfg.validate(err)) return false;

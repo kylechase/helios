@@ -9,6 +9,7 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
+import { heliosApi } from '../lib/api';
 import type { TelemetryPoint } from '../hooks/useHeliosEvents';
 import type { LogEntry, ManagedModel, SystemTelemetry } from '../types/helios';
 
@@ -79,7 +80,26 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   const [copiedLogs, setCopiedLogs] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [metricsSummary, setMetricsSummary] = useState<Awaited<ReturnType<typeof heliosApi.getMetricsSummary>> | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await heliosApi.getMetricsSummary();
+        if (alive) setMetricsSummary(res);
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void poll();
+    const id = window.setInterval(() => void poll(), 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
 
   const hubMode = !!system?.hub_mode;
   const totalRam = system?.memory?.total_gb || 128;
@@ -336,6 +356,71 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Latency Histograms (TTFT / TPOT / E2E p50·p95·p99) & Per-Model Breakdown */}
+      {metricsSummary && (
+        <section className="h-panel overflow-hidden">
+          <div
+            className="flex items-center justify-between px-4 py-2.5 border-b text-[12.5px]"
+            style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+          >
+            <span className="font-semibold">Inference Latency Histograms</span>
+            <span className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+              {metricsSummary.requests_completed.toLocaleString()} completed · {metricsSummary.requests_cancelled.toLocaleString()} cancelled · /metrics
+            </span>
+          </div>
+          <div
+            className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            {(
+              [
+                ['TTFT (Time to First Token)', metricsSummary.ttft],
+                ['TPOT (Time / Output Token)', metricsSummary.tpot],
+                ['E2E Request Duration', metricsSummary.e2e],
+              ] as const
+            ).map(([label, h]) => (
+              <div key={label} className="p-3.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                  <span>{label}</span>
+                  <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                    n={h.count}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[12px] tabular-nums">
+                  <div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p50</div>
+                    <div className="font-semibold">{h.count ? `${h.p50_ms.toFixed(1)} ms` : '—'}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p95</div>
+                    <div className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                      {h.count ? `${h.p95_ms.toFixed(1)} ms` : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p99</div>
+                    <div className="font-semibold">{h.count ? `${h.p99_ms.toFixed(1)} ms` : '—'}</div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+          {metricsSummary.by_model.length > 0 && (
+            <div
+              className="border-t px-4 py-2 flex flex-wrap gap-3 font-mono text-[11.5px] tabular-nums"
+              style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+            >
+              {metricsSummary.by_model.map((m) => (
+                <span key={m.model} style={{ color: 'var(--ink-secondary)' }}>
+                  <strong style={{ color: 'var(--ink-primary)' }}>{m.model}</strong>: {m.requests} req ·{' '}
+                  {(m.prompt_tokens + m.completion_tokens).toLocaleString()} tok
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {showRawTelemetry && system && (
         <section className="h-panel p-4 space-y-2">

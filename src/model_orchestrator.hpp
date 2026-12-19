@@ -277,16 +277,60 @@ public:
 
     std::string resolve_model_id(const std::string& name_or_alias) const {
         std::lock_guard<std::mutex> lk(mu_);
-        if (const auto* m = config_.find_by_id_or_alias(name_or_alias)) return m->id;
+        auto chain = config_.resolve_candidate_chain(name_or_alias);
+        return chain.empty() ? "" : chain[0];
+    }
+
+    std::vector<std::string> resolve_candidates(const std::string& name_or_route, std::string* strategy_out = nullptr) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return config_.resolve_candidate_chain(name_or_route, strategy_out);
+    }
+
+    // Pick the first currently READY non-NPU model (great for /v1/tokenize & default routing without swapping)
+    std::string find_ready_chat_model() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& m : config_.models) {
+            if (m.runner == "npu") continue;
+            auto it = slots_.find(m.id);
+            if (it != slots_.end() && it->second->state == ModelRunState::READY) return m.id;
+        }
         return "";
+    }
+
+    struct ReadyEndpoint {
+        bool        ready = false;
+        std::string model_id;
+        std::string runner;
+        std::string host;
+        int         port = 0;
+    };
+
+    ReadyEndpoint get_ready_endpoint(const std::string& name_or_route) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto chain = config_.resolve_candidate_chain(name_or_route);
+        for (const auto& id : chain) {
+            auto it = slots_.find(id);
+            if (it != slots_.end() && it->second->state == ModelRunState::READY && it->second->upstream_port > 0) {
+                return {true, id, it->second->profile.runner, it->second->upstream_host, it->second->upstream_port};
+            }
+        }
+        return {};
     }
 
     std::vector<std::string> list_advertised_names() const {
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<std::string> out;
+        auto push_u = [&](const std::string& s) {
+            if (s.empty()) return;
+            for (const auto& ex : out) if (ex == s) return;
+            out.push_back(s);
+        };
         for (const auto& m : config_.models) {
-            out.push_back(m.id);
-            for (const auto& a : m.aliases) if (!a.empty()) out.push_back(a);
+            push_u(m.id);
+            for (const auto& a : m.aliases) push_u(a);
+        }
+        for (const auto& r : config_.routes) {
+            push_u(r.name);
         }
         return out;
     }
@@ -297,28 +341,69 @@ public:
         std::string host;
         int         port = 0;
         std::string error;
+        bool        used_fallback = false;
     };
 
-    // Acquire a ready upstream endpoint for model_id (auto-loading & evicting as needed, coalescing concurrent callers).
+    // Acquire a ready upstream endpoint for model_id or virtual route with automatic fallback & multi-node pooling.
     Lease acquire(const std::string& name_or_alias) {
-        std::string id = resolve_model_id(name_or_alias);
-        if (id.empty()) {
-            return {false, "", "", 0, "Unknown model: " + name_or_alias};
+        std::string strategy = "fallback";
+        auto candidates = resolve_candidates(name_or_alias, &strategy);
+        if (candidates.empty()) {
+            return {false, "", "", 0, "Unknown model: " + name_or_alias, false};
         }
-        std::string err;
-        if (!ensure_loaded(id, err)) {
-            return {false, id, "", 0, err};
+        if (strategy == "round_robin" && candidates.size() > 1) {
+            size_t shift = size_t(rr_counter_.fetch_add(1, std::memory_order_relaxed)) % candidates.size();
+            std::rotate(candidates.begin(), candidates.begin() + std::ptrdiff_t(shift), candidates.end());
         }
+
+        std::string last_err;
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            const std::string& id = candidates[ci];
+            std::string err;
+            if (!ensure_loaded(id, err)) {
+                last_err = err;
+                if (ci + 1 < candidates.size()) {
+                    logs.push("hub", "[helios-hub] Falling back from '" + id + "' to '" + candidates[ci + 1] + "' (" + err + ")", "warn");
+                }
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = slots_.find(id);
+            if (it == slots_.end() || it->second->state != ModelRunState::READY) {
+                last_err = "Model became unavailable after load";
+                continue;
+            }
+            auto& s = *it->second;
+            std::string h = s.upstream_host;
+            int p = s.upstream_port;
+            // Multi-node remote worker pool round-robin selection for proxy runners with multiple URLs
+            if (s.profile.runner == "proxy") {
+                auto urls = s.profile.effective_proxy_urls();
+                if (urls.size() > 1) {
+                    int64_t now = now_ms();
+                    size_t start_i = size_t(rr_counter_.fetch_add(1, std::memory_order_relaxed)) % urls.size();
+                    for (size_t k = 0; k < urls.size(); ++k) {
+                        const std::string& ustr = urls[(start_i + k) % urls.size()];
+                        auto fi = node_cooldown_until_ms_.find(ustr);
+                        if (fi != node_cooldown_until_ms_.end() && now < fi->second) continue;
+                        ParsedUrl pu = parse_http_url(ustr);
+                        if (pu.valid) { h = pu.host; p = pu.port; break; }
+                    }
+                }
+            }
+            s.active_requests++;
+            s.total_requests++;
+            s.last_used_ms = now_ms();
+            return {true, id, h, p, "", ci > 0};
+        }
+        return {false, candidates[0], "", 0, last_err.empty() ? "No candidate model available" : last_err, false};
+    }
+
+    void mark_remote_node_unhealthy(const std::string& host, int port, int cooldown_ms = 15000) {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it = slots_.find(id);
-        if (it == slots_.end() || it->second->state != ModelRunState::READY) {
-            return {false, id, "", 0, "Model became unavailable after load"};
-        }
-        auto& s = *it->second;
-        s.active_requests++;
-        s.total_requests++;
-        s.last_used_ms = now_ms();
-        return {true, id, s.upstream_host, s.upstream_port, ""};
+        std::string key = "http://" + host + ":" + std::to_string(port);
+        node_cooldown_until_ms_[key] = now_ms() + cooldown_ms;
+        logs.push("hub", "[helios-hub] Marking remote node " + key + " unhealthy for " + std::to_string(cooldown_ms / 1000) + "s", "warn");
     }
 
     void release(const std::string& model_id) {
@@ -395,31 +480,45 @@ public:
 
         set_slot_progress(id, ModelRunState::LOADING, 10, "Starting worker...");
 
-        // Proxy runner: optional start_hook + health check
+        // Proxy runner: single URL or multi-node remote worker pool with health probe + failover
         if (prof.runner == "proxy") {
-            ParsedUrl pu = parse_http_url(prof.proxy_url);
-            if (!pu.valid) {
-                fail_slot(id, "Invalid proxy_url: " + prof.proxy_url);
-                err_out = "Invalid proxy_url";
+            auto urls = prof.effective_proxy_urls();
+            if (urls.empty()) {
+                fail_slot(id, "No proxy_url or proxy_urls configured");
+                err_out = "No proxy_url configured";
                 return false;
             }
             if (prof.start_hook.active()) {
                 auto sr = http_request_simple(prof.start_hook.method, prof.start_hook.url, prof.start_hook.body, 30000);
                 if (!sr.ok) logs.push(id, "[helios-hub] start_hook warning: " + sr.error, "warn");
             }
-            std::string hurl = "http://" + pu.host + ":" + std::to_string(pu.port) + prof.health_path;
-            if (!wait_for_health(id, -1, hurl, prof.startup_timeout_s, err_out)) {
+            ParsedUrl chosen;
+            std::string probe_err;
+            for (const auto& ustr : urls) {
+                ParsedUrl pu = parse_http_url(ustr);
+                if (!pu.valid) { probe_err = "Invalid proxy_url: " + ustr; continue; }
+                std::string hurl = "http://" + pu.host + ":" + std::to_string(pu.port) + prof.health_path;
+                int probe_timeout = (urls.size() > 1) ? std::min(prof.startup_timeout_s, 5) : prof.startup_timeout_s;
+                if (wait_for_health(id, -1, hurl, probe_timeout, probe_err)) {
+                    chosen = pu;
+                    break;
+                }
+                mark_remote_node_unhealthy(pu.host, pu.port, 15000);
+                logs.push(id, "[helios-hub] Remote node " + ustr + " failed health check: " + probe_err, "warn");
+            }
+            if (!chosen.valid) {
+                err_out = probe_err.empty() ? "No healthy remote worker node found" : probe_err;
                 fail_slot(id, err_out);
                 return false;
             }
             {
                 std::lock_guard<std::mutex> lk2(mu_);
                 auto& s = *slots_[id];
-                s.upstream_host = pu.host;
-                s.upstream_port = pu.port;
+                s.upstream_host = chosen.host;
+                s.upstream_port = chosen.port;
                 s.state = ModelRunState::READY;
                 s.load_pct = 100;
-                s.load_stage = "Ready";
+                s.load_stage = (urls.size() > 1) ? ("Pool ready (" + std::to_string(urls.size()) + " nodes)") : "Ready";
                 s.loaded_at_ms = now_ms();
                 s.last_used_ms = s.loaded_at_ms;
             }
@@ -739,6 +838,8 @@ private:
     std::condition_variable cv_;
     HubConfig config_;
     std::unordered_map<std::string, std::unique_ptr<ManagedModelSlot>> slots_;
+    std::atomic<uint64_t> rr_counter_{0};
+    std::unordered_map<std::string, int64_t> node_cooldown_until_ms_;
     std::atomic<bool> stop_flag_{false};
     std::thread monitor_thr_;
 

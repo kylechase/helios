@@ -1,9 +1,11 @@
 #pragma once
 #include "auth_audit.hpp"
 #include "config_store.hpp"
+#include "gguf_tokenizer_cache.hpp"
 #include "http_proxy.hpp"
 #include "log_ring.hpp"
 #include "model_orchestrator.hpp"
+#include "realtime_ws.hpp"
 #include "server.hpp"
 #include "sys_telemetry.hpp"
 #include "web_assets.hpp"
@@ -88,6 +90,8 @@ public:
     LogRingBuffer           local_logs;
     AuthStore               auth;
     AuditLogStore           audit;
+    ServerMetrics           metrics;
+    GgufTokenizerCache      tok_cache;
     std::string             data_dir;
     std::string             ui_dir;                 // optional --ui-dir live override
     std::string             version_str = "helios-2.0";
@@ -142,10 +146,14 @@ public:
             if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
                                       path == "/v1/completions" || path == "/completions" ||
                                       path == "/v1/responses" || path == "/responses" ||
-                                      path == "/v1/messages" || path == "/messages")) {
-                auto cfg = orchestrator->get_config();
-                for (const auto& m : cfg.models) {
-                    if (m.runner != "npu") { req_model = m.id; break; }
+                                      path == "/v1/messages" || path == "/messages" ||
+                                      path == "/api/chat" || path == "/api/generate")) {
+                req_model = orchestrator->find_ready_chat_model();
+                if (req_model.empty()) {
+                    auto cfg = orchestrator->get_config();
+                    for (const auto& m : cfg.models) {
+                        if (m.runner != "npu") { req_model = m.id; break; }
+                    }
                 }
             }
             if (!req_model.empty()) {
@@ -155,8 +163,10 @@ public:
             req_model = standalone_model_id;
         }
 
-        // count_tokens shouldn't consume an RPM slot
-        bool count_rpm = (path != "/v1/messages/count_tokens" && path != "/messages/count_tokens");
+        // Tokenize / count_tokens shouldn't consume an RPM slot
+        bool count_rpm = (path != "/v1/messages/count_tokens" && path != "/messages/count_tokens" &&
+                          path != "/v1/tokenize" && path != "/tokenize" &&
+                          path != "/v1/detokenize" && path != "/detokenize");
         auto chk = auth.authenticate_v1(headers_lower, req_model, resolved_model, count_rpm);
         if (chk.allowed) return false;
 
@@ -208,6 +218,8 @@ public:
                                const OpenAIServer::LocalAuditRecord& rec) {
         auto id = auth.resolve_request_identity(headers_lower);
         auth.record_usage(id, rec.prompt_tokens, rec.completion_tokens);
+        metrics.record_http_request(rec.model, rec.endpoint, rec.status, id.username,
+                                    rec.duration_ms, 0.0, rec.prompt_tokens, rec.completion_tokens);
 
         auto st = auth.get_settings();
         if (!st.log_prompts) return;
@@ -377,6 +389,70 @@ public:
                            const std::map<std::string, std::string>& headers_lower,
                            const std::string& body) {
         if (path.rfind("/api/", 0) != 0) return false;
+
+        // Pass Ollama inference endpoints through to v1_auth_gate -> Hub proxy / standalone handler
+        if (path == "/api/chat" || path == "/api/generate" ||
+            path == "/api/embed" || path == "/api/embeddings") {
+            return false;
+        }
+        // Ollama discovery endpoints (/api/version, /api/tags, /api/show)
+        if (method == "GET" && path == "/api/version") {
+            send_api_json(fd, 200, "{\"version\":\"0.6.0-helios\"}");
+            return true;
+        }
+        if (method == "GET" && path == "/api/tags") {
+            if (!orchestrator) return false;
+            auto cfg = orchestrator->get_config();
+            std::ostringstream o;
+            o << "{\"models\":[";
+            bool first = true;
+            auto emit = [&](const std::string& id, double ram_gb, const std::string& quant) {
+                if (id.empty()) return;
+                if (!first) o << ",";
+                first = false;
+                uint64_t bytes = uint64_t(std::max(0.0, ram_gb) * 1024.0 * 1024.0 * 1024.0);
+                o << "{\"name\":\"" << json_escape(id) << "\",\"model\":\"" << json_escape(id)
+                  << "\",\"modified_at\":\"" << ollama_iso_timestamp()
+                  << "\",\"size\":" << bytes << ",\"digest\":\"\",\"details\":{\"format\":\"gguf\",\"family\":\"helios\",\"quantization_level\":\""
+                  << json_escape(quant) << "\"}}";
+            };
+            for (const auto& m : cfg.models) {
+                emit(m.id, m.estimated_ram_gb, m.quant_profile);
+                for (const auto& a : m.aliases) emit(a, m.estimated_ram_gb, m.quant_profile);
+            }
+            for (const auto& r : cfg.routes) emit(r.name, 0.0, "route");
+            if (npu_model_ids_provider) {
+                for (const auto& nid : npu_model_ids_provider()) {
+                    if (!cfg.find_by_id_or_alias(nid)) emit(nid, 1.2, "npu");
+                }
+            }
+            o << "]}";
+            send_api_json(fd, 200, o.str());
+            return true;
+        }
+        if (method == "POST" && path == "/api/show") {
+            if (!orchestrator) return false;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string nm;
+            if (root.type == JsonVal::J_OBJ) {
+                if (root.has("model") && root.at("model").type == JsonVal::J_STR) nm = root.at("model").str;
+                else if (root.has("name") && root.at("name").type == JsonVal::J_STR) nm = root.at("name").str;
+            }
+            std::string res_id = orchestrator->resolve_model_id(nm);
+            auto cfg = orchestrator->get_config();
+            const auto* prof = res_id.empty() ? nullptr : cfg.find_by_id_or_alias(res_id);
+            if (!prof) {
+                send_api_json(fd, 404, "{\"error\":\"model '" + json_escape(nm) + "' not found\"}");
+                return true;
+            }
+            std::ostringstream o;
+            o << "{\"modelfile\":\"\",\"parameters\":\"num_ctx " << prof->context_length << "\",\"template\":\"\","
+              << "\"details\":{\"format\":\"gguf\",\"family\":\"helios\",\"quantization_level\":\"" << json_escape(prof->quant_profile) << "\"},"
+              << "\"model_info\":{\"general.name\":\"" << json_escape(prof->id) << "\",\"helios.context_length\":" << prof->context_length << "}}";
+            send_api_json(fd, 200, o.str());
+            return true;
+        }
 
         // ---- Public Auth endpoints (always accessible even when require_ui_auth is enabled) ----
         AuthIdentity caller = auth.resolve_request_identity(headers_lower);
@@ -672,6 +748,10 @@ public:
             return f;
         };
 
+        if (method == "GET" && path == "/api/metrics/summary") {
+            send_api_json(fd, 200, metrics.summary_json());
+            return true;
+        }
         if (method == "GET" && path == "/api/audit/logs") {
             send_api_json(fd, 200, audit.query_json(build_audit_filter()));
             return true;
@@ -1009,15 +1089,131 @@ public:
             path != "/v1/responses" && path != "/responses" &&
             path != "/v1/messages" && path != "/messages" &&
             path != "/v1/messages/count_tokens" && path != "/messages/count_tokens" &&
+            path != "/v1/tokenize" && path != "/tokenize" &&
+            path != "/v1/detokenize" && path != "/detokenize" &&
             path != "/v1/embeddings" && path != "/embeddings" &&
             path != "/v1/rerank" && path != "/rerank" &&
             path != "/v1/images/generations" && path != "/images/generations" &&
             path != "/v1/audio/speech" && path != "/audio/speech" &&
-            path != "/v1/audio/transcriptions" && path != "/audio/transcriptions") {
+            path != "/v1/audio/transcriptions" && path != "/audio/transcriptions" &&
+            path != "/api/chat" && path != "/api/generate" &&
+            path != "/api/embed" && path != "/api/embeddings") {
             return false;
         }
 
-        // Fast-path Anthropic token counting in Hub mode without loading/waking a model
+        // Helper: resolve a GGUF header tokenizer for exact cold/hot counting without swapping GPU models
+        auto resolve_gguf_tok = [&](const std::string& requested) -> std::pair<std::string, std::shared_ptr<const Qwen4Tokenizer>> {
+            auto cfg = orchestrator->get_config();
+            std::string target = requested;
+            if (target.empty()) target = orchestrator->find_ready_chat_model();
+            if (target.empty()) {
+                for (const auto& m : cfg.models) { if (m.runner != "npu") { target = m.id; break; } }
+            }
+            std::string res_id = target.empty() ? "" : orchestrator->resolve_model_id(target);
+            const auto* prof = res_id.empty() ? nullptr : cfg.find_by_id_or_alias(res_id);
+            if (!prof) return {target, nullptr};
+            std::string gp = GgufTokenizerCache::extract_gguf_path(prof->model_path, prof->command);
+            return {prof->id, tok_cache.get_or_load(gp)};
+        };
+
+        // Fast-path /v1/tokenize & /v1/detokenize in Hub mode (loaded worker -> GGUF header cache -> estimate)
+        if (path == "/v1/tokenize" || path == "/tokenize" || path == "/v1/detokenize" || path == "/detokenize") {
+            bool is_detok = (path == "/v1/detokenize" || path == "/detokenize");
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Request body must be a JSON object\"}}");
+                return true;
+            }
+            std::string req_m = (root.has("model") && root.at("model").type == JsonVal::J_STR) ? root.at("model").str : "";
+            if (req_m.empty()) req_m = orchestrator->find_ready_chat_model();
+            auto ready = req_m.empty() ? ModelOrchestrator::ReadyEndpoint{} : orchestrator->get_ready_endpoint(req_m);
+
+            // 1. Loaded native helios worker -> forward directly to worker /v1/tokenize or /v1/detokenize
+            if (ready.ready && ready.runner == "helios") {
+                std::string url = "http://" + ready.host + ":" + std::to_string(ready.port) +
+                                  (is_detok ? "/v1/detokenize" : "/v1/tokenize");
+                auto r = http_request_simple("POST", url, body, 10000);
+                if (r.ok) { send_api_json(fd, 200, r.body); return true; }
+            }
+            // 2. Loaded llama-server / command worker -> translate to /tokenize or /detokenize
+            if (ready.ready && ready.runner == "command") {
+                if (!is_detok) {
+                    std::string text;
+                    if (root.has("prompt") && root.at("prompt").type == JsonVal::J_STR) text = root.at("prompt").str;
+                    else if (root.has("text") && root.at("text").type == JsonVal::J_STR) text = root.at("text").str;
+                    else if (root.has("content") && root.at("content").type == JsonVal::J_STR) text = root.at("content").str;
+                    else if (root.has("messages") && root.at("messages").type == JsonVal::J_ARR) {
+                        text = format_qwen4_prompt(OpenAIServer::parse_chat_messages(root.at("messages")), false);
+                    }
+                    bool add_sp = !(root.has("add_special") && root.at("add_special").type == JsonVal::J_BOOL && !root.at("add_special").b);
+                    std::string lbody = "{\"content\":\"" + json_escape(text) + "\",\"add_special\":" + (add_sp ? "true" : "false") + "}";
+                    auto r = http_request_simple("POST", "http://" + ready.host + ":" + std::to_string(ready.port) + "/tokenize", lbody, 10000);
+                    if (r.ok) {
+                        JsonParser rjp{r.body, 0};
+                        JsonVal rr = rjp.parse();
+                        if (rr.type == JsonVal::J_OBJ && rr.has("tokens") && rr.at("tokens").type == JsonVal::J_ARR) {
+                            std::ostringstream o;
+                            o << "{\"model\":\"" << json_escape(ready.model_id) << "\",\"exact\":true,\"count\":"
+                              << rr.at("tokens").arr.size() << ",\"tokens\":" << json_stringify(rr.at("tokens")) << "}";
+                            send_api_json(fd, 200, o.str());
+                            return true;
+                        }
+                    }
+                } else {
+                    auto r = http_request_simple("POST", "http://" + ready.host + ":" + std::to_string(ready.port) + "/detokenize", body, 10000);
+                    if (r.ok) {
+                        JsonParser rjp{r.body, 0};
+                        JsonVal rr = rjp.parse();
+                        std::string txt = (rr.type == JsonVal::J_OBJ && rr.has("content") && rr.at("content").type == JsonVal::J_STR)
+                                              ? rr.at("content").str : "";
+                        send_api_json(fd, 200, "{\"model\":\"" + json_escape(ready.model_id) + "\",\"exact\":true,\"text\":\"" + json_escape(txt) + "\"}");
+                        return true;
+                    }
+                }
+            }
+            // 3. Cold GGUF header tokenizer cache (zero GPU weight loading!)
+            auto [resolved_m, tok] = resolve_gguf_tok(req_m);
+            if (!is_detok) {
+                std::string text;
+                if (root.has("prompt") && root.at("prompt").type == JsonVal::J_STR) text = root.at("prompt").str;
+                else if (root.has("text") && root.at("text").type == JsonVal::J_STR) text = root.at("text").str;
+                else if (root.has("content") && root.at("content").type == JsonVal::J_STR) text = root.at("content").str;
+                else if (root.has("messages") && root.at("messages").type == JsonVal::J_ARR) {
+                    text = format_qwen4_prompt(OpenAIServer::parse_chat_messages(root.at("messages")), false);
+                }
+                bool add_sp = !(root.has("add_special") && root.at("add_special").type == JsonVal::J_BOOL && !root.at("add_special").b);
+                if (tok) {
+                    auto ids = tok->encode(text, add_sp);
+                    std::ostringstream o;
+                    o << "{\"model\":\"" << json_escape(resolved_m) << "\",\"exact\":true,\"count\":" << ids.size() << ",\"tokens\":[";
+                    for (size_t i = 0; i < ids.size(); ++i) { if (i) o << ","; o << ids[i]; }
+                    o << "]}";
+                    send_api_json(fd, 200, o.str());
+                } else {
+                    size_t approx = text.empty() ? 0 : std::max<size_t>(1, (text.size() * 10 + 36) / 37);
+                    send_api_json(fd, 200, "{\"model\":\"" + json_escape(resolved_m.empty() ? req_m : resolved_m) +
+                                           "\",\"exact\":false,\"approximate\":true,\"count\":" + std::to_string(approx) + ",\"tokens\":[]}");
+                }
+            } else {
+                if (!root.has("tokens") || root.at("tokens").type != JsonVal::J_ARR) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"Missing 'tokens' array\"}}");
+                    return true;
+                }
+                if (!tok) {
+                    send_api_json(fd, 503, "{\"error\":{\"message\":\"No local GGUF tokenizer available for detokenization\"}}");
+                    return true;
+                }
+                std::string txt;
+                for (const auto& t : root.at("tokens").arr) {
+                    if (t.type == JsonVal::J_NUM) txt += tok->decode_token(int32_t(t.num));
+                }
+                send_api_json(fd, 200, "{\"model\":\"" + json_escape(resolved_m) + "\",\"exact\":true,\"text\":\"" + json_escape(txt) + "\"}");
+            }
+            return true;
+        }
+
+        // Fast-path Anthropic token counting in Hub mode (uses exact GGUF header tokenizer when available!)
         if (path == "/v1/messages/count_tokens" || path == "/messages/count_tokens") {
             JsonParser jp{body, 0};
             JsonVal root = jp.parse();
@@ -1025,11 +1221,29 @@ public:
                 send_api_json(fd, 400, anthropic_error_json("invalid_request_error", "Missing 'messages' field"));
                 return true;
             }
-            int64_t toks = estimate_anthropic_input_tokens(root);
+            std::string req_m = (root.has("model") && root.at("model").type == JsonVal::J_STR) ? root.at("model").str : "";
+            auto [_, tok] = resolve_gguf_tok(req_m);
+            std::function<int(const std::string&)> counter = nullptr;
+            if (tok) counter = [tok](const std::string& s) { return int(tok->encode(s, true).size()); };
+            int64_t toks = estimate_anthropic_input_tokens(root, counter);
             send_api_json(fd, 200, "{\"input_tokens\":" + std::to_string(toks) + "}");
             return true;
         }
 
+        // Ollama /api/embed & /api/embeddings -> fall through to local NPU handler if targeting NPU embed model
+        if (path == "/api/embed" || path == "/api/embeddings") {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string req_m = (root.type == JsonVal::J_OBJ && root.has("model") && root.at("model").type == JsonVal::J_STR)
+                                    ? root.at("model").str : "qwen3-embedding-0.6b";
+            std::string res_m = orchestrator->resolve_model_id(req_m);
+            auto cfg_e = orchestrator->get_config();
+            const auto* p_e = res_m.empty() ? nullptr : cfg_e.find_by_id_or_alias(res_m);
+            if (!p_e || p_e->runner == "npu") return false; // let standalone/NPU Ollama handler serve it!
+        }
+
+        const bool is_ollama_chat = (path == "/api/chat" || path == "/api/generate");
+        const bool is_ollama_gen  = (path == "/api/generate");
         const bool is_anthropic_msg = (path == "/v1/messages" || path == "/messages");
 
         // Extract "model" from JSON body OR multipart form-data (e.g. /v1/audio/transcriptions for phonon-2.5-en)
@@ -1044,14 +1258,17 @@ public:
         } else if (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") {
             req_model = OpenAIServer::extract_multipart_field(body, "model");
         }
-        // If no model specified on chat/completions/messages, default to the first ready/configured helios/command model
+        // If no model specified on chat/completions/messages/ollama, default to currently loaded or first configured model
         if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
                                   path == "/v1/completions" || path == "/completions" ||
                                   path == "/v1/responses" || path == "/responses" ||
-                                  is_anthropic_msg)) {
-            auto cfg = orchestrator->get_config();
-            for (const auto& m : cfg.models) {
-                if (m.runner != "npu") { req_model = m.id; break; }
+                                  is_anthropic_msg || is_ollama_chat)) {
+            req_model = orchestrator->find_ready_chat_model();
+            if (req_model.empty()) {
+                auto cfg = orchestrator->get_config();
+                for (const auto& m : cfg.models) {
+                    if (m.runner != "npu") { req_model = m.id; break; }
+                }
             }
         }
         if (req_model.empty()) return false;
@@ -1067,7 +1284,7 @@ public:
             if (path == "/v1/chat/completions" || path == "/chat/completions" ||
                 path == "/v1/completions" || path == "/completions" ||
                 path == "/v1/responses" || path == "/responses" ||
-                is_anthropic_msg) {
+                is_anthropic_msg || is_ollama_chat) {
                 std::string err = is_anthropic_msg
                     ? anthropic_error_json("not_found_error", "Model '" + req_model + "' not configured in Helios Hub")
                     : ("{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(req_model) + "' not configured in Helios Hub\"}}");
@@ -1097,6 +1314,105 @@ public:
         if (cip_it != headers_lower.end()) audit_entry.client_ip = cip_it->second;
         extract_request_audit_fields(path, body, auth_st.log_max_body_chars, audit_entry);
 
+        // Ollama /api/chat and /api/generate in Hub mode -> translate to upstream OpenAI /v1/chat/completions
+        if (is_ollama_chat) {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string oai_body, perr;
+            bool want_stream = true;
+            std::string upstream_model = (prof && !prof->use_model_name.empty()) ? prof->use_model_name : resolved;
+            if (!ollama_request_to_openai_json(root, is_ollama_gen, upstream_model, oai_body, want_stream, perr)) {
+                send_api_json(fd, 400, "{\"error\":\"" + json_escape(perr) + "\"}");
+                return true;
+            }
+            auto lease = orchestrator->acquire(req_model);
+            if (!lease.ok) {
+                audit_entry.status = 503;
+                audit_entry.error_message = lease.error;
+                if (auth_st.log_prompts) audit.append(std::move(audit_entry));
+                send_api_json(fd, 503, "{\"error\":\"" + json_escape(lease.error) + "\"}");
+                return true;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            std::string req_id_hdr;
+            auto xrid = headers_lower.find("x-request-id");
+            if (xrid != headers_lower.end() && !xrid->second.empty()) req_id_hdr = "X-Request-Id: " + xrid->second + "\r\n";
+
+            if (want_stream) {
+                OpenAIToOllamaNdjsonTranslator tr(
+                    req_model, is_ollama_gen,
+                    [fd](const std::string& frame) -> bool { return OpenAIServer::send_str(fd, frame); },
+                    req_id_hdr);
+                bool ok = http_proxy_consume(
+                    fd, lease.host, lease.port, "POST", "/v1/chat/completions",
+                    headers_lower, oai_body,
+                    [&](const char* data, size_t len) -> bool { tr.feed(data, len); return !tr.broken; });
+                orchestrator->release(lease.model_id);
+                tr.finish();
+                audit_entry.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (!ok) {
+                    audit_entry.status = 502;
+                    audit_entry.error_message = "Upstream proxy error";
+                    send_api_json(fd, 502, "{\"error\":\"Upstream proxy error\"}", req_id_hdr);
+                } else {
+                    audit_entry.status = tr.http_status;
+                    audit_entry.prompt_tokens = tr.prompt_tokens;
+                    audit_entry.completion_tokens = tr.completion_tokens;
+                    audit_entry.total_tokens = tr.prompt_tokens + tr.completion_tokens;
+                    audit_entry.response_content = truncate_utf8_safe(tr.resp_content, size_t(auth_st.log_max_body_chars));
+                    audit_entry.response_reasoning = truncate_utf8_safe(tr.resp_reasoning, size_t(auth_st.log_max_body_chars));
+                }
+            } else {
+                std::string raw_resp;
+                bool ok = http_proxy_consume(
+                    fd, lease.host, lease.port, "POST", "/v1/chat/completions",
+                    headers_lower, oai_body,
+                    [&](const char* data, size_t len) -> bool {
+                        if (raw_resp.size() < 16ULL * 1024ULL * 1024ULL) raw_resp.append(data, len);
+                        return true;
+                    });
+                orchestrator->release(lease.model_id);
+                audit_entry.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                int64_t dur_ns = int64_t(audit_entry.duration_ms * 1e6);
+                if (!ok) {
+                    audit_entry.status = 502;
+                    send_api_json(fd, 502, "{\"error\":\"Upstream proxy error\"}", req_id_hdr);
+                } else {
+                    size_t sep = raw_resp.find("\r\n\r\n");
+                    std::string up_body = (sep != std::string::npos) ? raw_resp.substr(sep + 4) : raw_resp;
+                    JsonParser rjp{up_body, 0};
+                    JsonVal rj = rjp.parse();
+                    std::string c_txt, r_txt, fin = "stop";
+                    int64_t pt = 0, ct = 0;
+                    if (rj.type == JsonVal::J_OBJ && rj.has("choices") && !rj.at("choices").arr.empty()) {
+                        const auto& ch = rj.at("choices").arr[0];
+                        if (ch.has("finish_reason") && ch.at("finish_reason").type == JsonVal::J_STR) fin = ch.at("finish_reason").str;
+                        if (ch.has("message") && ch.at("message").type == JsonVal::J_OBJ) {
+                            const auto& m = ch.at("message");
+                            if (m.has("content") && m.at("content").type == JsonVal::J_STR) c_txt = m.at("content").str;
+                            if (m.has("reasoning_content") && m.at("reasoning_content").type == JsonVal::J_STR) r_txt = m.at("reasoning_content").str;
+                        }
+                    }
+                    if (rj.type == JsonVal::J_OBJ && rj.has("usage") && rj.at("usage").type == JsonVal::J_OBJ) {
+                        if (rj.at("usage").has("prompt_tokens")) pt = int64_t(rj.at("usage").at("prompt_tokens").num);
+                        if (rj.at("usage").has("completion_tokens")) ct = int64_t(rj.at("usage").at("completion_tokens").num);
+                    }
+                    send_api_json(fd, 200, build_ollama_chunk_json(req_model, is_ollama_gen, c_txt, r_txt, true, fin, pt, ct, dur_ns), req_id_hdr);
+                    audit_entry.status = 200;
+                    audit_entry.prompt_tokens = pt;
+                    audit_entry.completion_tokens = ct;
+                    audit_entry.total_tokens = pt + ct;
+                    audit_entry.response_content = truncate_utf8_safe(c_txt, size_t(auth_st.log_max_body_chars));
+                    audit_entry.response_reasoning = truncate_utf8_safe(r_txt, size_t(auth_st.log_max_body_chars));
+                }
+            }
+            auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+            metrics.record_http_request(audit_entry.model, path, audit_entry.status, caller_id.username,
+                                        audit_entry.duration_ms, 0.0, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+            if (auth_st.log_prompts) audit.append(std::move(audit_entry));
+            return true;
+        }
+
         // If /v1/messages targets a non-helios runner (e.g. llama-server / external), translate Anthropic <-> OpenAI seamlessly!
         if (is_anthropic_msg && (!prof || prof->runner != "helios")) {
             JsonParser jp{body, 0};
@@ -1118,7 +1434,7 @@ public:
                 }
             }
 
-            auto lease = orchestrator->acquire(resolved);
+            auto lease = orchestrator->acquire(req_model);
             if (!lease.ok) {
                 audit_entry.status = 503;
                 audit_entry.error_message = lease.error;
@@ -1238,6 +1554,9 @@ public:
                 }
             }
             auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+            metrics.record_http_request(audit_entry.model, path, audit_entry.status, caller_id.username,
+                                        audit_entry.duration_ms, audit_entry.ttft_ms,
+                                        audit_entry.prompt_tokens, audit_entry.completion_tokens);
             if (auth_st.log_prompts) audit.append(std::move(audit_entry));
             return true;
         }
@@ -1272,7 +1591,7 @@ public:
             }
         }
 
-        auto lease = orchestrator->acquire(resolved);
+        auto lease = orchestrator->acquire(req_model);
         if (!lease.ok) {
             audit_entry.status = 503;
             audit_entry.error_message = lease.error;
@@ -1292,6 +1611,9 @@ public:
 
         tap.apply_to(audit_entry);
         if (!ok) {
+            if (prof && prof->runner == "proxy") {
+                orchestrator->mark_remote_node_unhealthy(lease.host, lease.port);
+            }
             audit_entry.status = 502;
             if (audit_entry.error_message.empty()) {
                 audit_entry.error_message = "Failed to proxy request to worker for '" + lease.model_id + "'";
@@ -1301,6 +1623,9 @@ public:
                 : ("{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}"));
         }
         auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+        metrics.record_http_request(audit_entry.model, path, audit_entry.status, caller_id.username,
+                                    audit_entry.duration_ms, audit_entry.ttft_ms,
+                                    audit_entry.prompt_tokens, audit_entry.completion_tokens);
         if (auth_st.log_prompts) {
             audit.append(std::move(audit_entry));
         }
@@ -1505,6 +1830,140 @@ private:
             }
         }
         active_logs().remove_listener(lid);
+    }
+
+    // Handle GET /v1/realtime WebSocket upgrade (ASR + Chat LLM + TTS bidirectional pipeline)
+    bool handle_realtime_ws(OpenAIServer& srv,
+                            int fd,
+                            const std::string& query_str,
+                            const std::map<std::string, std::string>& headers_lower) {
+        RealtimeCallbacks cb;
+        if (orchestrator) {
+            cb.default_model = orchestrator->find_ready_chat_model();
+            if (cb.default_model.empty()) {
+                auto cfg = orchestrator->get_config();
+                for (const auto& m : cfg.models) {
+                    if (m.runner != "npu") { cb.default_model = m.id; break; }
+                }
+            }
+        } else {
+            cb.default_model = standalone_model_id.empty() ? srv.model_name : standalone_model_id;
+        }
+
+        cb.transcribe_wav = [&](const std::string& wav_bytes, const std::string& asr_model) -> std::string {
+            auto r = srv.route_npu("POST", "/v1/audio/transcriptions", build_wav_multipart_body(wav_bytes, asr_model));
+            if (r.status != 200) return {};
+            JsonParser jp{r.body, 0};
+            JsonVal j = jp.parse();
+            if (j.type == JsonVal::J_OBJ && j.has("text") && j.at("text").type == JsonVal::J_STR) {
+                return j.at("text").str;
+            }
+            return {};
+        };
+
+        cb.synthesize_wav = [&](const std::string& text, const std::string& voice) -> std::string {
+            std::string body = "{\"model\":\"qwen3-tts\",\"input\":\"" + json_escape(text) +
+                               "\",\"voice\":\"" + json_escape(voice) + "\",\"response_format\":\"wav\"}";
+            auto r = srv.route_npu("POST", "/v1/audio/speech", body);
+            if (r.status != 200) return {};
+            return r.body;
+        };
+
+        cb.stream_chat = [&](const std::string& model,
+                             const std::vector<ChatMessage>& messages,
+                             std::function<void(const std::string&)> on_delta) -> std::string {
+            if (orchestrator) {
+                std::string target = model.empty() ? cb.default_model : model;
+                if (target.empty()) return {};
+                auto lease = orchestrator->acquire(target);
+                if (!lease.ok) return "[Error: " + lease.error + "]";
+                auto cfg = orchestrator->get_config();
+                const auto* prof = cfg.find_by_id_or_alias(lease.model_id);
+                std::string up_model = (prof && !prof->use_model_name.empty()) ? prof->use_model_name : lease.model_id;
+
+                std::ostringstream req;
+                req << "{\"model\":\"" << json_escape(up_model)
+                    << "\",\"stream\":true,\"max_tokens\":512,\"temperature\":0.7,\"chat_template_kwargs\":{\"enable_thinking\":false},\"messages\":[";
+                for (size_t i = 0; i < messages.size(); ++i) {
+                    if (i) req << ",";
+                    req << "{\"role\":\"" << json_escape(messages[i].role)
+                        << "\",\"content\":\"" << json_escape(messages[i].content) << "\"}";
+                }
+                req << "]}";
+
+                std::string full_text;
+                std::string buf;
+                bool headers_done = false;
+                std::map<std::string, std::string> fwd_hdrs;
+                fwd_hdrs["content-type"] = "application/json";
+                http_proxy_consume(
+                    fd, lease.host, lease.port, "POST", "/v1/chat/completions", fwd_hdrs, req.str(),
+                    [&](const char* data, size_t len) -> bool {
+                        buf.append(data, len);
+                        if (!headers_done) {
+                            size_t sep = buf.find("\r\n\r\n");
+                            if (sep == std::string::npos) return true;
+                            buf.erase(0, sep + 4);
+                            headers_done = true;
+                        }
+                        size_t nl = 0;
+                        while ((nl = buf.find('\n')) != std::string::npos) {
+                            std::string line = buf.substr(0, nl);
+                            buf.erase(0, nl + 1);
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (line.rfind("data:", 0) != 0) continue;
+                            std::string pl = trim_ws(line.substr(5));
+                            if (pl.empty() || pl == "[DONE]") continue;
+                            JsonParser sjp{pl, 0};
+                            JsonVal sj = sjp.parse();
+                            if (sj.type == JsonVal::J_OBJ && sj.has("choices") && !sj.at("choices").arr.empty()) {
+                                const auto& ch = sj.at("choices").arr[0];
+                                if (ch.has("delta") && ch.at("delta").type == JsonVal::J_OBJ &&
+                                    ch.at("delta").has("content") && ch.at("delta").at("content").type == JsonVal::J_STR) {
+                                    const std::string& d = ch.at("delta").at("content").str;
+                                    if (!d.empty()) {
+                                        full_text += d;
+                                        if (on_delta) on_delta(d);
+                                    }
+                                }
+                            }
+                        }
+                        return true;
+                    });
+                orchestrator->release(lease.model_id);
+                return full_text;
+            }
+            if (srv.handler) {
+                GenRequest gr;
+                gr.model = model.empty() ? cb.default_model : model;
+                gr.messages = messages;
+                gr.max_tokens = 512;
+                gr.temperature = 0.7f;
+                gr.enable_thinking = false;
+                gr.reasoning_effort = "off";
+                gr.stream = true;
+                gr.priority = 2; // Realtime voice gets high priority!
+                std::string full_text;
+                std::string utf8_pend;
+                auto st = srv.handler(gr, [&](const std::string& dc, const std::string&) {
+                    if (dc.empty()) return;
+                    utf8_pend += dc;
+                    std::string out = utf8_extract_complete(utf8_pend);
+                    if (!out.empty()) {
+                        full_text += out;
+                        if (on_delta) on_delta(out);
+                    }
+                });
+                if (!utf8_pend.empty()) {
+                    full_text += utf8_pend;
+                    if (on_delta) on_delta(utf8_pend);
+                }
+                return full_text.empty() ? st.content : full_text;
+            }
+            return {};
+        };
+
+        return run_realtime_ws_session(fd, query_str, headers_lower, cb);
     }
 };
 

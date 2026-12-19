@@ -5036,7 +5036,7 @@ struct ServerScheduler {
     Qwen4Engine& eng;
     std::mutex q_mu;
     std::condition_variable q_cv;
-    std::deque<std::shared_ptr<PendingJob>> queue;
+    PriorityRequestQueue<std::shared_ptr<PendingJob>> queue;
     ActiveSlot slots[2];
     DraftCostModel draft_cost_model;
     ServerMetrics metrics;
@@ -5047,6 +5047,10 @@ struct ServerScheduler {
     std::thread worker;
 
     explicit ServerScheduler(Qwen4Engine& e) : eng(e) {
+        if (const char* v = std::getenv("HELIOS_PREFILL_CHUNK")) {
+            int c = std::atoi(v);
+            if (c >= 128 && c <= 4096) interleave_chunk = (c / 64) * 64;
+        }
         if (const char* v = std::getenv("HELIOS_INTERLEAVE_CHUNK")) {
             int c = std::atoi(v);
             if (c >= 128 && c <= 4096) interleave_chunk = (c / 64) * 64;
@@ -5054,6 +5058,10 @@ struct ServerScheduler {
         if (const char* v = std::getenv("HELIOS_INTERLEAVE_DECODE_STEPS")) {
             int d = std::atoi(v);
             if (d >= 1 && d <= 8) interleave_decode_steps = d;
+        }
+        if (const char* v = std::getenv("HELIOS_MAX_QUEUE_SIZE")) {
+            int q = std::atoi(v);
+            if (q >= 1 && q <= 4096) queue.max_size = size_t(q);
         }
         slots[0].draft_ctrl.set_cost_model(&draft_cost_model);
         slots[1].draft_ctrl.set_cost_model(&draft_cost_model);
@@ -5071,10 +5079,17 @@ struct ServerScheduler {
         j->on_delta = std::move(cb);
         auto fut = j->prom.get_future();
         metrics.requests_total.fetch_add(1, std::memory_order_relaxed);
-        metrics.queued_requests.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(q_mu);
-            queue.push_back(j);
+            if (!queue.try_push(req.priority, j)) {
+                metrics.requests_overloaded.fetch_add(1, std::memory_order_relaxed);
+                GenStats ov{};
+                ov.cancelled = true;
+                ov.overloaded = true;
+                ov.finish_reason = "overloaded";
+                return ov;
+            }
+            metrics.queued_requests.fetch_add(1, std::memory_order_relaxed);
         }
         q_cv.notify_one();
         return fut.get();
@@ -5225,6 +5240,12 @@ struct ServerScheduler {
             s.json_constraint = JsonSchemaState(JsonSchemaCompiled::compile_json_object());
         } else if (s.job->req.response_format_type == "json_schema") {
             s.json_constraint = JsonSchemaState(JsonSchemaCompiled::compile_schema(s.job->req.response_format_schema));
+        } else if (s.job->req.response_format_type == "regex" && !s.job->req.response_format_regex.empty()) {
+            s.json_constraint = JsonSchemaState::from_regex(s.job->req.response_format_regex);
+        } else if (!s.job->req.tools.empty() &&
+                   (s.job->req.tool_choice == "required" || s.job->req.tool_choice == "function")) {
+            s.json_constraint = JsonSchemaState::for_tool_choice(
+                s.job->req.tools, s.job->req.tool_choice, s.job->req.tool_choice_name);
         } else {
             s.json_constraint = JsonSchemaState{};
         }
@@ -6033,9 +6054,7 @@ struct ServerScheduler {
                 std::shared_ptr<PendingJob> j;
                 {
                     std::lock_guard<std::mutex> lk(q_mu);
-                    if (!queue.empty()) {
-                        j = std::move(queue.front());
-                        queue.pop_front();
+                    if (queue.pop_highest(j)) {
                         metrics.queued_requests.fetch_sub(1, std::memory_order_relaxed);
                     }
                 }
@@ -6654,6 +6673,7 @@ int main(int argc, char** argv) {
             };
         }
         srv.hub_models_provider = [&]() { return orch.list_advertised_names(); };
+        srv.metrics_provider = [&]() { return admin.metrics.render_prometheus(); };
         srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
                                      const std::map<std::string, std::string>& hdrs, const std::string& b) {
             return admin.handle_admin_http(cfd, m, p, q, hdrs, b);
@@ -6673,6 +6693,10 @@ int main(int argc, char** argv) {
         srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
                                    const std::map<std::string, std::string>& hdrs) {
             return admin.serve_ui(cfd, m, p, hdrs);
+        };
+        srv.realtime_ws_handler = [&](int cfd, const std::string& q,
+                                      const std::map<std::string, std::string>& hdrs) {
+            return admin.handle_realtime_ws(srv, cfd, q, hdrs);
         };
 
         static halo::OpenAIServer* g_hub_srv = nullptr;
@@ -6829,6 +6853,14 @@ int main(int argc, char** argv) {
         srv.count_tokens_fn = [&](const std::string& text) {
             return int(eng.tokenizer.encode(text, true).size());
         };
+        srv.tokenize_fn = [&](const std::string& text, bool add_special) {
+            return eng.tokenizer.encode(text, add_special);
+        };
+        srv.detokenize_fn = [&](const std::vector<int32_t>& ids) {
+            std::string out;
+            for (int32_t id : ids) out += eng.tokenizer.decode_token(id);
+            return out;
+        };
         const bool is_hub_worker = (std::getenv("HELIOS_HUB_WORKER") != nullptr);
         if (!is_hub_worker) {
             std::string auth_dir = std::getenv("HELIOS_DATA_DIR") ? std::string(std::getenv("HELIOS_DATA_DIR")) : "./.helios";
@@ -6849,6 +6881,10 @@ int main(int argc, char** argv) {
         srv.ui_asset_handler = [&](int cfd, const std::string& m, const std::string& p,
                                    const std::map<std::string, std::string>& hdrs) {
             return standalone_admin.serve_ui(cfd, m, p, hdrs);
+        };
+        srv.realtime_ws_handler = [&](int cfd, const std::string& q,
+                                      const std::map<std::string, std::string>& hdrs) {
+            return standalone_admin.handle_realtime_ws(srv, cfd, q, hdrs);
         };
 
         srv.serve(host, port);

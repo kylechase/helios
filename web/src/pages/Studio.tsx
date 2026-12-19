@@ -9,9 +9,12 @@ import {
   Layers,
   Loader2,
   Mic,
+  Phone,
+  PhoneOff,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Square,
   Type,
@@ -22,7 +25,7 @@ import {
 import { heliosApi } from '../lib/api';
 import type { ManagedModel } from '../types/helios';
 
-type StudioTab = 'image' | 'audio' | 'vision' | 'embed';
+type StudioTab = 'image' | 'audio' | 'voice' | 'vision' | 'embed';
 type MirageMode = 'default' | 'search';
 
 const MIRAGE_PRESET_OBJECTS = [
@@ -72,6 +75,18 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     () => models.find((m) => m.capabilities.embed && m.id.includes('embed'))?.id || 'qwen3-embedding-0.6b',
     [models]
   );
+  const chatModels = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          !m.capabilities.image_gen &&
+          !m.capabilities.audio &&
+          !m.capabilities.embed &&
+          m.runner !== 'npu' &&
+          !m.id.includes('mirage')
+      ),
+    [models]
+  );
 
   const [tab, setTab] = useState<StudioTab>('image');
   const [busy, setBusy] = useState(false);
@@ -108,6 +123,25 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [copiedVisionText, setCopiedVisionText] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  // Realtime Voice (/v1/realtime WebSocket)
+  const [rtModel, setRtModel] = useState('');
+  const [rtVoice, setRtVoice] = useState('default');
+  const [rtAudioOut, setRtAudioOut] = useState(true);
+  const [rtInstructions, setRtInstructions] = useState(
+    'You are Helios, a helpful, concise voice assistant. Respond naturally in 1 to 3 clear spoken sentences.'
+  );
+  const [rtStatus, setRtStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [rtRecording, setRtRecording] = useState(false);
+  const [rtSpeaking, setRtSpeaking] = useState(false);
+  const [rtTextInput, setRtTextInput] = useState('');
+  const [rtTurns, setRtTurns] = useState<{ id: string; role: 'user' | 'assistant'; text: string }[]>([]);
+  const rtWsRef = useRef<WebSocket | null>(null);
+  const rtPlayCtxRef = useRef<AudioContext | null>(null);
+  const rtPlayNextTimeRef = useRef<number>(0);
+  const rtMicCtxRef = useRef<AudioContext | null>(null);
+  const rtMicStreamRef = useRef<MediaStream | null>(null);
+  const rtMicProcRef = useRef<ScriptProcessorNode | null>(null);
+
   // Embed & Rank
   const [rerankQuery, setRerankQuery] = useState('How does Helios reclaim GPU memory when swapping models?');
   const [rerankDocs, setRerankDocs] = useState(
@@ -131,6 +165,13 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   }, [asrModels, asrModel]);
 
   useEffect(() => {
+    if (!rtModel && chatModels.length > 0) {
+      const ready = chatModels.find((m) => m.state === 'ready');
+      setRtModel((ready || chatModels[0]).id);
+    }
+  }, [chatModels, rtModel]);
+
+  useEffect(() => {
     if (!hasTts) return;
     heliosApi
       .getVoices()
@@ -138,14 +179,221 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         if (Array.isArray(res.voices) && res.voices.length > 0) {
           setVoices(res.voices);
           setTtsVoice(res.voices[0]);
+          setRtVoice(res.voices[0]);
         } else if (Array.isArray(res.data) && res.data.length > 0) {
           const ids = res.data.map((v) => v.id);
           setVoices(ids);
           setTtsVoice(ids[0]);
+          setRtVoice(ids[0]);
         }
       })
       .catch(() => {});
   }, [hasTts]);
+
+  const stopRtMic = () => {
+    if (rtMicProcRef.current) {
+      try { rtMicProcRef.current.disconnect(); } catch { /* ignore */ }
+      rtMicProcRef.current = null;
+    }
+    if (rtMicStreamRef.current) {
+      rtMicStreamRef.current.getTracks().forEach((t) => t.stop());
+      rtMicStreamRef.current = null;
+    }
+    if (rtMicCtxRef.current) {
+      rtMicCtxRef.current.close().catch(() => {});
+      rtMicCtxRef.current = null;
+    }
+    setRtRecording(false);
+  };
+
+  const disconnectRealtime = () => {
+    stopRtMic();
+    if (rtWsRef.current) {
+      try { rtWsRef.current.close(); } catch { /* ignore */ }
+      rtWsRef.current = null;
+    }
+    if (rtPlayCtxRef.current) {
+      rtPlayCtxRef.current.close().catch(() => {});
+      rtPlayCtxRef.current = null;
+    }
+    rtPlayNextTimeRef.current = 0;
+    setRtStatus('disconnected');
+    setRtSpeaking(false);
+  };
+
+  useEffect(() => {
+    return () => disconnectRealtime();
+  }, []);
+
+  const schedulePcm16Playback = (b64: string, sampleRate: number) => {
+    try {
+      const bin = atob(b64);
+      const nSamples = Math.floor(bin.length / 2);
+      if (nSamples <= 0) return;
+      if (!rtPlayCtxRef.current || rtPlayCtxRef.current.state === 'closed') {
+        rtPlayCtxRef.current = new AudioContext();
+        rtPlayNextTimeRef.current = 0;
+      }
+      const ctx = rtPlayCtxRef.current;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const buf = ctx.createBuffer(1, nSamples, sampleRate || 24000);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < nSamples; i++) {
+        const lo = bin.charCodeAt(i * 2);
+        const hi = bin.charCodeAt(i * 2 + 1);
+        let s = (hi << 8) | lo;
+        if (s >= 0x8000) s -= 0x10000;
+        ch[i] = s / 32768;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.02, rtPlayNextTimeRef.current);
+      src.start(startAt);
+      rtPlayNextTimeRef.current = startAt + buf.duration;
+    } catch {
+      // Ignore audio decode hiccups
+    }
+  };
+
+  const connectRealtime = () => {
+    disconnectRealtime();
+    setError(null);
+    setRtStatus('connecting');
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const qs = rtModel ? `?model=${encodeURIComponent(rtModel)}` : '';
+    const ws = new WebSocket(`${proto}//${window.location.host}/v1/realtime${qs}`);
+    rtWsRef.current = ws;
+
+    ws.onopen = () => {
+      setRtStatus('connected');
+      ws.send(
+        JSON.stringify({
+          type: 'session.update',
+          session: {
+            model: rtModel,
+            voice: rtVoice,
+            instructions: rtInstructions,
+            modalities: rtAudioOut ? ['text', 'audio'] : ['text'],
+            input_audio_sample_rate: 16000,
+          },
+        })
+      );
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        const typ = String(msg.type || '');
+        if (typ === 'conversation.item.input_audio_transcription.completed') {
+          const t = String(msg.transcript || '').trim();
+          const iid = String(msg.item_id || `u_${Date.now()}`);
+          if (t) {
+            setRtTurns((prev) => [...prev, { id: iid, role: 'user', text: t }]);
+          }
+        } else if (typ === 'response.created') {
+          setRtSpeaking(true);
+        } else if (typ === 'response.audio_transcript.delta') {
+          const d = String(msg.delta || '');
+          const rid = String(msg.response_id || 'resp');
+          if (d) {
+            setRtTurns((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.id === rid && last.role === 'assistant') {
+                return [...prev.slice(0, -1), { ...last, text: last.text + d }];
+              }
+              return [...prev, { id: rid, role: 'assistant', text: d }];
+            });
+          }
+        } else if (typ === 'response.audio.delta') {
+          const d = String(msg.delta || '');
+          const sr = Number(msg.sample_rate || 24000);
+          if (d && rtAudioOut) schedulePcm16Playback(d, sr);
+        } else if (typ === 'response.done') {
+          setRtSpeaking(false);
+        } else if (typ === 'error') {
+          const errObj = msg.error as { message?: string } | undefined;
+          setError(errObj?.message || 'Realtime WebSocket error');
+          setRtSpeaking(false);
+        }
+      } catch {
+        // Ignore malformed frames
+      }
+    };
+
+    ws.onerror = () => {
+      setError('Realtime WebSocket connection failed');
+      setRtStatus('disconnected');
+    };
+    ws.onclose = () => {
+      stopRtMic();
+      setRtStatus('disconnected');
+      setRtSpeaking(false);
+    };
+  };
+
+  const startRtVoiceCapture = async () => {
+    const ws = rtWsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setError('Connect to /v1/realtime first');
+      return;
+    }
+    setError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const ratio = ctx.sampleRate / 16000;
+      proc.onaudioprocess = (e) => {
+        if (!rtWsRef.current || rtWsRef.current.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const outLen = Math.max(1, Math.floor(input.length / ratio));
+        const bytes = new Uint8Array(outLen * 2);
+        for (let i = 0; i < outLen; i++) {
+          const s = Math.max(-1, Math.min(1, input[Math.min(input.length - 1, Math.floor(i * ratio))]));
+          const v = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+          bytes[i * 2] = v & 0xff;
+          bytes[i * 2 + 1] = (v >> 8) & 0xff;
+        }
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        rtWsRef.current.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: btoa(bin) }));
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      rtMicStreamRef.current = stream;
+      rtMicCtxRef.current = ctx;
+      rtMicProcRef.current = proc;
+      setRtRecording(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Microphone permission denied');
+    }
+  };
+
+  const finishRtVoiceCapture = () => {
+    stopRtMic();
+    const ws = rtWsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+    ws.send(JSON.stringify({ type: 'response.create' }));
+  };
+
+  const sendRtTextTurn = () => {
+    const text = rtTextInput.trim();
+    const ws = rtWsRef.current;
+    if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+    setRtTextInput('');
+    setRtTurns((prev) => [...prev, { id: `u_${Date.now()}`, role: 'user', text }]);
+    ws.send(
+      JSON.stringify({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+      })
+    );
+    ws.send(JSON.stringify({ type: 'response.create' }));
+  };
 
   const runImageGen = async () => {
     const model = imgModel || imageModels[0]?.id || 'flux2-klein-4b';
@@ -468,6 +716,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
             [
               ['image', 'Images', ImageIcon],
               ['audio', 'Audio', AudioLines],
+              ['voice', 'Realtime Voice', Phone],
               ['vision', 'Mirage Vision', Eye],
               ['embed', 'Embed & Rank', Layers],
             ] as const
@@ -1125,6 +1374,214 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
           </div>
         );
       })()}
+
+      {/* REALTIME VOICE (/v1/realtime) */}
+      {tab === 'voice' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-4 h-panel p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Phone className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                <h2 className="text-[14px] font-semibold">Realtime Session</h2>
+              </div>
+              <span
+                className="font-mono text-[11px] uppercase px-2 py-0.5 rounded"
+                style={{
+                  backgroundColor:
+                    rtStatus === 'connected' ? 'var(--ok-soft)' : 'var(--bg-elevated)',
+                  color: rtStatus === 'connected' ? 'var(--ok)' : 'var(--ink-muted)',
+                }}
+              >
+                {rtStatus}
+              </span>
+            </div>
+
+            <div>
+              <label className="h-label">Chat Model</label>
+              <select
+                className="h-select"
+                value={rtModel}
+                onChange={(e) => setRtModel(e.target.value)}
+                disabled={rtStatus === 'connected'}
+              >
+                {chatModels.length === 0 ? (
+                  <option value="">Default loaded model</option>
+                ) : (
+                  chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id} {m.state === 'ready' ? '(loaded)' : ''}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="h-label">TTS Voice</label>
+                <select
+                  className="h-select"
+                  value={rtVoice}
+                  onChange={(e) => setRtVoice(e.target.value)}
+                >
+                  {voices.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-col justify-end">
+                <label className="inline-flex items-center gap-2 text-[13px] cursor-pointer py-2">
+                  <input
+                    type="checkbox"
+                    checked={rtAudioOut}
+                    onChange={(e) => setRtAudioOut(e.target.checked)}
+                  />
+                  <span>Spoken audio</span>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <label className="h-label">System instructions</label>
+              <textarea
+                rows={3}
+                className="h-input"
+                value={rtInstructions}
+                onChange={(e) => setRtInstructions(e.target.value)}
+              />
+            </div>
+
+            {rtStatus === 'connected' ? (
+              <button
+                onClick={disconnectRealtime}
+                className="h-btn h-btn-secondary w-full justify-center"
+              >
+                <PhoneOff className="h-3.5 w-3.5" />
+                Disconnect
+              </button>
+            ) : (
+              <button
+                onClick={connectRealtime}
+                disabled={rtStatus === 'connecting'}
+                className="h-btn h-btn-primary w-full justify-center"
+              >
+                {rtStatus === 'connecting' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Phone className="h-3.5 w-3.5" />
+                )}
+                Connect to /v1/realtime
+              </button>
+            )}
+
+            <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+              Bridges RFC 6455 WebSocket audio frames directly across NPU ASR, GPU LLM streaming, and
+              sentence-level NPU TTS synthesis.
+            </p>
+          </div>
+
+          <div className="lg:col-span-8 h-panel p-4 flex flex-col justify-between min-h-[420px] space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[14px] font-semibold">Live Voice Transcript</h2>
+              <div className="flex items-center gap-2">
+                {rtSpeaking && (
+                  <span className="inline-flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--accent-text)' }}>
+                    <Volume2 className="h-3.5 w-3.5 animate-pulse" />
+                    Responding…
+                  </span>
+                )}
+                {rtTurns.length > 0 && (
+                  <button
+                    onClick={() => setRtTurns([])}
+                    className="h-btn h-btn-ghost text-[12px]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div
+              className="flex-1 overflow-y-auto rounded-md border p-3 space-y-2.5 max-h-[360px]"
+              style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+            >
+              {rtTurns.length === 0 ? (
+                <div className="py-16 text-center text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                  Connect to <span className="font-mono">/v1/realtime</span>, then hold Push-to-Talk or
+                  send a text turn below.
+                </div>
+              ) : (
+                rtTurns.map((t, idx) => (
+                  <div
+                    key={`${t.id}-${idx}`}
+                    className={`rounded-md border px-3 py-2 text-[13.5px] leading-relaxed ${
+                      t.role === 'user' ? 'ml-10' : 'mr-10'
+                    }`}
+                    style={{
+                      backgroundColor: t.role === 'user' ? 'var(--bg-elevated)' : 'var(--bg-surface)',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      className="text-[11px] font-mono uppercase mb-0.5"
+                      style={{ color: t.role === 'user' ? 'var(--ink-muted)' : 'var(--accent-text)' }}
+                    >
+                      {t.role}
+                    </div>
+                    <p className="whitespace-pre-wrap">{t.text}</p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {rtRecording ? (
+                <button
+                  onClick={finishRtVoiceCapture}
+                  className="h-btn h-btn-danger"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  Stop &amp; Send Voice
+                </button>
+              ) : (
+                <button
+                  onClick={startRtVoiceCapture}
+                  disabled={rtStatus !== 'connected' || rtSpeaking}
+                  className="h-btn h-btn-primary"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  Speak (16kHz PCM)
+                </button>
+              )}
+
+              <input
+                type="text"
+                className="h-input flex-1 min-w-[200px]"
+                placeholder="Or type a turn over /v1/realtime…"
+                value={rtTextInput}
+                disabled={rtStatus !== 'connected'}
+                onChange={(e) => setRtTextInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    sendRtTextTurn();
+                  }
+                }}
+              />
+              <button
+                onClick={sendRtTextTurn}
+                disabled={rtStatus !== 'connected' || !rtTextInput.trim()}
+                className="h-btn h-btn-secondary"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* EMBED & RANK */}
       {tab === 'embed' && (

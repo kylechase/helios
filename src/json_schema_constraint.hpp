@@ -24,6 +24,351 @@
 
 namespace halo {
 
+// ============================================================================
+// Incremental Thompson-NFA Byte-Level Regex Constraint Engine
+// Supports: literals, '.', '[...]', '[^...]', '\d', '\w', '\s', escapes,
+//           '|', '(...)', '*', '+', '?', '{m,n}', '^', '$'
+// ============================================================================
+struct RegexNfa {
+    struct State {
+        bool is_accept = false;
+        bool has_char = false;
+        std::array<uint64_t, 4> bytes{}; // 256-bit allowed byte set
+        int out1 = -1;
+        int out2 = -1; // epsilon split
+    };
+
+    std::vector<State> states;
+    int start_state = -1;
+    bool valid = false;
+
+    static void set_bit(std::array<uint64_t, 4>& m, uint8_t b) { m[b >> 6] |= (1ULL << (b & 63)); }
+    static bool test_bit(const std::array<uint64_t, 4>& m, uint8_t b) { return (m[b >> 6] & (1ULL << (b & 63))) != 0; }
+    static void set_all(std::array<uint64_t, 4>& m) { m = {~0ULL, ~0ULL, ~0ULL, ~0ULL}; }
+
+    struct Frag { int start = -1; int accept = -1; };
+
+    int add_state(const State& s) {
+        int id = int(states.size());
+        states.push_back(s);
+        return id;
+    }
+
+    int add_eps(int o1, int o2 = -1) {
+        State s; s.out1 = o1; s.out2 = o2;
+        return add_state(s);
+    }
+
+    int add_char(const std::array<uint64_t, 4>& mask, int out = -1) {
+        State s; s.has_char = true; s.bytes = mask; s.out1 = out;
+        return add_state(s);
+    }
+
+    static std::string escape_literal(const std::string& s) {
+        std::string out;
+        out.reserve(s.size() * 2);
+        for (char c : s) {
+            if (std::string(".^$*+?()[]{}\\|").find(c) != std::string::npos) out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    struct Parser {
+        RegexNfa& nfa;
+        const std::string& pat;
+        size_t pos = 0;
+        bool ok = true;
+
+        bool eof() const { return pos >= pat.size(); }
+        char peek() const { return eof() ? '\0' : pat[pos]; }
+
+        static void add_escape_class(char c, std::array<uint64_t, 4>& m) {
+            if (c == 'd') { for (int b = '0'; b <= '9'; ++b) set_bit(m, uint8_t(b)); }
+            else if (c == 'D') { set_all(m); for (int b = '0'; b <= '9'; ++b) m[uint8_t(b) >> 6] &= ~(1ULL << (b & 63)); }
+            else if (c == 'w') {
+                for (int b = 'a'; b <= 'z'; ++b) set_bit(m, uint8_t(b));
+                for (int b = 'A'; b <= 'Z'; ++b) set_bit(m, uint8_t(b));
+                for (int b = '0'; b <= '9'; ++b) set_bit(m, uint8_t(b));
+                set_bit(m, uint8_t('_'));
+            } else if (c == 'W') {
+                std::array<uint64_t, 4> tmp{}; add_escape_class('w', tmp);
+                for (int i = 0; i < 4; ++i) m[i] |= ~tmp[i];
+            } else if (c == 's') {
+                set_bit(m, ' '); set_bit(m, '\t'); set_bit(m, '\n'); set_bit(m, '\r'); set_bit(m, '\f'); set_bit(m, '\v');
+            } else if (c == 'S') {
+                std::array<uint64_t, 4> tmp{}; add_escape_class('s', tmp);
+                for (int i = 0; i < 4; ++i) m[i] |= ~tmp[i];
+            } else if (c == 'n') set_bit(m, '\n');
+            else if (c == 'r') set_bit(m, '\r');
+            else if (c == 't') set_bit(m, '\t');
+            else set_bit(m, uint8_t(c));
+        }
+
+        Frag clone_frag(const Frag& f) {
+            // Deep-copy states reachable from f.start to f.accept (used for {m,n} bounded repetition)
+            std::unordered_map<int, int> remap;
+            std::vector<int> q = {f.start};
+            remap[f.start] = -1;
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                int u = q[qi];
+                int nid = nfa.add_state(nfa.states[u]);
+                remap[u] = nid;
+                const State& orig = nfa.states[u];
+                if (orig.out1 >= 0 && !remap.count(orig.out1)) { remap[orig.out1] = -1; q.push_back(orig.out1); }
+                if (orig.out2 >= 0 && !remap.count(orig.out2)) { remap[orig.out2] = -1; q.push_back(orig.out2); }
+            }
+            for (int u : q) {
+                int nu = remap[u];
+                if (nfa.states[nu].out1 >= 0) nfa.states[nu].out1 = remap[nfa.states[nu].out1];
+                if (nfa.states[nu].out2 >= 0) nfa.states[nu].out2 = remap[nfa.states[nu].out2];
+            }
+            return {remap[f.start], remap[f.accept]};
+        }
+
+        Frag parse_expr() {
+            Frag lhs = parse_seq();
+            while (!eof() && peek() == '|') {
+                pos++;
+                Frag rhs = parse_seq();
+                int st = nfa.add_eps(lhs.start, rhs.start);
+                int ac = nfa.add_eps(-1);
+                nfa.states[lhs.accept].out1 = ac;
+                nfa.states[rhs.accept].out1 = ac;
+                lhs = {st, ac};
+            }
+            return lhs;
+        }
+
+        Frag parse_seq() {
+            bool has_any = false;
+            Frag acc;
+            while (!eof() && peek() != '|' && peek() != ')') {
+                if (peek() == '^' || peek() == '$') { pos++; continue; }
+                Frag f = parse_quant();
+                if (!ok) return acc;
+                if (!has_any) { acc = f; has_any = true; }
+                else {
+                    nfa.states[acc.accept].out1 = f.start;
+                    acc.accept = f.accept;
+                }
+            }
+            if (!has_any) {
+                int s = nfa.add_eps(-1);
+                return {s, s};
+            }
+            return acc;
+        }
+
+        Frag parse_quant() {
+            Frag base = parse_atom();
+            if (!ok) return base;
+            while (!eof()) {
+                char c = peek();
+                if (c == '*') {
+                    pos++;
+                    if (!eof() && peek() == '?') pos++; // non-greedy modifier (same language!)
+                    int ac = nfa.add_eps(-1);
+                    int st = nfa.add_eps(base.start, ac);
+                    nfa.states[base.accept].out1 = st;
+                    base = {st, ac};
+                } else if (c == '+') {
+                    pos++;
+                    if (!eof() && peek() == '?') pos++;
+                    int ac = nfa.add_eps(-1);
+                    int lp = nfa.add_eps(base.start, ac);
+                    nfa.states[base.accept].out1 = lp;
+                    base = {base.start, ac};
+                } else if (c == '?') {
+                    pos++;
+                    if (!eof() && peek() == '?') pos++;
+                    int ac = nfa.add_eps(-1);
+                    int st = nfa.add_eps(base.start, ac);
+                    nfa.states[base.accept].out1 = ac;
+                    base = {st, ac};
+                } else if (c == '{') {
+                    size_t save = pos;
+                    pos++;
+                    int mn = 0, mx = -1;
+                    bool has_mn = false;
+                    while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) {
+                        mn = mn * 10 + (pat[pos++] - '0');
+                        has_mn = true;
+                    }
+                    bool has_comma = false;
+                    if (!eof() && peek() == ',') {
+                        has_comma = true; pos++;
+                        if (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) {
+                            mx = 0;
+                            while (!eof() && std::isdigit(static_cast<unsigned char>(peek()))) {
+                                mx = mx * 10 + (pat[pos++] - '0');
+                            }
+                        }
+                    } else {
+                        mx = mn;
+                    }
+                    if (!has_mn || eof() || peek() != '}' || mn > 64 || mx > 64) {
+                        pos = save;
+                        break;
+                    }
+                    pos++;
+                    if (!eof() && peek() == '?') pos++;
+                    // Build mn mandatory copies + optional tail
+                    Frag res;
+                    bool has_res = false;
+                    auto append_f = [&](Frag f) {
+                        if (!has_res) { res = f; has_res = true; }
+                        else { nfa.states[res.accept].out1 = f.start; res.accept = f.accept; }
+                    };
+                    for (int i = 0; i < mn; ++i) append_f(i == 0 ? base : clone_frag(base));
+                    if (has_comma && mx < 0) {
+                        Frag star = clone_frag(base);
+                        int ac = nfa.add_eps(-1);
+                        int st = nfa.add_eps(star.start, ac);
+                        nfa.states[star.accept].out1 = st;
+                        append_f({st, ac});
+                    } else {
+                        for (int i = mn; i < mx; ++i) {
+                            Frag opt = (i == 0 && mn == 0) ? base : clone_frag(base);
+                            int ac = nfa.add_eps(-1);
+                            int st = nfa.add_eps(opt.start, ac);
+                            nfa.states[opt.accept].out1 = ac;
+                            append_f({st, ac});
+                        }
+                    }
+                    if (!has_res) { int s = nfa.add_eps(-1); res = {s, s}; }
+                    base = res;
+                } else {
+                    break;
+                }
+            }
+            return base;
+        }
+
+        Frag parse_atom() {
+            if (eof()) { int s = nfa.add_eps(-1); return {s, s}; }
+            char c = pat[pos++];
+            if (c == '(') {
+                // Non-capturing (?:...)
+                if (pos + 1 < pat.size() && pat[pos] == '?' && pat[pos + 1] == ':') pos += 2;
+                Frag inner = parse_expr();
+                if (eof() || pat[pos] != ')') { ok = false; return inner; }
+                pos++;
+                return inner;
+            }
+            if (c == '[') {
+                std::array<uint64_t, 4> mask{};
+                bool neg = false;
+                if (!eof() && peek() == '^') { neg = true; pos++; }
+                bool first = true;
+                while (!eof() && (first || peek() != ']')) {
+                    first = false;
+                    auto read_ch = [&](std::array<uint64_t, 4>& cm, int& single_byte) {
+                        single_byte = -1;
+                        if (peek() == '\\' && pos + 1 < pat.size()) {
+                            pos++;
+                            char ec = pat[pos++];
+                            if (ec == 'd' || ec == 'D' || ec == 'w' || ec == 'W' || ec == 's' || ec == 'S') {
+                                add_escape_class(ec, cm);
+                            } else {
+                                std::array<uint64_t, 4> tmp{};
+                                add_escape_class(ec, tmp);
+                                for (int i = 0; i < 4; ++i) cm[i] |= tmp[i];
+                                if (ec == 'n') single_byte = '\n';
+                                else if (ec == 'r') single_byte = '\r';
+                                else if (ec == 't') single_byte = '\t';
+                                else single_byte = uint8_t(ec);
+                            }
+                        } else {
+                            uint8_t b = uint8_t(pat[pos++]);
+                            set_bit(cm, b);
+                            single_byte = b;
+                        }
+                    };
+                    int b1 = -1;
+                    read_ch(mask, b1);
+                    if (b1 >= 0 && pos + 1 < pat.size() && pat[pos] == '-' && pat[pos + 1] != ']') {
+                        pos++;
+                        int b2 = -1;
+                        read_ch(mask, b2);
+                        if (b2 >= b1) {
+                            for (int b = b1; b <= b2; ++b) set_bit(mask, uint8_t(b));
+                        }
+                    }
+                }
+                if (eof() || pat[pos] != ']') { ok = false; return {}; }
+                pos++;
+                if (neg) {
+                    for (int i = 0; i < 4; ++i) mask[i] = ~mask[i];
+                }
+                int s = nfa.add_char(mask, -1);
+                int ac = nfa.add_eps(-1);
+                nfa.states[s].out1 = ac;
+                return {s, ac};
+            }
+            std::array<uint64_t, 4> mask{};
+            if (c == '.') {
+                set_all(mask);
+                mask['\n' >> 6] &= ~(1ULL << ('\n' & 63));
+            } else if (c == '\\') {
+                if (eof()) { ok = false; return {}; }
+                add_escape_class(pat[pos++], mask);
+            } else {
+                set_bit(mask, uint8_t(c));
+            }
+            int s = nfa.add_char(mask, -1);
+            int ac = nfa.add_eps(-1);
+            nfa.states[s].out1 = ac;
+            return {s, ac};
+        }
+    };
+
+    static std::shared_ptr<const RegexNfa> compile(const std::string& pattern) {
+        auto nfa = std::make_shared<RegexNfa>();
+        if (pattern.empty() || pattern.size() > 4096) return nfa;
+        Parser p{*nfa, pattern, 0, true};
+        Frag f = p.parse_expr();
+        if (!p.ok || p.pos != pattern.size() || f.start < 0 || f.accept < 0) return nfa;
+        nfa->states[f.accept].is_accept = true;
+        nfa->start_state = f.start;
+        nfa->valid = true;
+        return nfa;
+    }
+
+    void eps_closure(const std::vector<int>& seeds, std::vector<int>& out) const {
+        out.clear();
+        if (states.empty()) return;
+        std::vector<uint8_t> vis(states.size(), 0);
+        std::vector<int> stk = seeds;
+        while (!stk.empty()) {
+            int u = stk.back();
+            stk.pop_back();
+            if (u < 0 || u >= int(states.size()) || vis[u]) continue;
+            vis[u] = 1;
+            const auto& st = states[u];
+            if (st.has_char || st.is_accept) {
+                out.push_back(u);
+            }
+            if (!st.has_char) {
+                if (st.out1 >= 0 && !vis[st.out1]) stk.push_back(st.out1);
+                if (st.out2 >= 0 && !vis[st.out2]) stk.push_back(st.out2);
+            }
+        }
+    }
+
+    void step_byte(const std::vector<int>& cur, uint8_t b, std::vector<int>& next_out) const {
+        std::vector<int> seeds;
+        seeds.reserve(cur.size());
+        for (int u : cur) {
+            const auto& st = states[u];
+            if (st.has_char && test_bit(st.bytes, b) && st.out1 >= 0) {
+                seeds.push_back(st.out1);
+            }
+        }
+        eps_closure(seeds, next_out);
+    }
+};
+
 struct JsonSchemaCompiled {
     enum Kind {
         K_ANY = 0,
@@ -366,10 +711,55 @@ public:
         reset();
     }
 
-    bool active() const { return schema_ != nullptr; }
+    static JsonSchemaState from_regex(const std::string& pattern, bool allow_tool_toks = false) {
+        JsonSchemaState st;
+        auto nfa = RegexNfa::compile(pattern);
+        if (nfa && nfa->valid) {
+            st.regex_ = std::move(nfa);
+            st.allow_tool_tokens_ = allow_tool_toks;
+            st.reset();
+        }
+        return st;
+    }
+
+    // Build a grammar-enforced tool-call constraint for tool_choice="required" or tool_choice="function".
+    static JsonSchemaState for_tool_choice(const std::vector<JsonVal>& tools,
+                                           const std::string& tool_choice,
+                                           const std::string& tool_choice_name) {
+        if (tools.empty()) return {};
+        if (tool_choice != "required" && tool_choice != "function") return {};
+        std::vector<std::string> names;
+        for (const auto& t : tools) {
+            if (!t.has("function") || !t.at("function").has("name")) continue;
+            std::string nm = t.at("function").at("name").str;
+            if (nm.empty()) continue;
+            if (tool_choice == "function" && !tool_choice_name.empty() && nm != tool_choice_name) continue;
+            names.push_back(RegexNfa::escape_literal(nm));
+        }
+        if (names.empty()) return {};
+        std::string alt;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i) alt += "|";
+            alt += names[i];
+        }
+        // Grammar-enforces Qwen4 XML tool call(s) (<tool_call><function=NAME>(<parameter=...>...</parameter>)*</function></tool_call>)
+        std::string pat =
+            "\\s*(<tool_call>\\s*<function=(" + alt + ")>\\s*"
+            "(<parameter=[A-Za-z0-9_.-]+>[\\s\\S]*</parameter>\\s*)*"
+            "</function>\\s*</tool_call>\\s*)+";
+        return from_regex(pat, /*allow_tool_toks=*/true);
+    }
+
+    bool active() const { return schema_ != nullptr || regex_ != nullptr; }
+    bool allow_tool_tokens() const { return allow_tool_tokens_; }
 
     void reset() {
         branches_.clear();
+        regex_states_.clear();
+        if (regex_ && regex_->valid) {
+            regex_->eps_closure({regex_->start_state}, regex_states_);
+            return;
+        }
         if (!schema_) return;
         Branch b;
         Frame f;
@@ -380,6 +770,12 @@ public:
     }
 
     bool can_stop() const {
+        if (regex_) {
+            for (int u : regex_states_) {
+                if (regex_->states[u].is_accept) return true;
+            }
+            return false;
+        }
         if (!schema_) return true;
         for (const auto& b : branches_) {
             if (b.stack.size() == 1 && b.stack[0].phase == P_DONE) return true;
@@ -392,6 +788,15 @@ public:
     // Compute a fast 256-bit mask of bytes that could validly start the next token.
     void allowed_first_bytes(std::array<uint64_t, 4>& mask) const {
         mask = {0, 0, 0, 0};
+        if (regex_) {
+            for (int u : regex_states_) {
+                const auto& st = regex_->states[u];
+                if (st.has_char) {
+                    for (int i = 0; i < 4; ++i) mask[i] |= st.bytes[i];
+                }
+            }
+            return;
+        }
         if (!schema_) { mask = {~0ULL, ~0ULL, ~0ULL, ~0ULL}; return; }
         auto set_b = [&](uint8_t c) { mask[c >> 6] |= (1ULL << (c & 63)); };
         auto set_ws = [&]() { set_b(' '); set_b('\t'); set_b('\n'); set_b('\r'); };
@@ -510,6 +915,17 @@ public:
 
     // Test whether `bytes` can be accepted without mutating this state.
     bool can_accept(std::string_view bytes) const {
+        if (regex_) {
+            if (bytes.empty()) return !regex_states_.empty();
+            std::vector<int> cur = regex_states_;
+            std::vector<int> nxt;
+            for (char ch : bytes) {
+                regex_->step_byte(cur, uint8_t(ch), nxt);
+                if (nxt.empty()) return false;
+                cur.swap(nxt);
+            }
+            return !cur.empty();
+        }
         if (!schema_) return true;
         if (bytes.empty()) return !branches_.empty();
         std::vector<Branch> cur = branches_;
@@ -529,6 +945,16 @@ public:
 
     // Advance state by `bytes`. Returns true if at least one live branch remains.
     bool advance(std::string_view bytes) {
+        if (regex_) {
+            if (bytes.empty()) return !regex_states_.empty();
+            std::vector<int> nxt;
+            for (char ch : bytes) {
+                regex_->step_byte(regex_states_, uint8_t(ch), nxt);
+                if (nxt.empty()) return false;
+                regex_states_.swap(nxt);
+            }
+            return !regex_states_.empty();
+        }
         if (!schema_) return true;
         if (bytes.empty()) return !branches_.empty();
         std::vector<Branch> nxt;
@@ -1041,6 +1467,9 @@ private:
 
     std::shared_ptr<const JsonSchemaCompiled> schema_;
     std::vector<Branch> branches_;
+    std::shared_ptr<const RegexNfa> regex_;
+    std::vector<int> regex_states_;
+    bool allow_tool_tokens_ = false;
 };
 
 // Token-level adapter combining JsonSchemaState with Qwen4Tokenizer + fast top-32 / full-vocab masking!
@@ -1050,7 +1479,12 @@ struct TokenConstraintSampler {
     static bool token_allowed(const JsonSchemaState& st, const TokenizerT& tok, int32_t tid) {
         if (!st.active()) return true;
         if (tok.is_stop(tid)) return st.can_stop();
-        if (tid >= 248044) return false; // disallow other special tokens inside JSON
+        if (tid >= 248044) {
+            if (st.allow_tool_tokens() && (tid == tok.id_tool_call_s || tid == tok.id_tool_call_e)) {
+                return st.can_accept(tok.decode_token(tid));
+            }
+            return false; // disallow other special tokens inside constrained output
+        }
         return st.can_accept(tok.decode_token(tid));
     }
 
@@ -1096,7 +1530,7 @@ struct TokenConstraintSampler {
             for (int32_t tid = 0; tid < n_vocab; ++tid) {
                 float v = logits[tid];
                 if (v <= best_v) continue;
-                if (tid >= 248044) continue;
+                if (tid >= 248044 && !(st.allow_tool_tokens() && (tid == tok.id_tool_call_s || tid == tok.id_tool_call_e))) continue;
                 std::string piece = tok.decode_token(tid);
                 if (piece.empty()) continue;
                 uint8_t c0 = uint8_t(piece[0]);
@@ -1141,7 +1575,7 @@ struct TokenConstraintSampler {
         for (int32_t tid = 0; tid < n_vocab; ++tid) {
             float v = logits[tid];
             if (k == 32 && v <= min_v) continue;
-            if (tid >= 248044) continue;
+            if (tid >= 248044 && !(st.allow_tool_tokens() && (tid == tok.id_tool_call_s || tid == tok.id_tool_call_e))) continue;
             std::string piece = tok.decode_token(tid);
             if (piece.empty()) continue;
             uint8_t c0 = uint8_t(piece[0]);
