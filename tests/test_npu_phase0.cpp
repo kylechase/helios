@@ -4418,11 +4418,13 @@ static void test_benchmark_suite_and_persistence() {
             out.ttft_ms = 25.0;
             out.total_ms = 250.0;
             if (req.find("json_schema") != std::string::npos) {
-                out.body = "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true,\\\"score\\\":42}\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10}}";
+                assert(req.find("\"max_tokens\":1024") != std::string::npos);
+                out.body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"{\\\"ok\\\":true,\\\"score\\\":42}\",\"reasoning_content\":\"thinking...\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10}}";
             } else if (req.find("get_weather") != std::string::npos) {
-                out.body = "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Seattle\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}";
+                assert(req.find("\"max_tokens\":1024") != std::string::npos);
+                out.body = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"reasoning_content\":\"thinking...\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Seattle\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}";
             } else {
-                out.body = "{\"choices\":[{\"message\":{\"content\":\"Bench throughput response tokens.\"}}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":50}}";
+                out.body = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Bench throughput response tokens.\"}}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":50}}";
             }
             return out;
         };

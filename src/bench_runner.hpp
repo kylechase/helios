@@ -264,11 +264,15 @@ private:
                                           int& pt, int& ct,
                                           std::string& content,
                                           bool& has_tool_call,
-                                          std::string& tool_name) {
+                                          std::string& tool_name,
+                                          std::string* finish_reason = nullptr,
+                                          bool* has_reasoning = nullptr) {
         pt = ct = 0;
         content.clear();
         has_tool_call = false;
         tool_name.clear();
+        if (finish_reason) finish_reason->clear();
+        if (has_reasoning) *has_reasoning = false;
         JsonParser jp{body, 0};
         JsonVal root = jp.parse();
         if (root.type != JsonVal::J_OBJ) return;
@@ -279,15 +283,24 @@ private:
         }
         if (root.has("choices") && root.at("choices").type == JsonVal::J_ARR && !root.at("choices").arr.empty()) {
             const auto& ch = root.at("choices").arr[0];
-            if (ch.type == JsonVal::J_OBJ && ch.has("message") && ch.at("message").type == JsonVal::J_OBJ) {
-                const auto& msg = ch.at("message");
-                if (msg.has("content") && msg.at("content").type == JsonVal::J_STR) content = msg.at("content").str;
-                if (msg.has("tool_calls") && msg.at("tool_calls").type == JsonVal::J_ARR && !msg.at("tool_calls").arr.empty()) {
-                    has_tool_call = true;
-                    const auto& tc = msg.at("tool_calls").arr[0];
-                    if (tc.has("function") && tc.at("function").type == JsonVal::J_OBJ &&
-                        tc.at("function").has("name") && tc.at("function").at("name").type == JsonVal::J_STR) {
-                        tool_name = tc.at("function").at("name").str;
+            if (ch.type == JsonVal::J_OBJ) {
+                if (finish_reason && ch.has("finish_reason") && ch.at("finish_reason").type == JsonVal::J_STR) {
+                    *finish_reason = ch.at("finish_reason").str;
+                }
+                if (ch.has("message") && ch.at("message").type == JsonVal::J_OBJ) {
+                    const auto& msg = ch.at("message");
+                    if (msg.has("content") && msg.at("content").type == JsonVal::J_STR) content = msg.at("content").str;
+                    if (has_reasoning && msg.has("reasoning_content") && msg.at("reasoning_content").type == JsonVal::J_STR &&
+                        !msg.at("reasoning_content").str.empty()) {
+                        *has_reasoning = true;
+                    }
+                    if (msg.has("tool_calls") && msg.at("tool_calls").type == JsonVal::J_ARR && !msg.at("tool_calls").arr.empty()) {
+                        has_tool_call = true;
+                        const auto& tc = msg.at("tool_calls").arr[0];
+                        if (tc.has("function") && tc.at("function").type == JsonVal::J_OBJ &&
+                            tc.at("function").has("name") && tc.at("function").at("name").type == JsonVal::J_STR) {
+                            tool_name = tc.at("function").at("name").str;
+                        }
                     }
                 }
             }
@@ -337,10 +350,12 @@ private:
             results.push_back(std::move(c));
         };
 
+        const int quality_max_tokens = std::max(max_tokens, 1024);
+
         auto run_json_schema_case = [&]() {
             std::string body =
                 "{\"model\":\"" + json_escape(run->model) +
-                "\",\"stream\":false,\"temperature\":0,\"max_tokens\":96,"
+                "\",\"stream\":false,\"temperature\":0,\"max_tokens\":" + std::to_string(quality_max_tokens) + ","
                 "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"bench_check\",\"strict\":true,"
                 "\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"score\":{\"type\":\"integer\"}},\"required\":[\"ok\",\"score\"],\"additionalProperties\":false}}},"
                 "\"messages\":[{\"role\":\"user\",\"content\":\"Return JSON with ok=true and score=42.\"}]}";
@@ -350,9 +365,9 @@ private:
             c.total_ms = std::round(res.total_ms * 10.0) / 10.0;
             c.ttft_ms = std::round(res.ttft_ms * 10.0) / 10.0;
             if (res.status == 200) {
-                std::string content, tname;
-                bool has_tc = false;
-                extract_usage_and_content(res.body, c.prompt_tokens, c.completion_tokens, content, has_tc, tname);
+                std::string content, tname, finish_reason;
+                bool has_tc = false, has_reasoning = false;
+                extract_usage_and_content(res.body, c.prompt_tokens, c.completion_tokens, content, has_tc, tname, &finish_reason, &has_reasoning);
                 // Strip optional markdown code fences if a backend wrapped JSON
                 std::string trimmed = trim_ws(content);
                 if (trimmed.rfind("```", 0) == 0) {
@@ -369,7 +384,13 @@ private:
                            parsed.has("score") && parsed.at("score").type == JsonVal::J_NUM);
                 c.passed = ok;
                 json_pass = ok ? 1 : 0;
-                c.detail = ok ? "Valid schema JSON" : ("Invalid schema output: " + trimmed.substr(0, 80));
+                if (ok) {
+                    c.detail = "Valid schema JSON";
+                } else if (trimmed.empty() && has_reasoning && finish_reason == "length") {
+                    c.detail = "Truncated during reasoning (max_tokens=" + std::to_string(quality_max_tokens) + ")";
+                } else {
+                    c.detail = "Invalid schema output: " + trimmed.substr(0, 80);
+                }
             } else {
                 c.passed = false;
                 json_pass = 0;
@@ -381,7 +402,7 @@ private:
         auto run_tool_call_case = [&]() {
             std::string body =
                 "{\"model\":\"" + json_escape(run->model) +
-                "\",\"stream\":false,\"temperature\":0,\"max_tokens\":96,"
+                "\",\"stream\":false,\"temperature\":0,\"max_tokens\":" + std::to_string(quality_max_tokens) + ","
                 "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get city weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}],"
                 "\"tool_choice\":\"auto\","
                 "\"messages\":[{\"role\":\"user\",\"content\":\"Call get_weather for Seattle.\"}]}";
@@ -391,13 +412,21 @@ private:
             c.total_ms = std::round(res.total_ms * 10.0) / 10.0;
             c.ttft_ms = std::round(res.ttft_ms * 10.0) / 10.0;
             if (res.status == 200) {
-                std::string content, tname;
-                bool has_tc = false;
-                extract_usage_and_content(res.body, c.prompt_tokens, c.completion_tokens, content, has_tc, tname);
+                std::string content, tname, finish_reason;
+                bool has_tc = false, has_reasoning = false;
+                extract_usage_and_content(res.body, c.prompt_tokens, c.completion_tokens, content, has_tc, tname, &finish_reason, &has_reasoning);
                 bool ok = has_tc && (tname == "get_weather");
                 c.passed = ok;
                 tool_pass = ok ? 1 : 0;
-                c.detail = ok ? "Called get_weather()" : (has_tc ? ("Wrong tool: " + tname) : "No tool call emitted");
+                if (ok) {
+                    c.detail = "Called get_weather()";
+                } else if (has_tc) {
+                    c.detail = "Wrong tool: " + tname;
+                } else if (has_reasoning && finish_reason == "length") {
+                    c.detail = "Truncated during reasoning (max_tokens=" + std::to_string(quality_max_tokens) + ")";
+                } else {
+                    c.detail = "No tool call emitted";
+                }
             } else {
                 c.passed = false;
                 tool_pass = 0;
