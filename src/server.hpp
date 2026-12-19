@@ -1996,11 +1996,13 @@ struct OpenAIServer {
             case 404: st = "404 Not Found"; break;
             case 408: st = "408 Request Timeout"; break;
             case 413: st = "413 Content Too Large"; break;
+            case 426: st = "426 Upgrade Required"; break;
             case 429: st = "429 Too Many Requests"; break;
             case 431: st = "431 Request Header Fields Too Large"; break;
             case 501: st = "501 Not Implemented"; break;
             case 502: st = "502 Bad Gateway"; break;
             case 503: st = "503 Service Unavailable"; break;
+            case 504: st = "504 Gateway Timeout"; break;
             default:  st = "500 Internal Server Error"; break;
         }
         std::ostringstream oss;
