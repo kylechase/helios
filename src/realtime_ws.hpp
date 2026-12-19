@@ -8,13 +8,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <poll.h>
@@ -307,7 +310,111 @@ inline bool ws_perform_handshake(int fd, const std::map<std::string, std::string
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI Realtime Voice Session Driver
+// Server-side Voice Activity Detection (Server VAD) for Hands-Free Realtime
+// ---------------------------------------------------------------------------
+struct ServerVadConfig {
+    bool  enabled = false;
+    float threshold = 0.015f;       // normalized PCM16 RMS [0.001, 0.5]
+    int   prefix_padding_ms = 300;  // audio kept before speech_started
+    int   silence_duration_ms = 700;// trailing silence to trigger speech_stopped
+    int   min_speech_ms = 120;      // minimum speech duration before triggering speech_started
+    bool  create_response = true;   // auto-run response.create on speech_stopped
+    bool  interrupt_response = true;// auto-cancel active turn on speech_started (barge-in)
+};
+
+inline float pcm16_rms(const std::string& pcm) {
+    size_t n = pcm.size() / 2;
+    if (n == 0) return 0.0f;
+    double sum_sq = 0.0;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(pcm.data());
+    for (size_t i = 0; i < n; ++i) {
+        int16_t s = int16_t(uint16_t(bytes[i * 2]) | (uint16_t(bytes[i * 2 + 1]) << 8));
+        double norm = double(s) / 32768.0;
+        sum_sq += norm * norm;
+    }
+    return float(std::sqrt(sum_sq / double(n)));
+}
+
+struct ServerVadStep {
+    bool        speech_started = false;
+    bool        speech_stopped = false;
+    float       rms = 0.0f;
+    std::string committed_pcm;
+};
+
+struct ServerVadState {
+    ServerVadConfig cfg;
+    bool            in_speech = false;
+    int             above_ms = 0;
+    int             silence_ms = 0;
+    int64_t         total_audio_ms = 0;
+    std::string     prefix_ring;
+    std::string     speech_buf;
+
+    void reset() {
+        in_speech = false;
+        above_ms = 0;
+        silence_ms = 0;
+        prefix_ring.clear();
+        speech_buf.clear();
+    }
+
+    ServerVadStep feed(const std::string& pcm, int sample_rate) {
+        ServerVadStep res;
+        if (pcm.empty()) return res;
+        if (sample_rate <= 0) sample_rate = 16000;
+        int chunk_ms = std::max(1, int((uint64_t(pcm.size() / 2) * 1000ULL) / uint64_t(sample_rate)));
+        total_audio_ms += chunk_ms;
+        res.rms = pcm16_rms(pcm);
+        const bool loud = (res.rms >= cfg.threshold);
+
+        if (!in_speech) {
+            size_t max_prefix_bytes = size_t(std::max(0, cfg.prefix_padding_ms)) * size_t(sample_rate) * 2ULL / 1000ULL;
+            if (max_prefix_bytes > 0) {
+                prefix_ring.append(pcm);
+                if (prefix_ring.size() > max_prefix_bytes) {
+                    size_t drop = prefix_ring.size() - max_prefix_bytes;
+                    drop &= ~size_t(1); // keep 16-bit sample alignment
+                    prefix_ring.erase(0, drop);
+                }
+            }
+            if (loud) {
+                above_ms += chunk_ms;
+                if (above_ms >= std::max(0, cfg.min_speech_ms)) {
+                    in_speech = true;
+                    silence_ms = 0;
+                    speech_buf = std::move(prefix_ring);
+                    prefix_ring.clear();
+                    if (speech_buf.empty()) speech_buf = pcm;
+                    res.speech_started = true;
+                }
+            } else {
+                above_ms = 0;
+            }
+        } else {
+            if (speech_buf.size() + pcm.size() <= 32ULL * 1024ULL * 1024ULL) {
+                speech_buf.append(pcm);
+            }
+            if (loud) {
+                silence_ms = 0;
+            } else {
+                silence_ms += chunk_ms;
+                if (silence_ms >= std::max(100, cfg.silence_duration_ms)) {
+                    in_speech = false;
+                    above_ms = 0;
+                    silence_ms = 0;
+                    res.committed_pcm = std::move(speech_buf);
+                    speech_buf.clear();
+                    res.speech_stopped = true;
+                }
+            }
+        }
+        return res;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// OpenAI Realtime Voice Session Driver (Supports Push-to-Talk + Server VAD + Barge-In)
 // ---------------------------------------------------------------------------
 struct RealtimeCallbacks {
     std::string default_model = "helios";
@@ -317,6 +424,11 @@ struct RealtimeCallbacks {
     std::function<std::string(const std::string& model,
                               const std::vector<ChatMessage>& messages,
                               std::function<void(const std::string&)> on_delta)> stream_chat;
+    // Optional cancellable variant for instant barge-in / response.cancel mid-stream
+    std::function<std::string(const std::string& model,
+                              const std::vector<ChatMessage>& messages,
+                              std::function<void(const std::string&)> on_delta,
+                              std::function<bool()> is_cancelled)> stream_chat_cancel;
     std::function<std::string(const std::string& text, const std::string& voice)> synthesize_wav;
 };
 
@@ -359,13 +471,34 @@ inline bool run_realtime_ws_session(int fd,
             std::chrono::system_clock::now().time_since_epoch()).count());
     std::string audio_pcm_buf;
     std::vector<ChatMessage> history;
-    int item_seq = 0;
-    int resp_seq = 0;
+    std::mutex state_mu;
+    ServerVadState vad;
+    std::atomic<int> item_seq{0};
+    std::atomic<int> resp_seq{0};
+
+    // Concurrent response turn worker for instant barge-in & mid-stream cancellation
+    std::thread active_turn_thr;
+    std::shared_ptr<std::atomic<bool>> active_cancel;
+    std::string active_resp_id;
+    std::atomic<bool> turn_running{false};
+    std::atomic<bool> session_closed{false};
 
     std::mutex send_mu;
     auto send_event = [&](const std::string& json_body) -> bool {
+        if (session_closed.load(std::memory_order_relaxed)) return false;
         std::lock_guard<std::mutex> lk(send_mu);
         return ws_send_frame(fd, 0x1u, json_body.data(), json_body.size());
+    };
+
+    auto turn_detection_json = [&]() -> std::string {
+        if (!vad.cfg.enabled) return "null";
+        std::ostringstream o;
+        o << "{\"type\":\"server_vad\",\"threshold\":" << vad.cfg.threshold
+          << ",\"prefix_padding_ms\":" << vad.cfg.prefix_padding_ms
+          << ",\"silence_duration_ms\":" << vad.cfg.silence_duration_ms
+          << ",\"create_response\":" << (vad.cfg.create_response ? "true" : "false")
+          << ",\"interrupt_response\":" << (vad.cfg.interrupt_response ? "true" : "false") << "}";
+        return o.str();
     };
 
     auto session_json = [&]() {
@@ -373,55 +506,98 @@ inline bool run_realtime_ws_session(int fd,
                "\",\"voice\":\"" + json_escape(voice) + "\",\"instructions\":\"" + json_escape(instructions) +
                "\",\"modalities\":" + std::string(want_audio_out ? "[\"text\",\"audio\"]" : "[\"text\"]") +
                ",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\"" +
-               ",\"input_audio_sample_rate\":" + std::to_string(input_sample_rate) + "}";
+               ",\"input_audio_sample_rate\":" + std::to_string(input_sample_rate) +
+               ",\"turn_detection\":" + turn_detection_json() + "}";
     };
 
     if (!send_event("{\"type\":\"session.created\",\"session\":" + session_json() + "}")) {
         return true;
     }
 
-    auto emit_tts_chunk = [&](const std::string& resp_id, const std::string& item_id, const std::string& text_chunk) {
+    auto emit_tts_chunk = [&](const std::string& resp_id, const std::string& item_id,
+                              const std::string& text_chunk, const std::string& cur_voice,
+                              bool cur_audio_out, const std::shared_ptr<std::atomic<bool>>& cancel_flag) {
+        if (cancel_flag->load(std::memory_order_relaxed)) return;
         std::string trimmed = trim_ws(text_chunk);
-        if (!want_audio_out || trimmed.empty() || !cb.synthesize_wav) return;
-        std::string wav = cb.synthesize_wav(trimmed, voice);
-        if (wav.empty()) return;
+        if (!cur_audio_out || trimmed.empty() || !cb.synthesize_wav) return;
+        std::string wav = cb.synthesize_wav(trimmed, cur_voice);
+        if (wav.empty() || cancel_flag->load(std::memory_order_relaxed)) return;
         int sr = 24000;
         std::string pcm = wav_extract_pcm16(wav, sr);
         constexpr size_t kChunkBytes = 16384;
         for (size_t off = 0; off < pcm.size(); off += kChunkBytes) {
+            if (cancel_flag->load(std::memory_order_relaxed)) return;
             size_t n = std::min(kChunkBytes, pcm.size() - off);
             std::string b64 = ws_base64_encode(reinterpret_cast<const uint8_t*>(pcm.data() + off), n);
-            send_event("{\"type\":\"response.audio.delta\",\"response_id\":\"" + resp_id +
-                       "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0" +
-                       ",\"sample_rate\":" + std::to_string(sr) + ",\"delta\":\"" + b64 + "\"}");
+            if (!send_event("{\"type\":\"response.audio.delta\",\"response_id\":\"" + resp_id +
+                            "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0" +
+                            ",\"sample_rate\":" + std::to_string(sr) + ",\"delta\":\"" + b64 + "\"}")) {
+                cancel_flag->store(true, std::memory_order_relaxed);
+                return;
+            }
         }
     };
 
-    auto run_response = [&](const std::string& override_instructions) {
+    auto cancel_active_response = [&](bool emit_event_now) {
+        std::string cancelled_rid;
+        bool was_running = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            if (active_cancel) active_cancel->store(true, std::memory_order_relaxed);
+            was_running = turn_running.load(std::memory_order_relaxed);
+            cancelled_rid = active_resp_id;
+        }
+        if (emit_event_now && was_running) {
+            send_event("{\"type\":\"response.cancelled\",\"response_id\":\"" + json_escape(cancelled_rid) + "\"}");
+        }
+    };
+
+    auto join_previous_turn = [&]() {
+        if (active_turn_thr.joinable()) active_turn_thr.join();
+    };
+
+    auto start_response_async = [&](const std::string& override_instructions) {
+        cancel_active_response(false);
+        join_previous_turn();
+
         std::string rid = "resp_" + std::to_string(++resp_seq);
         std::string iid = "item_" + std::to_string(++item_seq);
-        send_event("{\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
-                   "\",\"status\":\"in_progress\",\"model\":\"" + json_escape(model) + "\"}}");
-
+        auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+        std::string cur_model = model;
+        std::string cur_voice = voice;
+        bool cur_audio_out = want_audio_out;
         std::vector<ChatMessage> msgs;
         std::string sys_prompt = override_instructions.empty() ? instructions : override_instructions;
         if (!sys_prompt.empty()) {
             ChatMessage sm; sm.role = "system"; sm.content = sys_prompt;
             msgs.push_back(std::move(sm));
         }
-        for (const auto& h : history) msgs.push_back(h);
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            for (const auto& h : history) msgs.push_back(h);
+            active_cancel = cancel_flag;
+            active_resp_id = rid;
+            turn_running.store(true, std::memory_order_relaxed);
+        }
 
-        std::string full_text;
-        std::string tts_pending;
-        if (cb.stream_chat) {
-            full_text = cb.stream_chat(model, msgs, [&](const std::string& delta) {
-                if (delta.empty()) return;
+        active_turn_thr = std::thread([&, rid, iid, cur_model, cur_voice, cur_audio_out, msgs = std::move(msgs), cancel_flag]() {
+            struct RunningGuard {
+                std::atomic<bool>& flag;
+                ~RunningGuard() { flag.store(false, std::memory_order_relaxed); }
+            } rguard{turn_running};
+
+            send_event("{\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
+                       "\",\"status\":\"in_progress\",\"model\":\"" + json_escape(cur_model) + "\"}}");
+
+            std::string full_text;
+            std::string tts_pending;
+            auto on_delta = [&](const std::string& delta) {
+                if (delta.empty() || cancel_flag->load(std::memory_order_relaxed)) return;
                 send_event("{\"type\":\"response.audio_transcript.delta\",\"response_id\":\"" + rid +
                            "\",\"item_id\":\"" + iid + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
                            json_escape(delta) + "\"}");
                 tts_pending += delta;
-                // Stream sentence-level TTS chunks once a sentence boundary is reached
-                if (want_audio_out && cb.synthesize_wav && tts_pending.size() >= 28) {
+                if (cur_audio_out && cb.synthesize_wav && tts_pending.size() >= 28) {
                     size_t cut = std::string::npos;
                     for (size_t i = 0; i < tts_pending.size(); ++i) {
                         char c = tts_pending[i];
@@ -433,40 +609,106 @@ inline bool run_realtime_ws_session(int fd,
                     if (cut != std::string::npos) {
                         std::string sent = tts_pending.substr(0, cut);
                         tts_pending.erase(0, cut);
-                        emit_tts_chunk(rid, iid, sent);
+                        emit_tts_chunk(rid, iid, sent, cur_voice, cur_audio_out, cancel_flag);
                     }
                 }
-            });
-            if (tts_pending.empty() && !full_text.empty() && want_audio_out && cb.synthesize_wav) {
-                // Non-streaming fallback where stream_chat returned full_text without deltas
-                send_event("{\"type\":\"response.audio_transcript.delta\",\"response_id\":\"" + rid +
-                           "\",\"item_id\":\"" + iid + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
-                           json_escape(full_text) + "\"}");
-                tts_pending = full_text;
+            };
+            auto is_canc = [cancel_flag]() -> bool { return cancel_flag->load(std::memory_order_relaxed); };
+
+            if (cb.stream_chat_cancel) {
+                full_text = cb.stream_chat_cancel(cur_model, msgs, on_delta, is_canc);
+            } else if (cb.stream_chat) {
+                full_text = cb.stream_chat(cur_model, msgs, on_delta);
+            }
+
+            if (!cancel_flag->load(std::memory_order_relaxed)) {
+                if (tts_pending.empty() && !full_text.empty() && cur_audio_out && cb.synthesize_wav) {
+                    send_event("{\"type\":\"response.audio_transcript.delta\",\"response_id\":\"" + rid +
+                               "\",\"item_id\":\"" + iid + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                               json_escape(full_text) + "\"}");
+                    tts_pending = full_text;
+                }
+                if (!tts_pending.empty()) {
+                    emit_tts_chunk(rid, iid, tts_pending, cur_voice, cur_audio_out, cancel_flag);
+                }
+            }
+
+            const bool was_cancelled = cancel_flag->load(std::memory_order_relaxed);
+            if (!full_text.empty()) {
+                std::lock_guard<std::mutex> lk(state_mu);
+                ChatMessage am; am.role = "assistant"; am.content = full_text;
+                history.push_back(std::move(am));
+                if (history.size() > 40) history.erase(history.begin(), history.begin() + 2);
+            }
+
+            if (!was_cancelled) {
+                send_event("{\"type\":\"response.audio_transcript.done\",\"response_id\":\"" + rid +
+                           "\",\"item_id\":\"" + iid + "\",\"transcript\":\"" + json_escape(full_text) + "\"}");
+                send_event("{\"type\":\"response.audio.done\",\"response_id\":\"" + rid +
+                           "\",\"item_id\":\"" + iid + "\"}");
+                send_event("{\"type\":\"response.done\",\"response\":{\"id\":\"" + rid +
+                           "\",\"status\":\"completed\",\"output\":[{\"id\":\"" + iid +
+                           "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"audio\",\"transcript\":\"" +
+                           json_escape(full_text) + "\"}]}]}}");
+            } else {
+                send_event("{\"type\":\"response.done\",\"response\":{\"id\":\"" + rid +
+                           "\",\"status\":\"cancelled\",\"output\":[]}}");
+            }
+        });
+    };
+
+    auto commit_pcm_buffer = [&](const std::string& pcm_bytes) -> std::string {
+        std::string iid = "item_" + std::to_string(++item_seq);
+        std::string transcript;
+        if (!pcm_bytes.empty() && cb.transcribe_wav) {
+            std::string wav = pcm16_to_wav(pcm_bytes, input_sample_rate);
+            transcript = trim_ws(cb.transcribe_wav(wav, cb.default_asr_model));
+        }
+        send_event("{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"" + iid + "\"}");
+        if (!transcript.empty()) {
+            std::lock_guard<std::mutex> lk(state_mu);
+            ChatMessage um; um.role = "user"; um.content = transcript;
+            history.push_back(std::move(um));
+        }
+        send_event("{\"type\":\"conversation.item.created\",\"item\":{\"id\":\"" + iid +
+                   "\",\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"transcript\":\"" +
+                   json_escape(transcript) + "\"}]}}");
+        send_event("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"" + iid +
+                   "\",\"content_index\":0,\"transcript\":\"" + json_escape(transcript) + "\"}");
+        return transcript;
+    };
+
+    auto handle_audio_chunk = [&](const std::string& pcm_bytes) {
+        if (vad.cfg.enabled) {
+            auto st = vad.feed(pcm_bytes, input_sample_rate);
+            if (st.speech_started) {
+                if (vad.cfg.interrupt_response && turn_running.load(std::memory_order_relaxed)) {
+                    cancel_active_response(true);
+                }
+                send_event("{\"type\":\"input_audio_buffer.speech_started\",\"audio_start_ms\":" +
+                           std::to_string(vad.total_audio_ms) + "}");
+            }
+            if (st.speech_stopped) {
+                send_event("{\"type\":\"input_audio_buffer.speech_stopped\",\"audio_end_ms\":" +
+                           std::to_string(vad.total_audio_ms) + "}");
+                std::string tr = commit_pcm_buffer(st.committed_pcm);
+                if (vad.cfg.create_response && !tr.empty()) {
+                    start_response_async("");
+                }
+            }
+        } else {
+            if (audio_pcm_buf.size() + pcm_bytes.size() <= 32ULL * 1024ULL * 1024ULL) {
+                audio_pcm_buf.append(pcm_bytes);
             }
         }
-        if (!tts_pending.empty()) {
-            emit_tts_chunk(rid, iid, tts_pending);
-        }
-
-        ChatMessage am; am.role = "assistant"; am.content = full_text;
-        history.push_back(std::move(am));
-        if (history.size() > 40) history.erase(history.begin(), history.begin() + 2);
-
-        send_event("{\"type\":\"response.audio_transcript.done\",\"response_id\":\"" + rid +
-                   "\",\"item_id\":\"" + iid + "\",\"transcript\":\"" + json_escape(full_text) + "\"}");
-        send_event("{\"type\":\"response.audio.done\",\"response_id\":\"" + rid +
-                   "\",\"item_id\":\"" + iid + "\"}");
-        send_event("{\"type\":\"response.done\",\"response\":{\"id\":\"" + rid +
-                   "\",\"status\":\"completed\",\"output\":[{\"id\":\"" + iid +
-                   "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"audio\",\"transcript\":\"" +
-                   json_escape(full_text) + "\"}]}]}}");
     };
 
     uint8_t opcode = 0;
     std::string payload;
     while (ws_read_message(fd, opcode, payload)) {
         if (opcode == 0x8u) {
+            cancel_active_response(false);
+            session_closed.store(true, std::memory_order_relaxed);
             std::lock_guard<std::mutex> lk(send_mu);
             ws_send_frame(fd, 0x8u, nullptr, 0);
             break;
@@ -478,10 +720,7 @@ inline bool run_realtime_ws_session(int fd,
         }
         if (opcode == 0xAu) continue; // Pong
         if (opcode == 0x2u) {
-            // Raw binary PCM16 shortcut
-            if (audio_pcm_buf.size() + payload.size() <= 32ULL * 1024ULL * 1024ULL) {
-                audio_pcm_buf.append(payload);
-            }
+            handle_audio_chunk(payload);
             continue;
         }
         if (opcode != 0x1u) continue;
@@ -508,35 +747,53 @@ inline bool run_realtime_ws_session(int fd,
                     if (m.type == JsonVal::J_STR && m.str == "audio") want_audio_out = true;
                 }
             }
+            if (s.has("turn_detection")) {
+                const auto& td = s.at("turn_detection");
+                if (td.type == JsonVal::J_NULL) {
+                    vad.cfg.enabled = false;
+                    vad.reset();
+                } else if (td.type == JsonVal::J_OBJ) {
+                    std::string ttype = (td.has("type") && td.at("type").type == JsonVal::J_STR) ? td.at("type").str : "server_vad";
+                    vad.cfg.enabled = (ttype == "server_vad");
+                    if (td.has("threshold") && td.at("threshold").type == JsonVal::J_NUM) {
+                        vad.cfg.threshold = std::clamp(float(td.at("threshold").num), 0.001f, 0.5f);
+                    }
+                    if (td.has("prefix_padding_ms") && td.at("prefix_padding_ms").type == JsonVal::J_NUM) {
+                        vad.cfg.prefix_padding_ms = std::clamp(int(td.at("prefix_padding_ms").num), 0, 2000);
+                    }
+                    if (td.has("silence_duration_ms") && td.at("silence_duration_ms").type == JsonVal::J_NUM) {
+                        vad.cfg.silence_duration_ms = std::clamp(int(td.at("silence_duration_ms").num), 150, 5000);
+                    }
+                    if (td.has("min_speech_ms") && td.at("min_speech_ms").type == JsonVal::J_NUM) {
+                        vad.cfg.min_speech_ms = std::clamp(int(td.at("min_speech_ms").num), 0, 1000);
+                    }
+                    if (td.has("create_response") && td.at("create_response").type == JsonVal::J_BOOL) {
+                        vad.cfg.create_response = td.at("create_response").b;
+                    }
+                    if (td.has("interrupt_response") && td.at("interrupt_response").type == JsonVal::J_BOOL) {
+                        vad.cfg.interrupt_response = td.at("interrupt_response").b;
+                    }
+                    vad.reset();
+                }
+            }
             send_event("{\"type\":\"session.updated\",\"session\":" + session_json() + "}");
         } else if (et == "input_audio_buffer.append") {
             if (ev.has("audio") && ev.at("audio").type == JsonVal::J_STR) {
                 std::string dec = ws_base64_decode_str(ev.at("audio").str);
-                if (audio_pcm_buf.size() + dec.size() <= 32ULL * 1024ULL * 1024ULL) {
-                    audio_pcm_buf.append(dec);
-                }
+                handle_audio_chunk(dec);
             }
         } else if (et == "input_audio_buffer.clear") {
             audio_pcm_buf.clear();
+            vad.reset();
             send_event("{\"type\":\"input_audio_buffer.cleared\"}");
         } else if (et == "input_audio_buffer.commit") {
-            std::string iid = "item_" + std::to_string(++item_seq);
-            std::string transcript;
-            if (!audio_pcm_buf.empty() && cb.transcribe_wav) {
-                std::string wav = pcm16_to_wav(audio_pcm_buf, input_sample_rate);
-                transcript = trim_ws(cb.transcribe_wav(wav, cb.default_asr_model));
-            }
+            std::string pcm = std::move(audio_pcm_buf);
             audio_pcm_buf.clear();
-            send_event("{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"" + iid + "\"}");
-            if (!transcript.empty()) {
-                ChatMessage um; um.role = "user"; um.content = transcript;
-                history.push_back(std::move(um));
+            if (pcm.empty() && !vad.speech_buf.empty()) {
+                pcm = std::move(vad.speech_buf);
+                vad.reset();
             }
-            send_event("{\"type\":\"conversation.item.created\",\"item\":{\"id\":\"" + iid +
-                       "\",\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"transcript\":\"" +
-                       json_escape(transcript) + "\"}]}}");
-            send_event("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"" + iid +
-                       "\",\"content_index\":0,\"transcript\":\"" + json_escape(transcript) + "\"}");
+            commit_pcm_buffer(pcm);
         } else if (et == "conversation.item.create" && ev.has("item") && ev.at("item").type == JsonVal::J_OBJ) {
             const auto& it = ev.at("item");
             std::string iid = (it.has("id") && it.at("id").type == JsonVal::J_STR && !it.at("id").str.empty())
@@ -553,6 +810,7 @@ inline bool run_realtime_ws_session(int fd,
                 text = it.at("content").str;
             }
             if (!text.empty()) {
+                std::lock_guard<std::mutex> lk(state_mu);
                 ChatMessage cm; cm.role = role; cm.content = text;
                 history.push_back(std::move(cm));
             }
@@ -565,13 +823,20 @@ inline bool run_realtime_ws_session(int fd,
                 ev.at("response").has("instructions") && ev.at("response").at("instructions").type == JsonVal::J_STR) {
                 override_inst = ev.at("response").at("instructions").str;
             }
-            run_response(override_inst);
+            start_response_async(override_inst);
         } else if (et == "response.cancel") {
-            send_event("{\"type\":\"response.cancelled\"}");
+            if (turn_running.load(std::memory_order_relaxed)) {
+                cancel_active_response(true);
+            } else {
+                send_event("{\"type\":\"response.cancelled\"}");
+            }
         } else {
             send_event("{\"type\":\"error\",\"error\":{\"message\":\"Unsupported realtime event type: " + json_escape(et) + "\"}}");
         }
     }
+    session_closed.store(true, std::memory_order_relaxed);
+    cancel_active_response(false);
+    join_previous_turn();
     return true;
 }
 

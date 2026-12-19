@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ExternalLink,
+  GitBranch,
   Loader2,
   MessageSquare,
   Pin,
@@ -11,7 +13,8 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import type { ManagedModel, SystemTelemetry } from '../types/helios';
+import { heliosApi } from '../lib/api';
+import type { ManagedModel, ModelRoute, RemotePoolStatus, SystemTelemetry } from '../types/helios';
 
 interface ModelsPageProps {
   system: SystemTelemetry | null;
@@ -63,9 +66,22 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   const [fleetSearch, setFleetSearch] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [routes, setRoutes] = useState<ModelRoute[]>([]);
+  const [remotePools, setRemotePools] = useState<RemotePoolStatus[]>([]);
 
   const hubMode = !!system?.hub_mode;
   const npuStates = system?.npu?.model_states || {};
+
+  useEffect(() => {
+    if (!hubMode) return;
+    heliosApi
+      .getRoutes()
+      .then((snap) => {
+        setRoutes(snap.routes || []);
+        setRemotePools(snap.remote_pools || []);
+      })
+      .catch(() => {});
+  }, [hubMode, models.length]);
 
   const filtered = useMemo(() => {
     const q = fleetSearch.trim().toLowerCase();
@@ -644,28 +660,119 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
         </section>
       )}
 
+      {/* Virtual Routes Overview */}
+      {hubMode && routes.length > 0 && (
+        <section className="space-y-2.5">
+          <div className="flex items-center gap-2">
+            <GitBranch className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+            <h2 className="text-[14px] font-semibold">Virtual routes</h2>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {routes.map((r) => (
+              <div key={r.name} className="h-panel px-3.5 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[13px] font-semibold">{r.name}</span>
+                  <span
+                    className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                    style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }}
+                  >
+                    {r.strategy === 'round_robin' ? 'round-robin' : 'fallback'}
+                  </span>
+                </div>
+                <div className="font-mono text-[12px] truncate" style={{ color: 'var(--ink-muted)' }}>
+                  {r.targets.join(' → ')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* External Services / Proxies */}
       {proxyModels.length > 0 && (
         <section className="space-y-3">
-          <h2 className="text-[14px] font-semibold">External services</h2>
-          <div className="h-panel divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {proxyModels.map((m) => (
-              <div
-                key={m.id}
-                className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px]"
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-[14px] font-semibold">External services &amp; remote pools</h2>
+            {hubMode && (
+              <button
+                onClick={() =>
+                  runAction(
+                    'probe-pools',
+                    async () => {
+                      const res = await heliosApi.probeRemoteNodes();
+                      setRemotePools(res.snapshot.remote_pools || []);
+                    },
+                    'Probed remote worker pools.'
+                  )
+                }
+                disabled={busyAction !== null}
+                className="h-btn h-btn-ghost px-2.5 py-1 text-[12px]"
               >
-                <div className="flex items-center gap-2.5">
-                  <ExternalLink className="h-4 w-4" style={{ color: 'var(--ink-muted)' }} />
-                  <span className="font-medium">{m.display_name || m.id}</span>
-                  <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-                    proxy · ~{m.estimated_ram_gb.toFixed(0)} GiB
-                  </span>
+                {busyAction === 'probe-pools' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                Probe nodes
+              </button>
+            )}
+          </div>
+          <div className="h-panel divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            {proxyModels.map((m) => {
+              const pool = remotePools.find((p) => p.model_id === m.id);
+              const nodes = pool?.nodes || [];
+              const healthyN = nodes.filter((n) => n.healthy).length;
+              return (
+                <div key={m.id} className="px-4 py-3 space-y-2 text-[13px]">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <ExternalLink className="h-4 w-4" style={{ color: 'var(--ink-muted)' }} />
+                      <span className="font-medium">{m.display_name || m.id}</span>
+                      <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                        proxy · ~{m.estimated_ram_gb.toFixed(0)} GiB
+                        {nodes.length > 1 ? ` · ${nodes.length} nodes` : ''}
+                      </span>
+                    </div>
+                    <span
+                      className="font-mono text-[12px]"
+                      style={{
+                        color:
+                          nodes.length === 0
+                            ? 'var(--ink-secondary)'
+                            : healthyN === nodes.length
+                              ? 'var(--status-ok-text)'
+                              : 'var(--status-err-text)',
+                      }}
+                    >
+                      {nodes.length > 0 ? `${healthyN}/${nodes.length} healthy` : 'Evicts via /free hook'}
+                    </span>
+                  </div>
+                  {nodes.length > 0 && (
+                    <div className="flex flex-wrap gap-2 pl-6">
+                      {nodes.map((n) => (
+                        <span
+                          key={n.url}
+                          className="inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11.5px]"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: n.healthy ? 'var(--status-ok)' : 'var(--status-err)' }}
+                          />
+                          <span>{n.url}</span>
+                          {n.latency_ms >= 0 && (
+                            <span style={{ color: 'var(--ink-muted)' }}>{n.latency_ms.toFixed(0)}ms</span>
+                          )}
+                          {n.cooldown_remaining_s > 0 && (
+                            <span style={{ color: 'var(--status-err-text)' }}>cd {n.cooldown_remaining_s}s</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <span className="font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
-                  Evicts via /free hook
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

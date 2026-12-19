@@ -99,6 +99,8 @@ export interface ManagedModel {
   disk_cache_hits?: number;
   disk_cache_gb?: number;
   aliases: string[];
+  fallback_models?: string[];
+  proxy_urls?: string[];
   capabilities: ModelCapabilities;
   memory?: Record<string, unknown>;
 }
@@ -154,9 +156,48 @@ export interface ModelProfile {
   cwd?: string;
   env?: Record<string, string>;
   proxy_url?: string;
+  proxy_urls?: string[];
+  fallback_models?: string[];
   health_path?: string;
   start_hook?: HttpHookSpec;
   evict_hook?: HttpHookSpec;
+}
+
+export interface ModelRoute {
+  name: string;
+  strategy: 'fallback' | 'round_robin' | string;
+  targets: string[];
+}
+
+export interface RemoteNodeHealth {
+  url: string;
+  healthy: boolean;
+  cooldown_remaining_s: number;
+  latency_ms: number;
+  last_error: string;
+}
+
+export interface RemotePoolStatus {
+  model_id: string;
+  display_name: string;
+  health_path: string;
+  nodes: RemoteNodeHealth[];
+}
+
+export interface RoutesSnapshot {
+  hub_mode: boolean;
+  routes: ModelRoute[];
+  remote_pools: RemotePoolStatus[];
+  models: string[];
+}
+
+export interface NodeProbeResult {
+  model_id: string;
+  url: string;
+  healthy: boolean;
+  status: number;
+  latency_ms: number;
+  error: string;
 }
 
 export interface HubConfig {
@@ -166,6 +207,7 @@ export interface HubConfig {
   compact_dir: string;
   models_scan_dir: string;
   models: ModelProfile[];
+  routes?: ModelRoute[];
 }
 
 export interface DiscoveredBundle {

@@ -3777,6 +3777,260 @@ static void test_priority_queue_backpressure_and_realtime_ws() {
     fprintf(stderr, "[PASS] test_priority_queue_backpressure_and_realtime_ws (PriorityRequestQueue + 503 + RFC6455 /v1/realtime)\n");
 }
 
+static void test_routes_api_and_remote_node_probe() {
+    // Live mock remote node for health probing
+    int mock_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(mock_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in maddr{}; maddr.sin_family = AF_INET; maddr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &maddr.sin_addr);
+    assert(::bind(mock_fd, reinterpret_cast<sockaddr*>(&maddr), sizeof(maddr)) == 0);
+    socklen_t malen = sizeof(maddr);
+    assert(::getsockname(mock_fd, reinterpret_cast<sockaddr*>(&maddr), &malen) == 0);
+    int live_port = ntohs(maddr.sin_port);
+    assert(::listen(mock_fd, 8) == 0);
+
+    std::atomic<bool> stop_mock{false};
+    std::thread mock_th([&]() {
+        while (!stop_mock.load()) {
+            pollfd pfd{mock_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 40) <= 0) continue;
+            int cfd = ::accept(mock_fd, nullptr, nullptr);
+            if (cfd < 0) break;
+            char b[256]; (void)::recv(cfd, b, sizeof(b), 0);
+            std::string r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            (void)::send(cfd, r.data(), r.size(), 0);
+            ::close(cfd);
+        }
+    });
+
+    std::string cfg_path = "/tmp/helios_routes_test_" + std::to_string(::getpid()) + ".json";
+    halo::HubConfig cfg;
+    halo::ModelProfile m1;
+    m1.id = "pool-llm"; m1.runner = "proxy"; m1.health_path = "/health";
+    m1.proxy_urls = {"http://127.0.0.1:19998", "http://127.0.0.1:" + std::to_string(live_port)};
+    m1.fallback_models = {"backup-llm"};
+    halo::ModelProfile m2;
+    m2.id = "backup-llm"; m2.runner = "helios"; m2.model_path = "/models/backup.gguf";
+    cfg.models = {m1, m2};
+
+    halo::ModelOrchestrator orch;
+    orch.init("/bin/true", cfg_path, cfg);
+
+    // Check models_status_json exposes proxy_urls and fallback_models
+    std::string msj = orch.models_status_json();
+    assert(msj.find("\"fallback_models\":[\"backup-llm\"]") != std::string::npos);
+    assert(msj.find("\"proxy_urls\":[\"http://127.0.0.1:19998\"") != std::string::npos);
+
+    halo::HeliosAdminController admin("cpu");
+    admin.attach_orchestrator(&orch);
+
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int srv_port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 8) == 0);
+
+    halo::OpenAIServer srv;
+    srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                 const std::map<std::string, std::string>& hdrs, const std::string& b) {
+        return admin.handle_admin_http(cfd, m, p, q, hdrs, b);
+    };
+    std::thread sth([&]() {
+        for (int i = 0; i < 3; ++i) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            srv.handle_client(cfd);
+        }
+    });
+
+    auto http_call = [srv_port](const std::string& raw) {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(srv_port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        assert(::send(c, raw.data(), raw.size(), 0) == ssize_t(raw.size()));
+        std::string r; char buf[4096]; ssize_t n;
+        while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) r.append(buf, size_t(n));
+        ::close(c);
+        return r;
+    };
+
+    // 1. PUT /api/routes
+    std::string put_body = "{\"routes\":[{\"name\":\"coding\",\"strategy\":\"fallback\",\"targets\":[\"pool-llm\",\"backup-llm\"]}]}";
+    auto r1 = http_call("PUT /api/routes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(put_body.size()) + "\r\n\r\n" + put_body);
+    assert(r1.find("200 OK") != std::string::npos && r1.find("\"name\":\"coding\"") != std::string::npos);
+
+    // 2. GET /api/routes
+    auto r2 = http_call("GET /api/routes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r2.find("200 OK") != std::string::npos && r2.find("\"coding\"") != std::string::npos && r2.find("\"remote_pools\"") != std::string::npos);
+
+    // 3. POST /api/routes/probe
+    auto r3 = http_call("POST /api/routes/probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}");
+    assert(r3.find("200 OK") != std::string::npos);
+    assert(r3.find("\"healthy\":true") != std::string::npos);
+    assert(r3.find("\"healthy\":false") != std::string::npos);
+
+    sth.join();
+    ::close(lfd);
+    orch.shutdown();
+    stop_mock.store(true);
+    mock_th.join();
+    ::close(mock_fd);
+    std::error_code ec;
+    std::filesystem::remove(cfg_path, ec);
+    fprintf(stderr, "[PASS] test_routes_api_and_remote_node_probe (GET/PUT /api/routes + live POST /api/routes/probe)\n");
+}
+
+static void test_realtime_server_vad_and_barge_in() {
+    // Helper to synthesize PCM16 chunks at 16kHz (100ms = 1600 samples = 3200 bytes)
+    auto make_pcm16 = [](int ms, int16_t amp) {
+        size_t n = size_t(ms) * 16;
+        std::string out(n * 2, '\0');
+        for (size_t i = 0; i < n; ++i) {
+            int16_t v = (i & 1) ? amp : int16_t(-amp);
+            out[i * 2] = char(v & 0xFF);
+            out[i * 2 + 1] = char((v >> 8) & 0xFF);
+        }
+        return out;
+    };
+
+    std::string loud_100ms = make_pcm16(100, 12000); // RMS ~0.366
+    std::string quiet_100ms = make_pcm16(100, 0);    // RMS = 0.0
+    assert(halo::pcm16_rms(loud_100ms) > 0.3f);
+    assert(halo::pcm16_rms(quiet_100ms) == 0.0f);
+
+    // 1. Direct ServerVadState state machine check
+    {
+        halo::ServerVadState vad;
+        vad.cfg.enabled = true;
+        vad.cfg.threshold = 0.05f;
+        vad.cfg.prefix_padding_ms = 100;
+        vad.cfg.min_speech_ms = 100;
+        vad.cfg.silence_duration_ms = 200;
+
+        auto s0 = vad.feed(quiet_100ms, 16000);
+        assert(!s0.speech_started && !s0.speech_stopped);
+        auto s1 = vad.feed(loud_100ms, 16000);
+        assert(s1.speech_started && !s1.speech_stopped);
+        auto s2 = vad.feed(quiet_100ms, 16000);
+        assert(!s2.speech_stopped);
+        auto s3 = vad.feed(quiet_100ms, 16000);
+        assert(s3.speech_stopped && s3.committed_pcm.size() >= loud_100ms.size() * 2); // includes prefix + speech + trailing silence
+    }
+
+    // 2. Live WebSocket /v1/realtime Server VAD + Barge-In cancellation test
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 8) == 0);
+
+    std::atomic<bool> saw_barge_cancel{false};
+    halo::OpenAIServer srv;
+    srv.realtime_ws_handler = [&](int cfd, const std::string& q, const std::map<std::string, std::string>& hdrs) {
+        halo::RealtimeCallbacks cb;
+        cb.default_model = "vad-test";
+        cb.transcribe_wav = [](const std::string& w, const std::string&) -> std::string {
+            return w.size() > 44 ? "tell me a long story" : "";
+        };
+        cb.stream_chat_cancel = [&](const std::string&, const std::vector<halo::ChatMessage>&,
+                                    std::function<void(const std::string&)> on_delta,
+                                    std::function<bool()> is_cancelled) -> std::string {
+            if (on_delta) on_delta("Once upon a time ");
+            for (int k = 0; k < 60; ++k) {
+                if (is_cancelled && is_cancelled()) {
+                    saw_barge_cancel.store(true);
+                    return "Once upon a time ";
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            return "Once upon a time finished.";
+        };
+        return halo::run_realtime_ws_session(cfd, q, hdrs, cb);
+    };
+
+    std::thread sth([&]() {
+        int cfd = ::accept(lfd, nullptr, nullptr);
+        if (cfd >= 0) srv.handle_client(cfd);
+    });
+
+    int c = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    std::string hs =
+        "GET /v1/realtime HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(::send(c, hs.data(), hs.size(), 0) == ssize_t(hs.size()));
+    std::string hresp; char ch;
+    while (hresp.find("\r\n\r\n") == std::string::npos && ::recv(c, &ch, 1, 0) == 1) hresp.push_back(ch);
+    assert(hresp.find("101 Switching Protocols") != std::string::npos);
+
+    auto send_masked = [&](uint8_t op, const std::string& pl) {
+        uint8_t mask[4] = {0x55, 0xAA, 0x11, 0x22};
+        std::string fr;
+        fr.push_back(char(0x80u | op));
+        if (pl.size() < 126) {
+            fr.push_back(char(0x80u | pl.size()));
+        } else {
+            fr.push_back(char(0x80u | 126));
+            fr.push_back(char((pl.size() >> 8) & 0xFF));
+            fr.push_back(char(pl.size() & 0xFF));
+        }
+        fr.append(reinterpret_cast<const char*>(mask), 4);
+        for (size_t i = 0; i < pl.size(); ++i) fr.push_back(char(uint8_t(pl[i]) ^ mask[i & 3u]));
+        assert(halo::OpenAIServer::send_all(c, fr.data(), fr.size()));
+    };
+
+    uint8_t rop = 0; std::string rpl;
+    assert(halo::ws_read_message(c, rop, rpl) && rpl.find("session.created") != std::string::npos);
+
+    // Enable Server VAD + Barge-In
+    send_masked(0x1u, "{\"type\":\"session.update\",\"session\":{\"modalities\":[\"text\"],\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.05,\"prefix_padding_ms\":100,\"min_speech_ms\":50,\"silence_duration_ms\":200,\"create_response\":true,\"interrupt_response\":true}}}");
+    assert(halo::ws_read_message(c, rop, rpl) && rpl.find("session.updated") != std::string::npos && rpl.find("server_vad") != std::string::npos);
+
+    // Stream speech + silence using raw binary frames (opcode 0x2)
+    send_masked(0x2u, loud_100ms);
+    send_masked(0x2u, quiet_100ms);
+    send_masked(0x2u, quiet_100ms);
+
+    bool got_start = false, got_stop = false, got_delta = false;
+    for (int k = 0; k < 12 && !got_delta; ++k) {
+        assert(halo::ws_read_message(c, rop, rpl));
+        if (rpl.find("input_audio_buffer.speech_started") != std::string::npos) got_start = true;
+        if (rpl.find("input_audio_buffer.speech_stopped") != std::string::npos) got_stop = true;
+        if (rpl.find("response.audio_transcript.delta") != std::string::npos) got_delta = true;
+    }
+    assert(got_start && got_stop && got_delta);
+
+    // BARGE-IN: send loud speech while assistant turn is still streaming!
+    send_masked(0x2u, loud_100ms);
+    bool got_cancelled = false;
+    for (int k = 0; k < 8 && !got_cancelled; ++k) {
+        assert(halo::ws_read_message(c, rop, rpl));
+        if (rpl.find("response.cancelled") != std::string::npos) got_cancelled = true;
+    }
+    assert(got_cancelled);
+
+    send_masked(0x8u, "");
+    ::close(c);
+    sth.join();
+    ::close(lfd);
+    assert(saw_barge_cancel.load());
+    fprintf(stderr, "[PASS] test_realtime_server_vad_and_barge_in (Server VAD auto-turn + instant barge-in stream cancel)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -3846,6 +4100,8 @@ int main(int argc, char** argv) {
     test_stateful_responses_background_and_cancel();
     test_regex_nfa_and_tool_choice_grammar_constraints();
     test_priority_queue_backpressure_and_realtime_ws();
-    fprintf(stderr, "ALL 45 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME UNIT TESTS PASSED!\n");
+    test_routes_api_and_remote_node_probe();
+    test_realtime_server_vad_and_barge_in();
+    fprintf(stderr, "ALL 47 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME VAD UNIT TESTS PASSED!\n");
     return 0;
 }

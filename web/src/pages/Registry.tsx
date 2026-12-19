@@ -1,17 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
   Check,
   Code2,
   FolderSearch,
+  GitBranch,
   Loader2,
   Plus,
   Save,
+  Server,
   Sliders,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
-import type { DiscoveredBundle, HubConfig, ModelProfile } from '../types/helios';
+import type { DiscoveredBundle, HubConfig, ModelProfile, ModelRoute, RemotePoolStatus } from '../types/helios';
 
 interface RegistryProps {
   hubMode: boolean;
@@ -47,12 +52,18 @@ const BLANK_PROFILE: ModelProfile = {
 };
 
 export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) => {
-  const [subTab, setSubTab] = useState<'profiles' | 'scanner' | 'import'>('profiles');
+  const [subTab, setSubTab] = useState<'profiles' | 'routes' | 'scanner' | 'import'>('profiles');
   const [config, setConfig] = useState<HubConfig | null>(null);
   const [configPath, setConfigPath] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [rawJson, setRawJson] = useState('');
   const [rawMode, setRawMode] = useState(false);
+
+  // Virtual Routes & Multi-Node Health
+  const [routes, setRoutes] = useState<ModelRoute[]>([]);
+  const [remotePools, setRemotePools] = useState<RemotePoolStatus[]>([]);
+  const [probing, setProbing] = useState(false);
+  const [savingRoutes, setSavingRoutes] = useState(false);
 
   const [scanDir, setScanDir] = useState('/models');
   const [scanning, setScanning] = useState(false);
@@ -79,9 +90,69 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
     }
   };
 
+  const loadRoutes = async () => {
+    try {
+      const snap = await heliosApi.getRoutes();
+      setRoutes(snap.routes || []);
+      setRemotePools(snap.remote_pools || []);
+    } catch {
+      // Ignore if standalone
+    }
+  };
+
   useEffect(() => {
     loadConfig();
+    loadRoutes();
   }, []);
+
+  const handleSaveRoutes = async () => {
+    setSavingRoutes(true);
+    setToast(null);
+    try {
+      const clean = routes
+        .map((r) => ({
+          name: r.name.trim(),
+          strategy: r.strategy || 'fallback',
+          targets: r.targets.map((t) => t.trim()).filter(Boolean),
+        }))
+        .filter((r) => r.name && r.targets.length > 0);
+      const snap = await heliosApi.saveRoutes(clean);
+      setRoutes(snap.routes || []);
+      setRemotePools(snap.remote_pools || []);
+      await loadConfig();
+      await onConfigSaved();
+      setToast({ kind: 'ok', text: `Saved ${snap.routes.length} virtual route(s) and hot-reloaded.` });
+    } catch (e) {
+      setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSavingRoutes(false);
+    }
+  };
+
+  const handleProbePools = async (modelId?: string) => {
+    setProbing(true);
+    setToast(null);
+    try {
+      const res = await heliosApi.probeRemoteNodes(modelId);
+      setRemotePools(res.snapshot.remote_pools || []);
+      const healthyN = res.results.filter((r) => r.healthy).length;
+      setToast({
+        kind: healthyN === res.results.length ? 'ok' : 'err',
+        text: `Probed ${res.results.length} node(s): ${healthyN} healthy, ${res.results.length - healthyN} unhealthy.`,
+      });
+    } catch (e) {
+      setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const addRoutePreset = (name: string, strategy: 'fallback' | 'round_robin' = 'fallback') => {
+    const modelIds = (config?.models || []).filter((m) => m.runner !== 'npu').map((m) => m.id);
+    const defaultTarget = modelIds[0] || '';
+    if (routes.some((r) => r.name === name)) return;
+    setRoutes((prev) => [...prev, { name, strategy, targets: defaultTarget ? [defaultTarget] : [] }]);
+  };
 
   const activeProfile = config?.models.find((m) => m.id === selectedId) || null;
 
@@ -195,6 +266,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
             {(
               [
                 ['profiles', 'Profiles', Sliders],
+                ['routes', 'Routes & Pools', GitBranch],
                 ['scanner', 'Scan /models', FolderSearch],
                 ['import', 'Import YAML', Upload],
               ] as const
@@ -221,6 +293,12 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
             <button onClick={handleSave} disabled={saving} className="h-btn h-btn-primary px-3.5 py-2">
               {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
               Save & reload
+            </button>
+          )}
+          {hubMode && subTab === 'routes' && (
+            <button onClick={handleSaveRoutes} disabled={savingRoutes} className="h-btn h-btn-primary px-3.5 py-2">
+              {savingRoutes ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save routes
             </button>
           )}
         </div>
@@ -613,26 +691,66 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                     )}
 
                     {activeProfile.runner === 'proxy' && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <label className="space-y-1">
-                          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Upstream proxy URL</span>
-                          <input
-                            value={activeProfile.proxy_url || ''}
-                            onChange={(e) => updateProfile({ proxy_url: e.target.value })}
-                            placeholder="http://comfyui:8188"
-                            className="h-input w-full px-2.5 py-1.5 font-mono"
-                          />
-                        </label>
-                        <label className="space-y-1">
-                          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Health check path</span>
-                          <input
-                            value={activeProfile.health_path || '/health'}
-                            onChange={(e) => updateProfile({ health_path: e.target.value })}
-                            className="h-input w-full px-2.5 py-1.5 font-mono"
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Primary proxy URL</span>
+                            <input
+                              value={activeProfile.proxy_url || ''}
+                              onChange={(e) => updateProfile({ proxy_url: e.target.value })}
+                              placeholder="http://node1:8080"
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Health check path</span>
+                            <input
+                              value={activeProfile.health_path || '/health'}
+                              onChange={(e) => updateProfile({ health_path: e.target.value })}
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
+                        </div>
+                        <label className="block space-y-1">
+                          <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                            Multi-node worker pool URLs (one per line, round-robin with health failover)
+                          </span>
+                          <textarea
+                            rows={3}
+                            value={(activeProfile.proxy_urls || []).join('\n')}
+                            onChange={(e) =>
+                              updateProfile({
+                                proxy_urls: e.target.value
+                                  .split('\n')
+                                  .map((s) => s.trim())
+                                  .filter(Boolean),
+                              })
+                            }
+                            placeholder={'http://100.64.0.10:8080\nhttp://100.64.0.11:8080'}
+                            className="h-input w-full px-2.5 py-1.5 font-mono text-[12.5px]"
                           />
                         </label>
                       </div>
                     )}
+
+                    <label className="block space-y-1">
+                      <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                        Fallback models (comma-separated IDs tried in order if this model fails to load)
+                      </span>
+                      <input
+                        value={(activeProfile.fallback_models || []).join(', ')}
+                        onChange={(e) =>
+                          updateProfile({
+                            fallback_models: e.target.value
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                        placeholder="qwen3.5-2b, backup-model-id"
+                        className="h-input w-full px-2.5 py-1.5 font-mono text-[12.5px]"
+                      />
+                    </label>
 
                     <div className="flex flex-wrap gap-5 pt-1 text-[13px]">
                       {(
@@ -658,6 +776,317 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* SUBTAB 2: VIRTUAL ROUTES & MULTI-NODE POOLS */}
+      {subTab === 'routes' && (
+        <div className="space-y-5">
+          {/* Virtual Model Routes */}
+          <div className="h-panel p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-[15px] font-semibold flex items-center gap-2">
+                  <GitBranch className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                  Virtual Model Routes &amp; Failover Chains
+                </h2>
+                <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
+                  Map friendly names (e.g. <code>default</code>, <code>coding</code>, <code>fast</code>,{' '}
+                  <code>claude-sonnet-4-5</code>) to ordered fallback chains or round-robin pools.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['default', 'coding', 'fast', 'claude-sonnet-4-5'] as const).map((preset) => (
+                  <button
+                    key={preset}
+                    onClick={() => addRoutePreset(preset, preset === 'fast' ? 'round_robin' : 'fallback')}
+                    disabled={routes.some((r) => r.name === preset)}
+                    className="h-btn h-btn-ghost px-2.5 py-1 text-[12px] font-mono"
+                  >
+                    + {preset}
+                  </button>
+                ))}
+                <button
+                  onClick={() => {
+                    const firstM = (config?.models || []).find((m) => m.runner !== 'npu')?.id || '';
+                    setRoutes((prev) => [
+                      ...prev,
+                      { name: `route-${prev.length + 1}`, strategy: 'fallback', targets: firstM ? [firstM] : [] },
+                    ]);
+                  }}
+                  className="h-btn h-btn-secondary px-3 py-1.5 text-[12.5px]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New route
+                </button>
+              </div>
+            </div>
+
+            {routes.length === 0 ? (
+              <div
+                className="rounded-md border border-dashed p-8 text-center text-[13px]"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
+              >
+                No virtual routes configured yet. Click a preset above (like <code>coding</code> or{' '}
+                <code>default</code>) to create one.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {routes.map((route, rIdx) => {
+                  const allIds = (config?.models || []).map((m) => m.id);
+                  const availableToAdd = allIds.filter((id) => !route.targets.includes(id));
+                  return (
+                    <div
+                      key={rIdx}
+                      className="rounded-md border p-3.5 space-y-3"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex flex-wrap items-center gap-3">
+                        <input
+                          value={route.name}
+                          onChange={(e) =>
+                            setRoutes((prev) =>
+                              prev.map((r, i) => (i === rIdx ? { ...r, name: e.target.value } : r))
+                            )
+                          }
+                          placeholder="Route alias (e.g. coding)"
+                          className="h-input px-2.5 py-1.5 font-mono text-[13px] w-56"
+                        />
+                        <select
+                          value={route.strategy || 'fallback'}
+                          onChange={(e) =>
+                            setRoutes((prev) =>
+                              prev.map((r, i) => (i === rIdx ? { ...r, strategy: e.target.value } : r))
+                            )
+                          }
+                          className="h-input px-2.5 py-1.5 text-[13px]"
+                        >
+                          <option value="fallback">Ordered Fallback</option>
+                          <option value="round_robin">Round-Robin Pool</option>
+                        </select>
+                        <div className="flex-1" />
+                        <button
+                          onClick={() => setRoutes((prev) => prev.filter((_, i) => i !== rIdx))}
+                          className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
+                          style={{ color: 'var(--status-err-text)' }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Delete
+                        </button>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                          Target chain (tried in order)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {route.targets.map((tid, tIdx) => (
+                            <div
+                              key={`${tid}-${tIdx}`}
+                              className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[12.5px]"
+                              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                            >
+                              <span style={{ color: 'var(--ink-muted)' }}>{tIdx + 1}.</span>
+                              <span>{tid}</span>
+                              {tIdx > 0 && (
+                                <button
+                                  title="Move up"
+                                  onClick={() =>
+                                    setRoutes((prev) =>
+                                      prev.map((r, i) => {
+                                        if (i !== rIdx) return r;
+                                        const arr = [...r.targets];
+                                        [arr[tIdx - 1], arr[tIdx]] = [arr[tIdx], arr[tIdx - 1]];
+                                        return { ...r, targets: arr };
+                                      })
+                                    )
+                                  }
+                                  className="cursor-pointer opacity-70 hover:opacity-100"
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                              )}
+                              {tIdx + 1 < route.targets.length && (
+                                <button
+                                  title="Move down"
+                                  onClick={() =>
+                                    setRoutes((prev) =>
+                                      prev.map((r, i) => {
+                                        if (i !== rIdx) return r;
+                                        const arr = [...r.targets];
+                                        [arr[tIdx + 1], arr[tIdx]] = [arr[tIdx], arr[tIdx + 1]];
+                                        return { ...r, targets: arr };
+                                      })
+                                    )
+                                  }
+                                  className="cursor-pointer opacity-70 hover:opacity-100"
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                              )}
+                              <button
+                                title="Remove target"
+                                onClick={() =>
+                                  setRoutes((prev) =>
+                                    prev.map((r, i) =>
+                                      i === rIdx
+                                        ? { ...r, targets: r.targets.filter((_, k) => k !== tIdx) }
+                                        : r
+                                    )
+                                  )
+                                }
+                                className="cursor-pointer opacity-70 hover:opacity-100 ml-0.5"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+
+                          {availableToAdd.length > 0 && (
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (!val) return;
+                                setRoutes((prev) =>
+                                  prev.map((r, i) =>
+                                    i === rIdx ? { ...r, targets: [...r.targets, val] } : r
+                                  )
+                                );
+                              }}
+                              className="h-input px-2 py-1 text-[12px] font-mono"
+                            >
+                              <option value="">+ Add target model…</option>
+                              {availableToAdd.map((id) => (
+                                <option key={id} value={id}>
+                                  {id}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Multi-Node Remote Worker Pools & Live Health */}
+          <div className="h-panel p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-[15px] font-semibold flex items-center gap-2">
+                  <Server className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                  Multi-Node Remote Pools &amp; Live Health
+                </h2>
+                <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
+                  Health status and failover cooldowns for all <code>proxy</code> runner models with{' '}
+                  <code>proxy_url</code> / <code>proxy_urls</code>.
+                </p>
+              </div>
+              <button
+                onClick={() => handleProbePools()}
+                disabled={probing || remotePools.length === 0}
+                className="h-btn h-btn-secondary px-3 py-1.5 text-[12.5px]"
+              >
+                {probing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+                Probe all nodes
+              </button>
+            </div>
+
+            {remotePools.length === 0 ? (
+              <div
+                className="rounded-md border border-dashed p-6 text-center text-[13px]"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
+              >
+                No remote proxy pools configured. Create a <code>proxy</code> profile in the Profiles tab with one or
+                more <code>proxy_urls</code> to monitor and load-balance remote Helios or OpenAI-compatible nodes.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {remotePools.map((pool) => (
+                  <div
+                    key={pool.model_id}
+                    className="rounded-md border p-3.5 space-y-2.5"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold text-[13.5px]">{pool.display_name}</span>
+                        <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                          {pool.model_id} · {pool.nodes.length} node(s) · {pool.health_path}
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => handleProbePools(pool.model_id)}
+                        disabled={probing}
+                        className="h-btn h-btn-ghost px-2.5 py-1 text-[12px]"
+                      >
+                        Probe
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {pool.nodes.map((node) => (
+                        <div
+                          key={node.url}
+                          className="flex items-center justify-between gap-2 rounded border px-3 py-2 text-[12.5px]"
+                          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{
+                                backgroundColor: node.healthy ? 'var(--status-ok)' : 'var(--status-err)',
+                              }}
+                            />
+                            <span className="font-mono truncate">{node.url}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0 font-mono text-[11.5px]">
+                            {node.latency_ms >= 0 && (
+                              <span style={{ color: 'var(--ink-muted)' }}>{node.latency_ms.toFixed(0)}ms</span>
+                            )}
+                            {node.cooldown_remaining_s > 0 ? (
+                              <span
+                                className="rounded px-1.5 py-0.5"
+                                style={{
+                                  backgroundColor: 'var(--status-err-soft)',
+                                  color: 'var(--status-err-text)',
+                                }}
+                              >
+                                Cooldown {node.cooldown_remaining_s}s
+                              </span>
+                            ) : node.healthy ? (
+                              <span
+                                className="rounded px-1.5 py-0.5"
+                                style={{
+                                  backgroundColor: 'var(--status-ok-soft)',
+                                  color: 'var(--status-ok-text)',
+                                }}
+                              >
+                                Healthy
+                              </span>
+                            ) : (
+                              <span
+                                className="rounded px-1.5 py-0.5"
+                                style={{
+                                  backgroundColor: 'var(--status-err-soft)',
+                                  color: 'var(--status-err-text)',
+                                }}
+                              >
+                                {node.last_error || 'Unhealthy'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
