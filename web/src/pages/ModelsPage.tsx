@@ -143,7 +143,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   ).length;
 
   return (
-    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-6">
+    <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-7 space-y-7">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -306,7 +306,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
         </div>
       </div>
 
-      {/* Primary GPU Inference Fleet */}
+      {/* Primary GPU Inference Fleet — Flat Hairline List (no card-in-card nesting) */}
       {gpuModels.length > 0 && (
         <section className="space-y-3">
           <div className="flex items-center justify-between">
@@ -316,7 +316,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="h-panel divide-y overflow-hidden" style={{ borderColor: 'var(--border-subtle)' }}>
             {gpuModels.map((m) => {
               const isBusy =
                 m.state === 'loading' ||
@@ -327,240 +327,205 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
               const isErr = m.state === 'error';
 
               return (
-                <article
+                <div
                   key={m.id}
-                  className="h-panel p-4 flex flex-col justify-between gap-4 transition-colors"
-                  style={{
-                    borderColor: isReady
-                      ? 'var(--accent-border)'
-                      : isBusy
-                        ? 'var(--border-strong)'
-                        : 'var(--border-subtle)',
-                  }}
+                  className="px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)] space-y-2.5"
+                  style={{ borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="space-y-3">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="h-2 w-2 rounded-full shrink-0"
-                            style={{
-                              backgroundColor: isReady
-                                ? 'var(--status-ok)'
-                                : isBusy
-                                  ? 'var(--accent)'
-                                  : isErr
-                                    ? 'var(--status-err)'
-                                    : 'var(--ink-muted)',
-                            }}
-                          />
-                          <h3 className="truncate text-[15px] font-semibold">
-                            {m.display_name || m.id}
-                          </h3>
-                        </div>
-                        <div
-                          className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[12px]"
-                          style={{ color: 'var(--ink-muted)' }}
-                        >
-                          <span>{m.id}</span>
-                          <span>·</span>
-                          <span>{fmtCtx(m.context_length)} ctx</span>
-                          {m.quant_profile && (
-                            <>
-                              <span>·</span>
-                              <span>{m.quant_profile}</span>
-                            </>
-                          )}
-                          {m.ple_mode && (
-                            <>
-                              <span>·</span>
-                              <span>PLE {m.ple_mode}</span>
-                            </>
-                          )}
-                        </div>
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    {/* Model identity + single clean spec line */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="h-2 w-2 rounded-full shrink-0"
+                          style={{
+                            backgroundColor: isReady
+                              ? 'var(--status-ok)'
+                              : isBusy
+                                ? 'var(--accent)'
+                                : isErr
+                                  ? 'var(--status-err)'
+                                  : 'var(--ink-muted)',
+                          }}
+                          title={isReady ? 'Ready' : isBusy ? m.load_stage : isErr ? 'Error' : 'Standby'}
+                        />
+                        <span className="truncate text-[14.5px] font-semibold">
+                          {m.display_name || m.id}
+                        </span>
+                        {m.pinned && (
+                          <span className="text-[12px] font-mono" style={{ color: 'var(--accent-text)' }}>
+                            Pinned
+                          </span>
+                        )}
                       </div>
-
-                      <span
-                        className="shrink-0 rounded-md border px-2 py-0.5 font-mono text-[12px]"
-                        style={{
-                          backgroundColor: isReady
-                            ? 'var(--status-ok-soft)'
-                            : isBusy
-                              ? 'var(--accent-soft)'
-                              : isErr
-                                ? 'var(--status-err-soft)'
-                                : 'var(--bg-elevated)',
-                          borderColor: isReady
-                            ? 'var(--status-ok-border)'
-                            : isBusy
-                              ? 'var(--accent-border)'
-                              : isErr
-                                ? 'var(--status-err-border)'
-                                : 'var(--border-subtle)',
-                          color: isReady
-                            ? 'var(--status-ok-text)'
-                            : isBusy
-                              ? 'var(--accent-text)'
-                              : isErr
-                                ? 'var(--status-err-text)'
-                                : 'var(--ink-secondary)',
-                        }}
+                      <div
+                        className="mt-0.5 pl-4.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[12px]"
+                        style={{ color: 'var(--ink-muted)' }}
                       >
-                        {isReady ? 'Ready' : isBusy ? `${m.load_pct}%` : isErr ? 'Error' : 'Standby'}
-                      </span>
+                        <span>{m.id}</span>
+                        <span>·</span>
+                        <span>{fmtCtx(m.context_length)} ctx</span>
+                        {m.quant_profile && (
+                          <>
+                            <span>·</span>
+                            <span>{m.quant_profile}</span>
+                          </>
+                        )}
+                        {m.capabilities.vision && (
+                          <>
+                            <span>·</span>
+                            <span>vision</span>
+                          </>
+                        )}
+                        {m.aliases.length > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="truncate max-w-[260px]" title={m.aliases.join(', ')}>
+                              aliases: {m.aliases.slice(0, 3).join(', ')}
+                              {m.aliases.length > 3 ? ` +${m.aliases.length - 3}` : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
 
-                    {isBusy && (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span style={{ color: 'var(--accent-text)' }}>
-                            {m.load_stage || 'Transitioning...'}
-                          </span>
-                          <span className="font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
-                            {m.load_pct}%
-                          </span>
+                    {/* Right-aligned quiet metrics + single primary action */}
+                    <div className="flex items-center gap-5 shrink-0">
+                      <div className="hidden md:flex items-center gap-5 font-mono text-[12.5px] tabular-nums">
+                        <div className="text-right min-w-[74px]">
+                          <div className="font-medium">
+                            {isReady && m.rss_gb > 0.05
+                              ? `${m.rss_gb.toFixed(1)} GiB`
+                              : `~${m.estimated_ram_gb.toFixed(0)} GiB`}
+                          </div>
+                          <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                            {isReady ? 'resident' : 'est. RAM'}
+                          </div>
                         </div>
-                        <div
-                          className="h-1.5 w-full overflow-hidden rounded-full"
-                          style={{ backgroundColor: 'var(--bg-elevated)' }}
-                        >
+                        <div className="text-right min-w-[84px]">
                           <div
-                            className="h-full rounded-full animate-pulse-bar transition-all duration-300"
+                            className="font-medium"
                             style={{
-                              width: `${Math.max(8, m.load_pct)}%`,
-                              backgroundColor: 'var(--accent)',
+                              color:
+                                m.decode_tps && m.decode_tps > 0
+                                  ? 'var(--accent-text)'
+                                  : isReady
+                                    ? 'var(--status-ok-text)'
+                                    : isErr
+                                      ? 'var(--status-err-text)'
+                                      : 'var(--ink-secondary)',
                             }}
-                          />
+                          >
+                            {m.decode_tps && m.decode_tps > 0
+                              ? `${m.decode_tps.toFixed(1)} tok/s`
+                              : isReady
+                                ? 'Ready'
+                                : isBusy
+                                  ? `${m.load_pct}%`
+                                  : isErr
+                                    ? 'Error'
+                                    : 'Standby'}
+                          </div>
+                          <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                            {m.total_requests > 0 ? `${m.total_requests} req` : m.ttl_seconds > 0 ? `${m.ttl_seconds}s TTL` : 'sticky'}
+                          </div>
                         </div>
                       </div>
-                    )}
 
-                    {isErr && m.last_error && (
-                      <div
-                        className="flex items-start gap-2 rounded-md border p-2.5 text-[12px]"
-                        style={{
-                          backgroundColor: 'var(--status-err-soft)',
-                          borderColor: 'var(--status-err-border)',
-                          color: 'var(--status-err-text)',
-                        }}
-                      >
-                        <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                        <span className="line-clamp-2">{m.last_error}</span>
+                      <div className="flex items-center gap-1.5">
+                        {isReady && isChatCapable(m) ? (
+                          <button
+                            onClick={() => onChatWithModel(m.id)}
+                            className="h-btn h-btn-primary px-3 py-1.5"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" />
+                            Chat
+                          </button>
+                        ) : hubMode && !isReady && !isBusy ? (
+                          <button
+                            onClick={() => runAction(`load-${m.id}`, () => onLoadModel(m.id))}
+                            className="h-btn h-btn-primary px-3 py-1.5"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            Load
+                          </button>
+                        ) : null}
+
+                        {!isReady && isChatCapable(m) && (
+                          <button
+                            onClick={() => onChatWithModel(m.id)}
+                            className="h-btn h-btn-secondary px-2.5 py-1.5"
+                            title="Open in Chat (auto-loads on first prompt)"
+                          >
+                            <MessageSquare className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+
+                        {hubMode && (isReady || isBusy) && (
+                          <button
+                            onClick={() => runAction(`unload-${m.id}`, () => onUnloadModel(m.id))}
+                            className="h-btn h-btn-secondary p-1.5"
+                            title="Unload model"
+                            aria-label={`Unload ${m.id}`}
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+
+                        {hubMode && (
+                          <button
+                            onClick={() => runAction(`pin-${m.id}`, () => onTogglePin(m))}
+                            aria-label={m.pinned ? `Unpin ${m.id}` : `Pin ${m.id}`}
+                            title={m.pinned ? 'Unpin model' : 'Pin model (protect from LRU eviction)'}
+                            className="h-btn h-btn-ghost p-1.5"
+                            style={m.pinned ? { color: 'var(--accent-text)' } : undefined}
+                          >
+                            {m.pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
+                          </button>
+                        )}
                       </div>
-                    )}
+                    </div>
+                  </div>
 
-                    {/* Dense hairline metric strip */}
+                  {isBusy && (
+                    <div className="pl-4.5 space-y-1">
+                      <div className="flex items-center justify-between text-[12px]">
+                        <span style={{ color: 'var(--accent-text)' }}>
+                          {m.load_stage || 'Transitioning...'}
+                        </span>
+                        <span className="font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
+                          {m.load_pct}%
+                        </span>
+                      </div>
+                      <div
+                        className="h-1 w-full overflow-hidden rounded-full"
+                        style={{ backgroundColor: 'var(--bg-elevated)' }}
+                      >
+                        <div
+                          className="h-full rounded-full animate-pulse-bar transition-all duration-300"
+                          style={{
+                            width: `${Math.max(8, m.load_pct)}%`,
+                            backgroundColor: 'var(--accent)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {isErr && m.last_error && (
                     <div
-                      className="grid grid-cols-3 divide-x rounded-md border py-2 font-mono text-[12px] tabular-nums"
+                      className="ml-4.5 flex items-start gap-2 rounded-md border p-2.5 text-[12px]"
                       style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-subtle)',
+                        backgroundColor: 'var(--status-err-soft)',
+                        borderColor: 'var(--status-err-border)',
+                        color: 'var(--status-err-text)',
                       }}
                     >
-                      <div className="px-3">
-                        <div style={{ color: 'var(--ink-muted)' }}>Memory</div>
-                        <div className="mt-0.5 font-medium">
-                          {isReady && m.rss_gb > 0.05
-                            ? `${m.rss_gb.toFixed(1)} GiB`
-                            : `~${m.estimated_ram_gb.toFixed(0)} GiB`}
-                        </div>
-                      </div>
-                      <div className="px-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                        <div style={{ color: 'var(--ink-muted)' }}>Throughput</div>
-                        <div className="mt-0.5 font-medium">
-                          {m.decode_tps && m.decode_tps > 0 ? (
-                            <span style={{ color: 'var(--accent-text)' }}>
-                              {m.decode_tps.toFixed(1)} tok/s
-                            </span>
-                          ) : (
-                            `${m.total_requests} req`
-                          )}
-                        </div>
-                      </div>
-                      <div className="px-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                        <div style={{ color: 'var(--ink-muted)' }}>Lifecycle</div>
-                        <div className="mt-0.5 font-medium">
-                          {m.pinned
-                            ? 'Pinned'
-                            : m.ttl_remaining_s >= 0
-                              ? `${m.ttl_remaining_s}s TTL`
-                              : m.pid > 0
-                                ? `PID ${m.pid}`
-                                : m.ttl_seconds > 0
-                                  ? `${m.ttl_seconds}s TTL`
-                                  : 'Sticky'}
-                        </div>
-                      </div>
+                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                      <span className="line-clamp-2">{m.last_error}</span>
                     </div>
-
-                    {m.aliases.length > 0 && (
-                      <div
-                        className="text-[12px] font-mono truncate"
-                        style={{ color: 'var(--ink-muted)' }}
-                        title={m.aliases.join(', ')}
-                      >
-                        Aliases: {m.aliases.slice(0, 6).join(', ')}
-                        {m.aliases.length > 6 ? ` +${m.aliases.length - 6}` : ''}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Actions */}
-                  <div
-                    className="flex items-center justify-between gap-2 pt-3 border-t"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div className="flex items-center gap-2">
-                      {hubMode && !isReady && !isBusy && (
-                        <button
-                          onClick={() => runAction(`load-${m.id}`, () => onLoadModel(m.id))}
-                          className="h-btn h-btn-primary px-3 py-1.5"
-                        >
-                          <Play className="h-3.5 w-3.5" />
-                          Load
-                        </button>
-                      )}
-                      {hubMode && (isReady || isBusy) && (
-                        <button
-                          onClick={() => runAction(`unload-${m.id}`, () => onUnloadModel(m.id))}
-                          className="h-btn h-btn-secondary px-3 py-1.5"
-                        >
-                          <Power className="h-3.5 w-3.5" />
-                          Unload
-                        </button>
-                      )}
-                      {hubMode && (
-                        <button
-                          onClick={() => runAction(`pin-${m.id}`, () => onTogglePin(m))}
-                          aria-label={m.pinned ? `Unpin ${m.id}` : `Pin ${m.id}`}
-                          title={m.pinned ? 'Unpin model' : 'Pin model (protect from LRU eviction)'}
-                          className="h-btn h-btn-secondary p-1.5"
-                          style={
-                            m.pinned
-                              ? {
-                                  backgroundColor: 'var(--accent-soft)',
-                                  borderColor: 'var(--accent-border)',
-                                  color: 'var(--accent-text)',
-                                }
-                              : undefined
-                          }
-                        >
-                          {m.pinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
-                        </button>
-                      )}
-                    </div>
-
-                    {isChatCapable(m) && (
-                      <button
-                        onClick={() => onChatWithModel(m.id)}
-                        className="h-btn h-btn-secondary px-3 py-1.5"
-                      >
-                        <MessageSquare className="h-3.5 w-3.5" />
-                        Open in Chat
-                      </button>
-                    )}
-                  </div>
-                </article>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -660,120 +625,78 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
         </section>
       )}
 
-      {/* Virtual Routes Overview */}
-      {hubMode && routes.length > 0 && (
-        <section className="space-y-2.5">
-          <div className="flex items-center gap-2">
-            <GitBranch className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
-            <h2 className="text-[14px] font-semibold">Virtual routes</h2>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {routes.map((r) => (
-              <div key={r.name} className="h-panel px-3.5 py-2.5 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[13px] font-semibold">{r.name}</span>
-                  <span
-                    className="rounded px-1.5 py-0.5 font-mono text-[11px]"
-                    style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }}
-                  >
-                    {r.strategy === 'round_robin' ? 'round-robin' : 'fallback'}
+      {/* Compact Summary Footer for Virtual Routes & External Services (full editor lives in Registry) */}
+      {((hubMode && routes.length > 0) || proxyModels.length > 0) && (
+        <section className="h-panel divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+          {hubMode && routes.length > 0 && (
+            <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+              <div className="flex items-center gap-2">
+                <GitBranch className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
+                <span className="font-medium">{routes.length} virtual routes</span>
+                <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                  {routes.map((r) => r.name).join(' · ')}
+                </span>
+              </div>
+              <span className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                Manage in Registry → Routes &amp; Pools
+              </span>
+            </div>
+          )}
+          {proxyModels.map((m) => {
+            const pool = remotePools.find((p) => p.model_id === m.id);
+            const nodes = pool?.nodes || [];
+            const healthyN = nodes.filter((n) => n.healthy).length;
+            return (
+              <div key={m.id} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[13px]">
+                <div className="flex items-center gap-2.5">
+                  <ExternalLink className="h-3.5 w-3.5" style={{ color: 'var(--ink-muted)' }} />
+                  <span className="font-medium">{m.display_name || m.id}</span>
+                  <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                    proxy · ~{m.estimated_ram_gb.toFixed(0)} GiB
+                    {nodes.length > 1 ? ` · ${nodes.length} nodes` : ''}
                   </span>
                 </div>
-                <div className="font-mono text-[12px] truncate" style={{ color: 'var(--ink-muted)' }}>
-                  {r.targets.join(' → ')}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* External Services / Proxies */}
-      {proxyModels.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[14px] font-semibold">External services &amp; remote pools</h2>
-            {hubMode && (
-              <button
-                onClick={() =>
-                  runAction(
-                    'probe-pools',
-                    async () => {
-                      const res = await heliosApi.probeRemoteNodes();
-                      setRemotePools(res.snapshot.remote_pools || []);
-                    },
-                    'Probed remote worker pools.'
-                  )
-                }
-                disabled={busyAction !== null}
-                className="h-btn h-btn-ghost px-2.5 py-1 text-[12px]"
-              >
-                {busyAction === 'probe-pools' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Activity className="h-3.5 w-3.5" />
-                )}
-                Probe nodes
-              </button>
-            )}
-          </div>
-          <div className="h-panel divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {proxyModels.map((m) => {
-              const pool = remotePools.find((p) => p.model_id === m.id);
-              const nodes = pool?.nodes || [];
-              const healthyN = nodes.filter((n) => n.healthy).length;
-              return (
-                <div key={m.id} className="px-4 py-3 space-y-2 text-[13px]">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <ExternalLink className="h-4 w-4" style={{ color: 'var(--ink-muted)' }} />
-                      <span className="font-medium">{m.display_name || m.id}</span>
-                      <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
-                        proxy · ~{m.estimated_ram_gb.toFixed(0)} GiB
-                        {nodes.length > 1 ? ` · ${nodes.length} nodes` : ''}
-                      </span>
-                    </div>
-                    <span
-                      className="font-mono text-[12px]"
-                      style={{
-                        color:
-                          nodes.length === 0
-                            ? 'var(--ink-secondary)'
-                            : healthyN === nodes.length
-                              ? 'var(--status-ok-text)'
-                              : 'var(--status-err-text)',
-                      }}
+                <div className="flex items-center gap-3">
+                  <span
+                    className="font-mono text-[12px]"
+                    style={{
+                      color:
+                        nodes.length === 0
+                          ? 'var(--ink-muted)'
+                          : healthyN === nodes.length
+                            ? 'var(--status-ok-text)'
+                            : 'var(--status-err-text)',
+                    }}
+                  >
+                    {nodes.length > 0 ? `${healthyN}/${nodes.length} healthy` : 'Evicts via /free'}
+                  </span>
+                  {hubMode && nodes.length > 0 && (
+                    <button
+                      onClick={() =>
+                        runAction(
+                          'probe-pools',
+                          async () => {
+                            const res = await heliosApi.probeRemoteNodes();
+                            setRemotePools(res.snapshot.remote_pools || []);
+                          },
+                          'Probed remote worker pools.'
+                        )
+                      }
+                      disabled={busyAction !== null}
+                      className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
                     >
-                      {nodes.length > 0 ? `${healthyN}/${nodes.length} healthy` : 'Evicts via /free hook'}
-                    </span>
-                  </div>
-                  {nodes.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pl-6">
-                      {nodes.map((n) => (
-                        <span
-                          key={n.url}
-                          className="inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11.5px]"
-                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                        >
-                          <span
-                            className="h-1.5 w-1.5 rounded-full"
-                            style={{ backgroundColor: n.healthy ? 'var(--status-ok)' : 'var(--status-err)' }}
-                          />
-                          <span>{n.url}</span>
-                          {n.latency_ms >= 0 && (
-                            <span style={{ color: 'var(--ink-muted)' }}>{n.latency_ms.toFixed(0)}ms</span>
-                          )}
-                          {n.cooldown_remaining_s > 0 && (
-                            <span style={{ color: 'var(--status-err-text)' }}>cd {n.cooldown_remaining_s}s</span>
-                          )}
-                        </span>
-                      ))}
-                    </div>
+                      {busyAction === 'probe-pools' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Activity className="h-3.5 w-3.5" />
+                      )}
+                      Probe
+                    </button>
                   )}
                 </div>
-              );
-            })}
-          </div>
+              </div>
+            );
+          })}
         </section>
       )}
 

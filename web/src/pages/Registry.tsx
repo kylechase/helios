@@ -327,7 +327,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
   };
 
   return (
-    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-5">
+    <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-7 space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -349,11 +349,9 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                 ['profiles', 'Profiles', Sliders],
                 ['routes', 'Routes & Pools', GitBranch],
                 ['pull', 'Pull from HF', Download],
-                ['scanner', 'Scan /models', FolderSearch],
-                ['import', 'Import YAML', Upload],
               ] as const
             ).map(([id, label, Icon]) => {
-              const active = subTab === id;
+              const active = subTab === id || (id === 'profiles' && (subTab === 'scanner' || subTab === 'import'));
               return (
                 <button
                   key={id}
@@ -451,10 +449,26 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                 className="h-input w-full px-2.5 py-1.5 font-mono"
               />
             </label>
-            <div className="flex items-end justify-end">
+            <div className="flex flex-wrap items-end justify-end gap-1.5">
+              <button
+                onClick={() => setSubTab('scanner')}
+                className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
+                title="Scan /models directory for GGUF bundles"
+              >
+                <FolderSearch className="h-3.5 w-3.5" />
+                Scan
+              </button>
+              <button
+                onClick={() => setSubTab('import')}
+                className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
+                title="Import llama-swap YAML configuration"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Import
+              </button>
               <button
                 onClick={() => setRawMode((v) => !v)}
-                className="h-btn h-btn-secondary px-3 py-1.5"
+                className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
                 style={
                   rawMode
                     ? {
@@ -466,7 +480,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                 }
               >
                 <Code2 className="h-3.5 w-3.5" />
-                {rawMode ? 'Visual editor' : 'Raw JSON'}
+                {rawMode ? 'Visual' : 'JSON'}
               </button>
             </div>
           </div>
@@ -1233,7 +1247,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       setHfQuery(repo);
                       void handleSelectHfRepo(repo);
                     }}
-                    className="h-btn h-btn-secondary px-2 py-0.5 text-[11.5px] font-mono"
+                    className="h-btn h-btn-secondary px-2 py-0.5 text-[12px] font-mono"
                     title={`Open ${repo}`}
                   >
                     ★ {label}
@@ -1246,7 +1260,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       setHfQuery(q);
                       void handleHfSearch(q);
                     }}
-                    className="h-btn h-btn-ghost px-2 py-0.5 text-[11.5px] font-mono"
+                    className="h-btn h-btn-ghost px-2 py-0.5 text-[12px] font-mono"
                   >
                     {q}
                   </button>
@@ -1297,7 +1311,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       }}
                     >
                       <div className="font-mono text-[12.5px] font-medium truncate">{r.id}</div>
-                      <div className="text-[11px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
+                      <div className="text-[12px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
                         {r.downloads.toLocaleString()} pulls · {r.likes.toLocaleString()} likes
                       </div>
                     </button>
@@ -1326,7 +1340,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                   >
                     <div className="min-w-0">
                       <div className="font-mono truncate">{f.path}</div>
-                      <div className="flex items-center gap-2 text-[11px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
+                      <div className="flex items-center gap-2 text-[12px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
                         <span>{f.size_gb.toFixed(2)} GiB</span>
                         {f.is_mmproj && (
                           <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
@@ -1436,9 +1450,17 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
         </div>
       )}
 
-      {/* SUBTAB 2: AUTO-SCANNER */}
+      {/* SUBTAB 2: AUTO-SCANNER (secondary view from Profiles) */}
       {subTab === 'scanner' && (
         <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <button onClick={() => setSubTab('profiles')} className="h-btn h-btn-ghost px-2 py-1 text-[12.5px]">
+              ← Back to Profiles
+            </button>
+            <span className="text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+              Auto-discover GGUF, mmproj, dflash &amp; MTP bundles
+            </span>
+          </div>
           <div className="h-panel flex flex-wrap items-center gap-3 p-4">
             <input
               value={scanDir}
@@ -1510,8 +1532,17 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
         </div>
       )}
 
-      {/* SUBTAB 3: YAML IMPORTER */}
+      {/* SUBTAB 3: YAML IMPORTER (secondary view from Profiles) */}
       {subTab === 'import' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <button onClick={() => setSubTab('profiles')} className="h-btn h-btn-ghost px-2 py-1 text-[12.5px]">
+              ← Back to Profiles
+            </button>
+            <span className="text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+              Import models, aliases, proxy &amp; TTL from llama-swap YAML
+            </span>
+          </div>
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="h-panel p-4 space-y-3">
             <div className="flex items-center justify-between">
@@ -1561,6 +1592,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
               {yamlPreview ? JSON.stringify(yamlPreview, null, 2) : 'Click "Preview JSON" to inspect converted profiles.'}
             </pre>
           </div>
+        </div>
         </div>
       )}
     </div>

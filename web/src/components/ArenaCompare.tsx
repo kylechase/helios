@@ -292,7 +292,7 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
             ))}
           </select>
 
-          <span className="text-[11px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+          <span className="text-[12px] font-mono" style={{ color: 'var(--ink-muted)' }}>
             vs
           </span>
 
@@ -315,7 +315,7 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
 
         <div className="flex items-center gap-2">
           <div
-            className="inline-flex items-center rounded-md border p-0.5 text-[11.5px]"
+            className="inline-flex items-center rounded-md border p-0.5 text-[12px]"
             style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}
           >
             <button
@@ -367,7 +367,7 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
 
       {execMode === 'parallel' && bothLocalGpu && (
         <div
-          className="border-b px-4 py-1.5 text-[11.5px]"
+          className="border-b px-4 py-1.5 text-[12px]"
           style={{
             borderColor: 'var(--border-subtle)',
             backgroundColor: 'rgba(245, 158, 11, 0.08)',
@@ -461,7 +461,7 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <span
-                            className="rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold"
+                            className="rounded px-1.5 py-0.5 font-mono text-[12px] font-semibold"
                             style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink)' }}
                           >
                             {side === 'a' ? 'A' : 'B'}
@@ -469,7 +469,7 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
                           <span className="font-mono font-medium truncate">{res.model}</span>
                         </div>
 
-                        <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+                        <div className="flex items-center gap-2 font-mono text-[12px] tabular-nums">
                           {res.status === 'queued' && (
                             <span style={{ color: 'var(--ink-muted)' }}>Waiting for Model A…</span>
                           )}
@@ -518,10 +518,10 @@ export const ArenaCompare: React.FC<ArenaCompareProps> = ({
                         )}
                         {res.reasoning && (
                           <details className="mb-2.5 rounded border px-2.5 py-1.5 text-[12px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-subtle)' }}>
-                            <summary className="cursor-pointer font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                            <summary className="cursor-pointer font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                               Reasoning ({res.reasoning.length} chars)
                             </summary>
-                            <div className="mt-1.5 whitespace-pre-wrap font-mono text-[11.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                            <div className="mt-1.5 whitespace-pre-wrap font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
                               {res.reasoning}
                             </div>
                           </details>
