@@ -1,10 +1,14 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Bell,
   Check,
   Code2,
   Copy,
   Loader2,
   RefreshCw,
+  Save,
+  Send,
   Sparkles,
   Terminal,
   Trash2,
@@ -81,14 +85,28 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [metricsSummary, setMetricsSummary] = useState<Awaited<ReturnType<typeof heliosApi.getMetricsSummary>> | null>(null);
+  const [alertCfg, setAlertCfg] = useState<Awaited<ReturnType<typeof heliosApi.getAlertConfig>> | null>(null);
+  const [alertHistory, setAlertHistory] = useState<Awaited<ReturnType<typeof heliosApi.getAlertHistory>>['alerts']>([]);
+  const [traces, setTraces] = useState<Awaited<ReturnType<typeof heliosApi.getTraces>>['spans']>([]);
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [testingAlert, setTestingAlert] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let alive = true;
+    heliosApi.getAlertConfig().then((c) => { if (alive) setAlertCfg(c); }).catch(() => {});
     const poll = async () => {
       try {
-        const res = await heliosApi.getMetricsSummary();
-        if (alive) setMetricsSummary(res);
+        const [m, ah, tr] = await Promise.all([
+          heliosApi.getMetricsSummary(),
+          heliosApi.getAlertHistory(30),
+          heliosApi.getTraces(50),
+        ]);
+        if (alive) {
+          setMetricsSummary(m);
+          setAlertHistory(ah.alerts || []);
+          setTraces(tr.spans || []);
+        }
       } catch {
         // ignore transient poll errors
       }
@@ -100,6 +118,38 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
       window.clearInterval(id);
     };
   }, []);
+
+  const handleSaveAlertConfig = async () => {
+    if (!alertCfg) return;
+    setSavingAlerts(true);
+    setBanner(null);
+    try {
+      await heliosApi.saveAlertConfig(alertCfg);
+      setBanner({ kind: 'ok', text: 'Saved alerting & OTLP tracing configuration.' });
+    } catch (e) {
+      setBanner({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSavingAlerts(false);
+    }
+  };
+
+  const handleTestAlert = async () => {
+    setTestingAlert(true);
+    setBanner(null);
+    try {
+      const res = await heliosApi.sendTestAlert();
+      const ah = await heliosApi.getAlertHistory(30);
+      setAlertHistory(ah.alerts || []);
+      setBanner({
+        kind: res.ok ? 'ok' : 'err',
+        text: res.ok ? `Sent test alert to ${res.target}` : `Test alert failed: ${res.error}`,
+      });
+    } catch (e) {
+      setBanner({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setTestingAlert(false);
+    }
+  };
 
   const hubMode = !!system?.hub_mode;
   const totalRam = system?.memory?.total_gb || 128;
@@ -435,6 +485,192 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
           >
             {JSON.stringify(system, null, 2)}
           </pre>
+        </section>
+      )}
+
+      {/* Alerting (ntfy / Webhook) & OTLP Tracing */}
+      {alertCfg && (
+        <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-6 h-panel p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bell className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                <h2 className="text-[13.5px] font-semibold">Health Alerts (ntfy / Webhook) &amp; OTLP</h2>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={alertCfg.enabled}
+                  onChange={(e) => setAlertCfg({ ...alertCfg, enabled: e.target.checked })}
+                  style={{ accentColor: 'var(--accent)' }}
+                />
+                Enabled
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[12px]">
+              <label className="space-y-1 sm:col-span-2">
+                <span style={{ color: 'var(--ink-secondary)' }}>ntfy Topic URL</span>
+                <input
+                  value={alertCfg.ntfy_url}
+                  onChange={(e) => setAlertCfg({ ...alertCfg, ntfy_url: e.target.value })}
+                  placeholder="https://ntfy.thundranos.com/claude"
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span style={{ color: 'var(--ink-secondary)' }}>Webhook URL (optional JSON POST)</span>
+                <input
+                  value={alertCfg.webhook_url}
+                  onChange={(e) => setAlertCfg({ ...alertCfg, webhook_url: e.target.value })}
+                  placeholder="https://hooks.example.com/..."
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span style={{ color: 'var(--ink-secondary)' }}>OTLP Traces Endpoint (optional)</span>
+                <input
+                  value={alertCfg.otlp_endpoint}
+                  onChange={(e) => setAlertCfg({ ...alertCfg, otlp_endpoint: e.target.value })}
+                  placeholder="http://tempo:4318/v1/traces"
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span style={{ color: 'var(--ink-secondary)' }}>GPU Temp Alert (°C)</span>
+                <input
+                  type="number"
+                  value={alertCfg.gpu_temp_threshold_c}
+                  onChange={(e) => setAlertCfg({ ...alertCfg, gpu_temp_threshold_c: Number(e.target.value) })}
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span style={{ color: 'var(--ink-secondary)' }}>RAM Alert (%) / Cooldown (s)</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    value={alertCfg.ram_used_pct_threshold}
+                    onChange={(e) => setAlertCfg({ ...alertCfg, ram_used_pct_threshold: Number(e.target.value) })}
+                    className="h-input px-2 py-1.5 font-mono"
+                  />
+                  <input
+                    type="number"
+                    value={alertCfg.cooldown_seconds}
+                    onChange={(e) => setAlertCfg({ ...alertCfg, cooldown_seconds: Number(e.target.value) })}
+                    className="h-input px-2 py-1.5 font-mono"
+                  />
+                </div>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-4 text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              {(
+                [
+                  ['alert_on_worker_crash', 'Worker crash'],
+                  ['alert_on_npu_circuit', 'NPU circuit breaker'],
+                  ['alert_on_failover', 'Route / node failover'],
+                ] as const
+              ).map(([k, lbl]) => (
+                <label key={k} className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alertCfg[k]}
+                    onChange={(e) => setAlertCfg({ ...alertCfg, [k]: e.target.checked })}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                  {lbl}
+                </label>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button onClick={handleSaveAlertConfig} disabled={savingAlerts} className="h-btn h-btn-primary px-3 py-1.5 text-[12px]">
+                {savingAlerts ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                Save alerts
+              </button>
+              <button onClick={handleTestAlert} disabled={testingAlert} className="h-btn h-btn-secondary px-3 py-1.5 text-[12px]">
+                {testingAlert ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                Send test alert
+              </button>
+            </div>
+
+            {alertHistory.length > 0 && (
+              <div className="border-t pt-2.5 space-y-1.5 max-h-36 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)' }}>
+                {alertHistory.slice(0, 8).map((a) => (
+                  <div key={a.id} className="flex items-center justify-between gap-2 text-[11.5px] font-mono">
+                    <span className="truncate">
+                      <span style={{ color: a.delivered ? 'var(--status-ok-text)' : 'var(--status-err-text)' }}>
+                        {a.delivered ? '✓' : '✗'}
+                      </span>{' '}
+                      {a.title}: {a.message}
+                    </span>
+                    <span className="shrink-0" style={{ color: 'var(--ink-muted)' }}>
+                      {new Date(a.ts_ms).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-6 h-panel overflow-hidden flex flex-col">
+            <div
+              className="flex items-center justify-between px-4 py-2.5 border-b text-[12.5px]"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <span className="font-semibold inline-flex items-center gap-1.5">
+                <Activity className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
+                Recent Request Traces (W3C / OTLP)
+              </span>
+              <span className="font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                {traces.length} spans
+              </span>
+            </div>
+            <div className="flex-1 overflow-auto max-h-[300px]">
+              {traces.length === 0 ? (
+                <div className="p-8 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                  Inference spans appear here automatically (propagating W3C <code>traceparent</code>).
+                </div>
+              ) : (
+                <table className="w-full text-left font-mono text-[11.5px]">
+                  <thead style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}>
+                    <tr>
+                      <th className="py-1.5 px-3">Trace</th>
+                      <th className="py-1.5 px-2">Model</th>
+                      <th className="py-1.5 px-2">Status</th>
+                      <th className="py-1.5 px-2 text-right">Duration</th>
+                      <th className="py-1.5 px-3 text-right">Tokens</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+                    {traces.slice(0, 25).map((sp) => (
+                      <tr key={sp.span_id}>
+                        <td className="py-1.5 px-3 truncate max-w-[140px]" title={`${sp.trace_id} · ${sp.endpoint}`}>
+                          <span style={{ color: 'var(--accent-text)' }}>{sp.trace_id.slice(0, 8)}</span>{' '}
+                          <span style={{ color: 'var(--ink-muted)' }}>{sp.endpoint}</span>
+                        </td>
+                        <td className="py-1.5 px-2 truncate max-w-[130px]">
+                          {sp.model}
+                          {sp.fallback_used && ' (fb)'}
+                        </td>
+                        <td
+                          className="py-1.5 px-2"
+                          style={{ color: sp.http_status >= 400 ? 'var(--status-err-text)' : 'var(--status-ok-text)' }}
+                        >
+                          {sp.http_status}
+                        </td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{sp.duration_ms.toFixed(0)}ms</td>
+                        <td className="py-1.5 px-3 text-right tabular-nums">
+                          {sp.prompt_tokens}+{sp.completion_tokens}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
         </section>
       )}
 

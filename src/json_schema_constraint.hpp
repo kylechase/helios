@@ -13,8 +13,10 @@
 #include <cctype>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -753,6 +755,44 @@ public:
     bool active() const { return schema_ != nullptr || regex_ != nullptr; }
     bool allow_tool_tokens() const { return allow_tool_tokens_; }
 
+    // Deterministic fingerprint for CompiledGrammarMaskCache lookups.
+    // Unique per compiled grammar instance + current parser/NFA state.
+    uint64_t state_key() const {
+        auto mix = [](uint64_t h, uint64_t x) -> uint64_t {
+            h ^= x + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            return h;
+        };
+        uint64_t h = allow_tool_tokens_ ? 0xA5A5A5A5ULL : 0x5A5A5A5AULL;
+        if (regex_) {
+            h = mix(h, reinterpret_cast<uintptr_t>(regex_.get()));
+            h = mix(h, uint64_t(regex_states_.size()));
+            for (int u : regex_states_) h = mix(h, uint64_t(uint32_t(u)));
+            return h;
+        }
+        if (schema_) {
+            h = mix(h, reinterpret_cast<uintptr_t>(schema_.get()));
+            h = mix(h, uint64_t(branches_.size()));
+            for (const auto& b : branches_) {
+                h = mix(h, uint64_t(b.stack.size()));
+                for (const auto& f : b.stack) {
+                    uint64_t packed = (uint64_t(uint32_t(f.node_id)) << 32) |
+                                      (uint64_t(uint8_t(f.phase)) << 24) |
+                                      (uint64_t(uint8_t(f.ws_run)) << 16) |
+                                      (uint64_t(uint8_t(f.uni_rem)) << 8) |
+                                      (uint64_t(f.escaped ? 1 : 0) << 1) |
+                                      uint64_t(f.is_int ? 1 : 0);
+                    h = mix(h, packed);
+                    h = mix(h, f.seen_mask);
+                    h = mix(h, (uint64_t(uint32_t(f.cur_prop_idx)) << 32) | uint64_t(uint32_t(f.arr_count)));
+                    h = mix(h, (uint64_t(uint32_t(f.lit_pos)) << 32) | uint64_t(uint32_t(f.lit_len)));
+                    h = mix(h, reinterpret_cast<uintptr_t>(f.lit_ptr));
+                    h = mix(h, uint64_t(uint32_t(f.str_len)));
+                }
+            }
+        }
+        return h;
+    }
+
     void reset() {
         branches_.clear();
         regex_states_.clear();
@@ -1472,7 +1512,116 @@ private:
     bool allow_tool_tokens_ = false;
 };
 
-// Token-level adapter combining JsonSchemaState with Qwen4Tokenizer + fast top-32 / full-vocab masking!
+// Precomputed per-state token validity bitset cache (LRU-bounded) so JSON Schema,
+// Regex NFA, and forced tool_choice states skip O(n_vocab) string decoding on repeated visits!
+class CompiledGrammarMaskCache {
+public:
+    struct Mask {
+        std::vector<uint64_t> bits;
+        std::vector<int32_t>  allowed_ids; // compact sparse list when < 2048 valid tokens!
+        int32_t               n_vocab = 0;
+        int32_t               valid_count = 0;
+
+        bool test(int32_t tid) const {
+            if (tid < 0 || tid >= n_vocab) return false;
+            return (bits[size_t(tid >> 6)] & (1ULL << (tid & 63))) != 0;
+        }
+    };
+
+    explicit CompiledGrammarMaskCache(size_t max_entries = 256) : max_entries_(max_entries) {}
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        lru_.clear();
+        map_.clear();
+        hits_ = misses_ = 0;
+    }
+
+    uint64_t hits() const { std::lock_guard<std::mutex> lk(mu_); return hits_; }
+    uint64_t misses() const { std::lock_guard<std::mutex> lk(mu_); return misses_; }
+    size_t   size() const { std::lock_guard<std::mutex> lk(mu_); return map_.size(); }
+
+    template<typename TokenizerT>
+    std::shared_ptr<const Mask> get_or_build(const JsonSchemaState& st, const TokenizerT& tok, int n_vocab) {
+        uint64_t key = st.state_key() ^ (uint64_t(uint32_t(n_vocab)) * 0x9E3779B97F4A7C15ULL);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = map_.find(key);
+            if (it != map_.end()) {
+                hits_++;
+                lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+                return it->second.mask;
+            }
+            misses_++;
+        }
+
+        // Build exact token bitmask outside lock
+        auto m = std::make_shared<Mask>();
+        m->n_vocab = n_vocab;
+        m->bits.assign(size_t((n_vocab + 63) / 64), 0ULL);
+
+        std::array<uint64_t, 4> fb_mask{};
+        st.allowed_first_bytes(fb_mask);
+        bool stop_ok = st.can_stop();
+
+        auto mark = [&](int32_t tid) {
+            if (tid < 0 || tid >= n_vocab) return;
+            uint64_t bit = 1ULL << (tid & 63);
+            if ((m->bits[size_t(tid >> 6)] & bit) == 0) {
+                m->bits[size_t(tid >> 6)] |= bit;
+                m->valid_count++;
+                if (m->valid_count <= 2048) m->allowed_ids.push_back(tid);
+            }
+        };
+
+        if (stop_ok) {
+            mark(tok.id_im_end);
+            mark(tok.id_eos);
+            mark(tok.id_eot);
+        }
+        for (int32_t tid = 0; tid < n_vocab; ++tid) {
+            if (tid >= 248044 && !(st.allow_tool_tokens() && (tid == tok.id_tool_call_s || tid == tok.id_tool_call_e))) {
+                continue;
+            }
+            if (tok.is_stop(tid)) continue;
+            std::string piece = tok.decode_token(tid);
+            if (piece.empty()) continue;
+            uint8_t c0 = uint8_t(piece[0]);
+            if ((fb_mask[c0 >> 6] & (1ULL << (c0 & 63))) == 0) continue;
+            if (st.can_accept(piece)) mark(tid);
+        }
+        if (m->valid_count > 2048) m->allowed_ids.clear();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+            return it->second.mask;
+        }
+        lru_.push_front(key);
+        map_[key] = Entry{m, lru_.begin()};
+        while (lru_.size() > max_entries_) {
+            uint64_t ev = lru_.back();
+            lru_.pop_back();
+            map_.erase(ev);
+        }
+        return m;
+    }
+
+private:
+    struct Entry {
+        std::shared_ptr<const Mask> mask;
+        std::list<uint64_t>::iterator lru_it;
+    };
+    mutable std::mutex mu_;
+    size_t max_entries_ = 256;
+    std::list<uint64_t> lru_;
+    std::unordered_map<uint64_t, Entry> map_;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+};
+
+// Token-level adapter combining JsonSchemaState with Qwen4Tokenizer + fast top-32 / cached bitmask!
 struct TokenConstraintSampler {
     // Returns true if `tid` is permitted by `st` right now.
     template<typename TokenizerT>
@@ -1582,6 +1731,73 @@ struct TokenConstraintSampler {
             if ((fb_mask[c0 >> 6] & (1ULL << (c0 & 63))) == 0) continue;
             if (st.can_accept(piece)) {
                 insert(v, tid);
+            }
+        }
+        return k;
+    }
+
+    // Cached bitset full-vocab scan: O(valid_count) for sparse grammar states, O(n_vocab/64) bitset test otherwise!
+    template<typename TokenizerT>
+    static int scan_full_vocab_top32_cached(CompiledGrammarMaskCache& cache,
+                                            const JsonSchemaState& st, const TokenizerT& tok,
+                                            const float* logits, int n_vocab, bool greedy_only,
+                                            float* out_val, int32_t* out_idx) {
+        auto mask = cache.get_or_build(st, tok, n_vocab);
+        if (!mask || mask->valid_count == 0) return 0;
+
+        if (greedy_only) {
+            float best_v = -1e30f;
+            int32_t best_id = -1;
+            if (!mask->allowed_ids.empty()) {
+                for (int32_t tid : mask->allowed_ids) {
+                    if (logits[tid] > best_v) { best_v = logits[tid]; best_id = tid; }
+                }
+            } else {
+                for (size_t w = 0; w < mask->bits.size(); ++w) {
+                    uint64_t word = mask->bits[w];
+                    while (word) {
+                        int bit = __builtin_ctzll(word);
+                        int32_t tid = int32_t((w << 6) + size_t(bit));
+                        if (tid < n_vocab && logits[tid] > best_v) {
+                            best_v = logits[tid];
+                            best_id = tid;
+                        }
+                        word &= (word - 1);
+                    }
+                }
+            }
+            if (best_id < 0) return 0;
+            out_val[0] = best_v;
+            out_idx[0] = best_id;
+            return 1;
+        }
+
+        int k = 0;
+        float min_v = -1e30f;
+        auto insert = [&](float v, int32_t tid) {
+            if (k == 32 && v <= min_v) return;
+            int pos = (k < 32) ? k++ : 31;
+            while (pos > 0 && v > out_val[pos - 1]) {
+                out_val[pos] = out_val[pos - 1];
+                out_idx[pos] = out_idx[pos - 1];
+                pos--;
+            }
+            out_val[pos] = v;
+            out_idx[pos] = tid;
+            if (k == 32) min_v = out_val[31];
+        };
+
+        if (!mask->allowed_ids.empty()) {
+            for (int32_t tid : mask->allowed_ids) insert(logits[tid], tid);
+        } else {
+            for (size_t w = 0; w < mask->bits.size(); ++w) {
+                uint64_t word = mask->bits[w];
+                while (word) {
+                    int bit = __builtin_ctzll(word);
+                    int32_t tid = int32_t((w << 6) + size_t(bit));
+                    if (tid < n_vocab) insert(logits[tid], tid);
+                    word &= (word - 1);
+                }
             }
         }
         return k;

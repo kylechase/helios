@@ -1659,6 +1659,9 @@ struct OpenAIServer {
 
     // Optional Realtime WebSocket handler hook (wired for /v1/realtime voice pipeline)
     std::function<bool(int, const std::string&, const std::map<std::string, std::string>&)> realtime_ws_handler;
+    // Optional OpenAI /v1/files & /v1/batches handler hook
+    std::function<bool(int, const std::string&, const std::string&, const std::string&,
+                       const std::map<std::string, std::string>&, const std::string&)> v1_files_batches_handler;
 
     // Stateful /v1/responses storage (previous_response_id, GET/DELETE, background: true + cancel)
     struct StoredResponse {
@@ -2637,6 +2640,17 @@ struct OpenAIServer {
                     send_json(fd, 200, json_out, want_ka, req_id_hdr);
                 }
                 return want_ka;
+            }
+        }
+        // OpenAI /v1/files and /v1/batches endpoints (idle-priority async batch jobs)
+        if (v1_files_batches_handler &&
+            (path == "/v1/files" || path.rfind("/v1/files/", 0) == 0 ||
+             path == "/v1/batches" || path.rfind("/v1/batches/", 0) == 0)) {
+            if (v1_auth_gate && v1_auth_gate(fd, method, path, headers_lower, "")) {
+                return false;
+            }
+            if (v1_files_batches_handler(fd, method, path, query_str, headers_lower, body)) {
+                return false;
             }
         }
         // Enforce user/token authentication, model allowlists, RPM/TPM rate limits, and quotas on all /v1/* inference POST requests
