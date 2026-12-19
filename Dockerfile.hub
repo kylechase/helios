@@ -10,7 +10,7 @@
 
 ARG HELIOS_BASE=helios:main
 ARG RUNNERS_IMAGE=llama-swap-llama-swap:latest
-ARG LLAMA_REF=f863e43135
+ARG LLAMA_REF=f863e4313525bee97d44bd79749cb347f129d511
 ARG MARCH=znver4
 
 FROM ubuntu:24.04 AS llama-builder
