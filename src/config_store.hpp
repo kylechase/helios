@@ -519,15 +519,55 @@ inline bool save_hub_config_file_atomic(const std::string& path, const HubConfig
 // ============================================================================
 struct DiscoveredModelBundle {
     std::string suggested_id;
-    std::string arch_hint; // "qwen4exp" | "gguf" | "dflash" | "lora"
+    std::string arch_hint; // "qwen4exp" | "muse-glimmer" | "nemochonk" | "gguf" | "dflash" | "lora"
     std::string model_path;
     std::string ple_path;
     std::string mtp_path;
     std::string mmproj_path;
     std::string dflash_dir;
+    std::string dflash_gguf_path;
     double      total_size_gb = 0.0;
     bool        is_qwen38 = false;
 };
+
+inline std::string detect_gguf_arch_hint(const std::string& path_or_name) {
+    std::string low = path_or_name;
+    for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (low.find("qwen4") != std::string::npos || low.find("qwen3.8") != std::string::npos || low.find("qwen38") != std::string::npos) {
+        return "qwen4exp";
+    }
+    if (low.find("glimmer") != std::string::npos || low.find("muse-glimmer") != std::string::npos || low.find("muse_glimmer") != std::string::npos) {
+        return "muse-glimmer";
+    }
+    if (low.find("nemochonk") != std::string::npos || low.find("mistral-5") != std::string::npos || low.find("mistral5") != std::string::npos) {
+        return "nemochonk";
+    }
+    return "gguf";
+}
+
+inline std::string build_llama_server_command(const std::string& model_path,
+                                              const std::string& arch_hint,
+                                              const std::string& mmproj_path,
+                                              const std::string& dflash_gguf_path,
+                                              const std::string& mtp_path,
+                                              int context_length) {
+    std::string cmd = "/usr/local/bin/llama-server -m \"" + model_path +
+                      "\" --host 127.0.0.1 --port ${PORT} -ngl 999 -fa on -c " +
+                      std::to_string(context_length > 0 ? context_length : 65536) + " --jinja";
+    if (!mmproj_path.empty()) {
+        cmd += " --mmproj \"" + mmproj_path + "\"";
+    }
+    if (arch_hint == "muse-glimmer" && !dflash_gguf_path.empty()) {
+        cmd += " --spec-draft-model \"" + dflash_gguf_path + "\" --spec-draft-n-max 8";
+    } else if (arch_hint == "nemochonk" && !mtp_path.empty()) {
+        cmd += " --spec-type draft-mtp --spec-draft-model \"" + mtp_path + "\"";
+    } else if (!dflash_gguf_path.empty()) {
+        cmd += " --spec-draft-model \"" + dflash_gguf_path + "\"";
+    } else if (!mtp_path.empty()) {
+        cmd += " --spec-type draft-mtp --spec-draft-model \"" + mtp_path + "\"";
+    }
+    return cmd;
+}
 
 inline std::vector<DiscoveredModelBundle> scan_models_directory(const std::string& root_dir) {
     namespace fs = std::filesystem;
@@ -537,6 +577,7 @@ inline std::vector<DiscoveredModelBundle> scan_models_directory(const std::strin
 
     std::vector<fs::path> ggufs;
     std::vector<fs::path> dflash_dirs;
+    std::vector<fs::path> dflash_ggufs;
     std::vector<fs::path> engram_files;
     std::vector<fs::path> mtp_files;
     std::vector<fs::path> mmproj_files;
@@ -562,6 +603,8 @@ inline std::vector<DiscoveredModelBundle> scan_models_directory(const std::strin
             engram_files.push_back(p);
         } else if (low.find("mtp") != std::string::npos && low.ends_with(".gguf")) {
             mtp_files.push_back(p);
+        } else if (low.find("dflash") != std::string::npos && low.ends_with(".gguf")) {
+            dflash_ggufs.push_back(p);
         } else if (low.find("mmproj") != std::string::npos && low.ends_with(".gguf")) {
             mmproj_files.push_back(p);
         } else if (low.ends_with(".gguf")) {
@@ -627,10 +670,17 @@ inline std::vector<DiscoveredModelBundle> scan_models_directory(const std::strin
         for (const auto& mm : mmproj_files) {
             if (mm.string().rfind(fam_prefix, 0) == 0) { b.mmproj_path = mm.string(); break; }
         }
+        for (const auto& dfg : dflash_ggufs) {
+            if (dfg.string().rfind(fam_prefix, 0) == 0) { b.dflash_gguf_path = dfg.string(); break; }
+        }
 
-        bool is_q4 = (low.find("qwen4") != std::string::npos);
-        bool is_q38 = (low.find("qwen3.8") != std::string::npos || low.find("qwen38") != std::string::npos);
+        std::string rel_name = family_dir.filename().string() + "/" + g.filename().string();
+        std::string low_rel = rel_name;
+        for (char& c : low_rel) c = char(std::tolower(static_cast<unsigned char>(c)));
+        bool is_q4 = (low_rel.find("qwen4") != std::string::npos);
+        bool is_q38 = (low_rel.find("qwen3.8") != std::string::npos || low_rel.find("qwen38") != std::string::npos);
         b.is_qwen38 = is_q38;
+        b.arch_hint = detect_gguf_arch_hint(low_rel);
         if (is_q4 || is_q38 || !b.ple_path.empty()) {
             b.arch_hint = "qwen4exp";
             if (is_q4) {
@@ -640,8 +690,6 @@ inline std::vector<DiscoveredModelBundle> scan_models_directory(const std::strin
                     if (dl.find("qwen4") != std::string::npos) { b.dflash_dir = df.string(); break; }
                 }
             }
-        } else {
-            b.arch_hint = "gguf";
         }
         std::string base = family_dir.filename().string();
         if (base.empty() || base == "models") base = g.stem().string();

@@ -341,7 +341,24 @@ public:
         return o.str();
     }
 
-    // Build a suggested ModelProfile for a newly pulled GGUF file
+    static bool is_sidecar_gguf(const std::string& filename) {
+        std::string low = filename;
+        for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (low.find("mmproj") != std::string::npos || low.find("dflash") != std::string::npos ||
+            low.find("mtp") != std::string::npos || low.find("engram") != std::string::npos) {
+            return true;
+        }
+        size_t of_pos = low.rfind("-of-");
+        if (of_pos != std::string::npos && of_pos >= 6) {
+            std::string idx_str = low.substr(of_pos - 5, 5);
+            if (idx_str != "00001" && std::all_of(idx_str.begin(), idx_str.end(), ::isdigit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Build a suggested ModelProfile for a newly pulled GGUF file (auto-pairing sibling mmproj / dflash / mtp!)
     static ModelProfile build_profile_for_pull(const PullJob& j) {
         ModelProfile p;
         std::filesystem::path fp(j.dest_path);
@@ -354,24 +371,68 @@ public:
         }
         while (!id.empty() && id.front() == '-') id.erase(id.begin());
         if (id.empty()) id = "pulled-model";
+
+        std::string arch = detect_gguf_arch_hint(j.repo_id + "/" + j.filename);
+        // Probe repo root & parent folder for sibling mmproj / dflash / mtp sidecars
+        std::string mmproj_path, dflash_path, mtp_path;
+        std::error_code ec;
+        std::vector<std::filesystem::path> search_dirs;
+        if (!fp.parent_path().empty()) {
+            search_dirs.push_back(fp.parent_path());
+            if (!fp.parent_path().parent_path().empty()) {
+                std::string par = fp.parent_path().filename().string();
+                if (par.rfind("UD-", 0) == 0 || par.rfind("Q", 0) == 0) {
+                    search_dirs.push_back(fp.parent_path().parent_path());
+                }
+            }
+        }
+        for (const auto& d : search_dirs) {
+            if (!std::filesystem::exists(d, ec) || !std::filesystem::is_directory(d, ec)) continue;
+            for (const auto& ent : std::filesystem::directory_iterator(d, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                std::string fn = ent.path().filename().string();
+                std::string lf = fn;
+                for (char& c : lf) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (!lf.ends_with(".gguf")) continue;
+                if (mmproj_path.empty() && lf.find("mmproj") != std::string::npos) mmproj_path = ent.path().string();
+                if (dflash_path.empty() && lf.find("dflash") != std::string::npos) dflash_path = ent.path().string();
+                if (mtp_path.empty() && lf.find("mtp") != std::string::npos) mtp_path = ent.path().string();
+            }
+        }
+
         p.id = id;
         p.display_name = j.repo_id + " (" + fp.filename().string() + ")";
         p.model_path = j.dest_path;
+        p.mmproj_path = mmproj_path;
+        p.mtp_path = mtp_path;
         double sz_gb = double(j.total_bytes > 0 ? j.total_bytes : j.bytes_downloaded) / (1024.0 * 1024.0 * 1024.0);
-        p.estimated_ram_gb = std::max(4.0, std::round((sz_gb + 4.0) * 10.0) / 10.0);
+        p.estimated_ram_gb = std::max(4.0, std::round((sz_gb + 6.0) * 10.0) / 10.0);
         p.tier = (sz_gb > 40.0) ? "heavy" : (sz_gb > 12.0 ? "standard" : "light");
         p.exclusive_group = "chat-llm";
-        p.context_length = 65536;
+        p.context_length = (arch == "muse-glimmer" || arch == "nemochonk") ? 131072 : 65536;
+        p.cap_vision = !mmproj_path.empty();
         p.cap_tools = true;
         p.cap_reasoning = true;
-        std::string low = stem;
-        for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (low.find("qwen4") != std::string::npos || low.find("qwen3.8") != std::string::npos) {
+
+        if (arch == "muse-glimmer") {
+            p.estimated_ram_gb = std::max(24.0, std::round((sz_gb + 8.0) * 10.0) / 10.0);
+            p.startup_timeout_s = 240;
+            if (j.filename.find("1.5") != std::string::npos || j.repo_id.find("1.5") != std::string::npos) {
+                p.aliases = {"muse-glimmer-1.5", "glimmer-1.5"};
+            }
+        } else if (arch == "nemochonk") {
+            p.tier = "heavy";
+            p.estimated_ram_gb = std::max(58.0, std::round((sz_gb + 12.0) * 10.0) / 10.0);
+            p.compact_before_load = true;
+            p.startup_timeout_s = 300;
+            p.aliases = {"mistral-5-nano", "nemochonk-nano"};
+        }
+
+        if (arch == "qwen4exp") {
             p.runner = "helios";
         } else {
             p.runner = "command";
-            p.command = "/usr/local/bin/llama-server -m \"" + j.dest_path +
-                        "\" --host 127.0.0.1 --port ${PORT} -ngl 99 -c 65536 --jinja";
+            p.command = build_llama_server_command(j.dest_path, arch, mmproj_path, dflash_path, mtp_path, p.context_length);
         }
         return p;
     }
