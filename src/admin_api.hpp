@@ -923,7 +923,7 @@ public:
                 ModelProfile suggested;
                 suggested.id = b.suggested_id;
                 suggested.display_name = b.suggested_id;
-                suggested.runner = (b.arch_hint == "qwen4exp") ? "helios" : "command";
+                suggested.runner = (b.arch_hint == "qwen4exp" || b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk") ? "helios" : "command";
                 suggested.tier = tier;
                 suggested.exclusive_group = "chat-llm";
                 suggested.estimated_ram_gb = std::max(4.0, std::round((b.total_size_gb + 6.0) * 10.0) / 10.0);
@@ -932,7 +932,7 @@ public:
                 suggested.ple_path = b.ple_path;
                 suggested.mtp_path = b.mtp_path;
                 suggested.mmproj_path = b.mmproj_path;
-                suggested.dflash_dir = b.dflash_dir;
+                suggested.dflash_dir = !b.dflash_dir.empty() ? b.dflash_dir : b.dflash_gguf_path;
                 suggested.cap_vision = !b.mmproj_path.empty();
                 suggested.cap_tools = true;
                 suggested.cap_reasoning = true;
@@ -942,6 +942,7 @@ public:
                 } else if (b.arch_hint == "nemochonk") {
                     suggested.tier = "heavy";
                     suggested.estimated_ram_gb = std::max(58.0, std::round((b.total_size_gb + 12.0) * 10.0) / 10.0);
+                    suggested.quant_profile = "q8";
                     suggested.compact_before_load = true;
                     suggested.startup_timeout_s = 300;
                 }

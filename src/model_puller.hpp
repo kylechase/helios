@@ -428,8 +428,10 @@ public:
             p.aliases = {"mistral-5-nano", "nemochonk-nano"};
         }
 
-        if (arch == "qwen4exp") {
+        if (arch == "qwen4exp" || arch == "muse-glimmer" || arch == "nemochonk") {
             p.runner = "helios";
+            if (arch == "muse-glimmer" && !dflash_path.empty()) p.dflash_dir = dflash_path;
+            if (arch == "nemochonk") p.quant_profile = "q8";
         } else {
             p.runner = "command";
             p.command = build_llama_server_command(j.dest_path, arch, mmproj_path, dflash_path, mtp_path, p.context_length);
