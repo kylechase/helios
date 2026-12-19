@@ -69,10 +69,12 @@ public:
     void init(const std::string& data_dir, int port = 8080) {
         std::lock_guard<std::mutex> lk(mu_);
         files_dir_ = (data_dir.empty() ? "." : data_dir) + "/files";
+        batches_path_ = (data_dir.empty() ? "." : data_dir) + "/batches.json";
         local_port = port > 0 ? port : 8080;
         std::error_code ec;
         std::filesystem::create_directories(files_dir_, ec);
         load_existing_files_locked();
+        load_batches_locked();
     }
 
     void shutdown() {
@@ -203,6 +205,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             batches_[job->id] = job;
             batch_order_.push_back(job->id);
+            save_batches_locked();
         }
 
         std::thread([this, job, lines = std::move(lines), auth_header]() {
@@ -227,6 +230,7 @@ public:
         if (it->second->status == "in_progress" || it->second->status == "validating") {
             it->second->status = "cancelling";
         }
+        save_batches_locked();
         out_json = batch_to_json(*it->second);
         return true;
     }
@@ -397,10 +401,70 @@ private:
             job->status = (job->completed_reqs == 0 && job->failed_reqs > 0) ? "failed" : "completed";
             job->completed_at = int64_t(std::time(nullptr));
         }
+        save_batches_locked();
+    }
+
+    void save_batches_locked() const {
+        if (batches_path_.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(batches_path_).parent_path(), ec);
+        std::string tmp = batches_path_ + ".tmp";
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (!ofs) return;
+        ofs << "{\"batches\":[";
+        bool first = true;
+        for (const auto& id : batch_order_) {
+            auto bi = batches_.find(id);
+            if (bi == batches_.end()) continue;
+            if (!first) ofs << ",";
+            first = false;
+            ofs << batch_to_json(*bi->second);
+        }
+        ofs << "]}";
+        ofs.close();
+        std::filesystem::rename(tmp, batches_path_, ec);
+    }
+
+    void load_batches_locked() {
+        if (batches_path_.empty()) return;
+        std::ifstream ifs(batches_path_);
+        if (!ifs) return;
+        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (raw.empty()) return;
+        JsonParser jp{raw, 0};
+        JsonVal root = jp.parse();
+        if (root.type != JsonVal::J_OBJ || !root.has("batches") || root.at("batches").type != JsonVal::J_ARR) return;
+        for (const auto& j : root.at("batches").arr) {
+            if (j.type != JsonVal::J_OBJ || !j.has("id") || j.at("id").type != JsonVal::J_STR) continue;
+            auto job = std::make_shared<BatchJobRecord>();
+            job->id = j.at("id").str;
+            if (j.has("endpoint") && j.at("endpoint").type == JsonVal::J_STR) job->endpoint = j.at("endpoint").str;
+            if (j.has("input_file_id") && j.at("input_file_id").type == JsonVal::J_STR) job->input_file_id = j.at("input_file_id").str;
+            if (j.has("output_file_id") && j.at("output_file_id").type == JsonVal::J_STR) job->output_file_id = j.at("output_file_id").str;
+            if (j.has("error_file_id") && j.at("error_file_id").type == JsonVal::J_STR) job->error_file_id = j.at("error_file_id").str;
+            if (j.has("completion_window") && j.at("completion_window").type == JsonVal::J_STR) job->completion_window = j.at("completion_window").str;
+            if (j.has("status") && j.at("status").type == JsonVal::J_STR) job->status = j.at("status").str;
+            if (j.has("created_at") && j.at("created_at").type == JsonVal::J_NUM) job->created_at = int64_t(j.at("created_at").num);
+            if (j.has("completed_at") && j.at("completed_at").type == JsonVal::J_NUM) job->completed_at = int64_t(j.at("completed_at").num);
+            if (j.has("request_counts") && j.at("request_counts").type == JsonVal::J_OBJ) {
+                const auto& rc = j.at("request_counts");
+                if (rc.has("total") && rc.at("total").type == JsonVal::J_NUM) job->total_reqs = int(rc.at("total").num);
+                if (rc.has("completed") && rc.at("completed").type == JsonVal::J_NUM) job->completed_reqs = int(rc.at("completed").num);
+                if (rc.has("failed") && rc.at("failed").type == JsonVal::J_NUM) job->failed_reqs = int(rc.at("failed").num);
+            }
+            if (job->status == "in_progress" || job->status == "validating" || job->status == "cancelling") {
+                job->status = "failed";
+                job->error_message = "Interrupted by server restart";
+            }
+            job->cancel_flag = std::make_shared<std::atomic<bool>>(false);
+            batches_[job->id] = job;
+            batch_order_.push_back(job->id);
+        }
     }
 
     mutable std::mutex mu_;
     std::string files_dir_;
+    std::string batches_path_;
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> file_seq_{0};
     std::atomic<uint64_t> batch_seq_{0};

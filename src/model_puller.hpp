@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -63,6 +64,12 @@ public:
 
     ModelPullManager() = default;
     ~ModelPullManager() { shutdown(); }
+
+    void init(const std::string& data_dir) {
+        std::lock_guard<std::mutex> lk(mu_);
+        store_path_ = (data_dir.empty() ? "." : data_dir) + "/pulls.json";
+        load_jobs_locked();
+    }
 
     void shutdown() {
         stop_flag_.store(true);
@@ -276,6 +283,7 @@ public:
                 auto it = jobs_.find(old);
                 if (it != jobs_.end() && it->second->status != "downloading") jobs_.erase(it);
             }
+            save_jobs_locked();
         }
 
         std::string tok = hf_token;
@@ -298,6 +306,7 @@ public:
                 it->second->updated_at_ms = now_ms();
                 target_pid = it->second->pid;
             }
+            save_jobs_locked();
         }
         if (target_pid > 0) ::kill(target_pid, SIGTERM);
         return true;
@@ -505,11 +514,79 @@ private:
                 }
             }
             job->updated_at_ms = now_ms();
+            save_jobs_locked();
         }
         if (fire_cb && on_completed) on_completed(snap);
     }
 
+    void save_jobs_locked() const {
+        if (store_path_.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(store_path_).parent_path(), ec);
+        std::string tmp = store_path_ + ".tmp";
+        std::ofstream ofs(tmp, std::ios::trunc);
+        if (!ofs) return;
+        ofs << "{\"jobs\":[";
+        bool first = true;
+        for (const auto& id : order_) {
+            auto ji = jobs_.find(id);
+            if (ji == jobs_.end()) continue;
+            const auto& j = *ji->second;
+            if (!first) ofs << ",";
+            first = false;
+            ofs << "{\"id\":\"" << json_escape(j.id)
+                << "\",\"repo_id\":\"" << json_escape(j.repo_id)
+                << "\",\"filename\":\"" << json_escape(j.filename)
+                << "\",\"dest_path\":\"" << json_escape(j.dest_path)
+                << "\",\"status\":\"" << json_escape(j.status)
+                << "\",\"error\":\"" << json_escape(j.error)
+                << "\",\"bytes_downloaded\":" << j.bytes_downloaded
+                << ",\"total_bytes\":" << j.total_bytes
+                << ",\"pct\":" << j.pct
+                << ",\"auto_register\":" << (j.auto_register ? "true" : "false")
+                << ",\"created_at_ms\":" << j.created_at_ms
+                << ",\"updated_at_ms\":" << j.updated_at_ms << "}";
+        }
+        ofs << "]}";
+        ofs.close();
+        std::filesystem::rename(tmp, store_path_, ec);
+    }
+
+    void load_jobs_locked() {
+        if (store_path_.empty()) return;
+        std::ifstream ifs(store_path_);
+        if (!ifs) return;
+        std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (raw.empty()) return;
+        JsonParser jp{raw, 0};
+        JsonVal root = jp.parse();
+        if (root.type != JsonVal::J_OBJ || !root.has("jobs") || root.at("jobs").type != JsonVal::J_ARR) return;
+        for (const auto& item : root.at("jobs").arr) {
+            if (item.type != JsonVal::J_OBJ || !item.has("id") || item.at("id").type != JsonVal::J_STR) continue;
+            auto j = std::make_shared<PullJob>();
+            j->id = item.at("id").str;
+            if (item.has("repo_id") && item.at("repo_id").type == JsonVal::J_STR) j->repo_id = item.at("repo_id").str;
+            if (item.has("filename") && item.at("filename").type == JsonVal::J_STR) j->filename = item.at("filename").str;
+            if (item.has("dest_path") && item.at("dest_path").type == JsonVal::J_STR) j->dest_path = item.at("dest_path").str;
+            if (item.has("status") && item.at("status").type == JsonVal::J_STR) j->status = item.at("status").str;
+            if (item.has("error") && item.at("error").type == JsonVal::J_STR) j->error = item.at("error").str;
+            if (item.has("bytes_downloaded") && item.at("bytes_downloaded").type == JsonVal::J_NUM) j->bytes_downloaded = uint64_t(std::max(0.0, item.at("bytes_downloaded").num));
+            if (item.has("total_bytes") && item.at("total_bytes").type == JsonVal::J_NUM) j->total_bytes = uint64_t(std::max(0.0, item.at("total_bytes").num));
+            if (item.has("pct") && item.at("pct").type == JsonVal::J_NUM) j->pct = item.at("pct").num;
+            if (item.has("auto_register") && item.at("auto_register").type == JsonVal::J_BOOL) j->auto_register = item.at("auto_register").b;
+            if (item.has("created_at_ms") && item.at("created_at_ms").type == JsonVal::J_NUM) j->created_at_ms = int64_t(item.at("created_at_ms").num);
+            if (item.has("updated_at_ms") && item.at("updated_at_ms").type == JsonVal::J_NUM) j->updated_at_ms = int64_t(item.at("updated_at_ms").num);
+            if (j->status == "downloading" || j->status == "queued") {
+                j->status = "cancelled";
+                j->error = "Interrupted by server restart (re-pull to resume from .part)";
+            }
+            jobs_[j->id] = j;
+            order_.push_back(j->id);
+        }
+    }
+
     mutable std::mutex mu_;
+    std::string store_path_;
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> seq_{0};
     std::unordered_map<std::string, std::shared_ptr<PullJob>> jobs_;

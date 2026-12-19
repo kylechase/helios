@@ -4383,6 +4383,214 @@ static void test_openai_files_and_batches_api() {
     fprintf(stderr, "[PASS] test_openai_files_and_batches_api (/v1/files + /v1/batches idle-priority queue + output download + cancel/delete)\n");
 }
 
+static void test_paged_kv_peer_slot_and_prometheus() {
+    halo::PagedKvBlockPool pool(32, 64);
+    std::vector<int32_t> shared_sys(192);
+    for (int i = 0; i < 192; ++i) shared_sys[size_t(i)] = 2000 + i;
+    auto b0 = pool.bind_slot_prompt(0, shared_sys);
+    assert(b0.ok && b0.allocated_blocks == 3);
+
+    std::vector<int32_t> q = shared_sys;
+    q.push_back(777);
+    auto peer = pool.find_best_peer_slot(1, q);
+    assert(peer.first == 0 && peer.second == 192);
+
+    auto b1 = pool.bind_slot_prompt(1, q);
+    assert(b1.ok && b1.cached_tokens == 192);
+    std::string prom = pool.render_prometheus();
+    assert(prom.find("helios_paged_kv_blocks_shared 3\n") != std::string::npos);
+    assert(prom.find("helios_paged_kv_prefix_hits_total 3\n") != std::string::npos);
+    fprintf(stderr, "[PASS] test_paged_kv_peer_slot_and_prometheus (cross-slot peer prefix lookup + Prometheus metrics)\n");
+}
+
+static void test_benchmark_suite_and_persistence() {
+    std::string dir = "/tmp/helios_test_bench_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    std::string run_id;
+    {
+        halo::BenchmarkManager bm;
+        bm.init(dir, 18080);
+        bm.custom_executor = [](const std::string&, const std::string& req) -> halo::BenchmarkManager::ExecOut {
+            halo::BenchmarkManager::ExecOut out;
+            out.status = 200;
+            out.ttft_ms = 25.0;
+            out.total_ms = 250.0;
+            if (req.find("json_schema") != std::string::npos) {
+                out.body = "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true,\\\"score\\\":42}\"}}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":10}}";
+            } else if (req.find("get_weather") != std::string::npos) {
+                out.body = "{\"choices\":[{\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Seattle\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":12}}";
+            } else {
+                out.body = "{\"choices\":[{\"message\":{\"content\":\"Bench throughput response tokens.\"}}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":50}}";
+            }
+            return out;
+        };
+        run_id = bm.start_run("qwen3.5-9b", "full", 64, "", /*sync_for_test=*/true);
+        std::string rj;
+        assert(bm.get_run_json(run_id, rj));
+        assert(rj.find("\"status\":\"completed\"") != std::string::npos);
+        assert(rj.find("\"json_schema_pass\":1") != std::string::npos);
+        assert(rj.find("\"tool_call_pass\":1") != std::string::npos);
+        assert(rj.find("\"decode_tps\":200") != std::string::npos);
+    }
+
+    // Reload persisted runs from disk
+    {
+        halo::BenchmarkManager bm2;
+        bm2.init(dir, 18080);
+        assert(bm2.runs_json().find(run_id) != std::string::npos);
+        assert(bm2.delete_run(run_id));
+        assert(bm2.runs_json().find(run_id) == std::string::npos);
+    }
+
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_benchmark_suite_and_persistence (full perf + JSON Schema + tool-call suite + disk persistence)\n");
+}
+
+static void test_response_cache_and_pin_eviction() {
+    std::string dir = "/tmp/helios_test_rcache_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    {
+        halo::ResponseCache rc;
+        rc.init(dir);
+        halo::JsonParser jp{"{\"enabled\":true,\"cache_temp_zero_only\":true,\"ttl_seconds\":600,\"max_entries\":2}", 0};
+        assert(rc.update_config_from_json(jp.parse()));
+
+        std::map<std::string, std::string> hdrs;
+        std::string k1, m1, p1;
+        // temperature=0.7 rejected when cache_temp_zero_only=true
+        assert(!rc.compute_cache_key("/v1/chat/completions", "{\"model\":\"qwen\",\"temperature\":0.7,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}", hdrs, k1, m1, p1));
+        // temperature=0 accepted
+        assert(rc.compute_cache_key("/v1/chat/completions", "{\"model\":\"qwen\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}", hdrs, k1, m1, p1));
+        assert(m1 == "qwen" && p1 == "a");
+        // X-Helios-Cache: no-store bypasses
+        std::map<std::string, std::string> bypass{{"x-helios-cache", "no-store"}};
+        assert(!rc.compute_cache_key("/v1/chat/completions", "{\"model\":\"qwen\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]}", bypass, k1, m1, p1));
+
+        rc.store(k1, "qwen", "/v1/chat/completions", "a", 200, "{\"ok\":1}");
+        assert(rc.set_pin(k1, true));
+        rc.store("key2", "qwen", "/v1/chat/completions", "b", 200, "{\"ok\":2}");
+        // Inserting key3 exceeds max_entries=2 -> must evict unpinned key2, keeping pinned k1!
+        rc.store("key3", "qwen", "/v1/chat/completions", "c", 200, "{\"ok\":3}");
+
+        std::string out; int st = 0;
+        assert(rc.lookup(k1, out, st) && out == "{\"ok\":1}" && st == 200);
+        assert(!rc.lookup("key2", out, st));
+        assert(rc.lookup("key3", out, st) && out == "{\"ok\":3}");
+
+        // clear(false) removes unpinned key3 while keeping pinned k1
+        assert(rc.clear(false) == 1);
+        assert(rc.lookup(k1, out, st));
+        assert(!rc.lookup("key3", out, st));
+    }
+
+    // Verify config persisted across reload
+    {
+        halo::ResponseCache rc2;
+        rc2.init(dir);
+        assert(rc2.get_config().enabled && rc2.get_config().max_entries == 2);
+    }
+
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_response_cache_and_pin_eviction (temp=0 gating, bypass header, pin-protected LRU, config persistence)\n");
+}
+
+static void test_ops_persistence_backup_restore_and_openapi_docs() {
+    std::string dir = "/tmp/helios_test_ops_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // 1. BatchManager persists completed jobs across restart
+    std::string persisted_batch_id;
+    {
+        halo::BatchManager bm;
+        bm.init(dir, 18080);
+        bm.custom_executor = [](const std::string&, const std::string&) { return std::make_pair(200, std::string("{\"ok\":true}")); };
+        auto f = bm.store_file("in.jsonl", "batch", "{\"custom_id\":\"1\",\"body\":{\"model\":\"qwen\"}}\n");
+        std::string err;
+        auto job = bm.create_batch(f.id, "/v1/chat/completions", "24h", "", err);
+        assert(job != nullptr);
+        persisted_batch_id = job->id;
+        for (int i = 0; i < 40; ++i) {
+            std::string bj;
+            if (bm.get_batch_json(persisted_batch_id, bj) && bj.find("\"status\":\"completed\"") != std::string::npos) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+    {
+        halo::BatchManager bm2;
+        bm2.init(dir, 18080);
+        std::string bj;
+        assert(bm2.get_batch_json(persisted_batch_id, bj));
+        assert(bj.find("\"status\":\"completed\"") != std::string::npos);
+    }
+
+    // 2. Live HTTP check: /openapi.json, /docs, /api/ops/backup -> /api/ops/restore
+    {
+        halo::HeliosAdminController admin;
+        admin.init_auth_audit(dir);
+        halo::JsonParser aj{"{\"enabled\":true,\"ntfy_url\":\"https://ntfy.example/ops\",\"gpu_temp_threshold_c\":88}", 0};
+        assert(admin.obs.update_config_from_json(aj.parse()));
+        halo::JsonParser cj{"{\"enabled\":true,\"ttl_seconds\":900,\"max_entries\":128}", 0};
+        assert(admin.resp_cache.update_config_from_json(cj.parse()));
+
+        halo::OpenAIServer srv;
+        srv.admin_http_handler = [&](int fd, const std::string& m, const std::string& p, const std::string& q,
+                                     const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.handle_admin_http(fd, m, p, q, hdrs, b);
+        };
+        srv.ui_asset_handler = [&](int fd, const std::string& m, const std::string& p,
+                                    const std::map<std::string, std::string>& hdrs) {
+            return admin.serve_ui(fd, m, p, hdrs);
+        };
+
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        int port = ntohs(addr.sin_port);
+        assert(::listen(lfd, 8) == 0);
+
+        std::thread sth([&]() {
+            for (int k = 0; k < 4; ++k) {
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) srv.handle_client(cfd);
+            }
+        });
+
+        auto r_oas = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/openapi.json", "");
+        assert(r_oas.ok && r_oas.status == 200 && r_oas.body.find("\"openapi\": \"3.1.0\"") != std::string::npos);
+
+        auto r_docs = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/docs", "");
+        assert(r_docs.ok && r_docs.status == 200 && r_docs.body.find("Helios API Docs") != std::string::npos);
+
+        auto r_bak = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/api/ops/backup", "");
+        assert(r_bak.ok && r_bak.status == 200 && r_bak.body.find("https://ntfy.example/ops") != std::string::npos);
+
+        // Mutate config, then restore from exported backup JSON!
+        halo::JsonParser rst_a{"{\"enabled\":false,\"ntfy_url\":\"\"}", 0};
+        assert(admin.obs.update_config_from_json(rst_a.parse()));
+        assert(!admin.obs.get_config().enabled);
+
+        auto r_res = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/api/ops/restore", r_bak.body);
+        assert(r_res.ok && r_res.status == 200 && r_res.body.find("\"alerts\":true") != std::string::npos);
+        assert(admin.obs.get_config().enabled && admin.obs.get_config().ntfy_url == "https://ntfy.example/ops");
+
+        sth.join();
+        ::close(lfd);
+    }
+
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_ops_persistence_backup_restore_and_openapi_docs (batch reload + backup/restore + /openapi.json + /docs)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -4458,6 +4666,10 @@ int main(int argc, char** argv) {
     test_hf_model_puller_and_disk_space();
     test_observability_alerts_and_w3c_otlp_traces();
     test_openai_files_and_batches_api();
-    fprintf(stderr, "ALL 51 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES UNIT TESTS PASSED!\n");
+    test_paged_kv_peer_slot_and_prometheus();
+    test_benchmark_suite_and_persistence();
+    test_response_cache_and_pin_eviction();
+    test_ops_persistence_backup_restore_and_openapi_docs();
+    fprintf(stderr, "ALL 55 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS UNIT TESTS PASSED!\n");
     return 0;
 }

@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Columns2,
   Copy,
   ImagePlus,
   LayoutGrid,
@@ -45,6 +46,7 @@ import {
   OPENUI_STARTER_PROMPTS,
   formatOpenUIActionMessage,
 } from '../lib/openuiMeta';
+import { ArenaCompare } from '../components/ArenaCompare';
 import type { ManagedModel } from '../types/helios';
 
 const LazyOpenUIMessage = lazy(() =>
@@ -147,6 +149,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [toolsJsonStr, setToolsJsonStr] = useState('');
   const [loras, setLoras] = useState<{ id: string }[]>([]);
   const [selectedLora, setSelectedLora] = useState('');
+  const [arenaMode, setArenaMode] = useState(false);
 
   // Drawers
   const [showHistory, setShowHistory] = useState(() =>
@@ -807,6 +810,26 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
 
             <button
               type="button"
+              onClick={() => setArenaMode((v) => !v)}
+              aria-pressed={arenaMode}
+              title="Side-by-side Model Arena (Sequential VRAM-safe or Parallel A/B compare)"
+              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
+              style={
+                arenaMode
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }
+                  : undefined
+              }
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Arena</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleOpenUIMode}
               aria-pressed={openuiMode}
               aria-label="Toggle OpenUI generative UI mode"
@@ -879,6 +902,17 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             </div>
           )}
 
+        {/* Arena Compare Mode vs Standard Chat */}
+        {arenaMode ? (
+          <ArenaCompare
+            models={models}
+            initialModelA={selectedModel}
+            temperature={temperature}
+            maxTokens={maxTokens}
+            systemPrompt={systemPrompt}
+          />
+        ) : (
+          <>
         {/* Messages */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
           <div className={`mx-auto ${wideLayout ? 'max-w-[920px]' : 'max-w-[720px]'} space-y-5 transition-[max-width] duration-200`}>
@@ -1251,6 +1285,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             </div>
           </div>
         </div>
+          </>
+        )}
       </div>
 
       {/* Right Parameters Drawer */}

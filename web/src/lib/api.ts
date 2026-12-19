@@ -551,4 +551,121 @@ export const heliosApi = {
     if (!res.ok) throw new Error(await res.text());
     return await res.blob();
   },
+
+  // ---- Benchmark & Model Comparison Suite ----
+  getBenchRuns: () =>
+    jsonReq<{
+      runs: {
+        id: string;
+        ts_ms: number;
+        model: string;
+        suite: string;
+        status: string;
+        error: string;
+        ttft_ms: number;
+        decode_tps: number;
+        total_ms: number;
+        prompt_tokens: number;
+        completion_tokens: number;
+        json_schema_pass: number;
+        tool_call_pass: number;
+        cases: {
+          name: string;
+          prompt_tokens: number;
+          completion_tokens: number;
+          ttft_ms: number;
+          decode_tps: number;
+          total_ms: number;
+          passed: boolean;
+          detail: string;
+        }[];
+      }[];
+    }>('/api/bench/runs'),
+  startBenchRun: (payload: { model: string; suite?: 'quick' | 'full' | 'quality'; max_tokens?: number }) =>
+    jsonReq<{ id: string; status: string }>('/api/bench/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBenchRun: (id: string) =>
+    jsonReq<{ ok: boolean }>(`/api/bench/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // ---- Exact Deterministic Response Cache & Inspector ----
+  getCacheEntries: () =>
+    jsonReq<{
+      config: {
+        enabled: boolean;
+        cache_temp_zero_only: boolean;
+        ttl_seconds: number;
+        max_entries: number;
+        max_body_kb: number;
+      };
+      stats: {
+        entries: number;
+        bytes: number;
+        hits: number;
+        misses: number;
+        evictions: number;
+        hit_rate: number;
+      };
+      entries: {
+        key: string;
+        model: string;
+        endpoint: string;
+        prompt_preview: string;
+        bytes: number;
+        hits: number;
+        pinned: boolean;
+        created_ms: number;
+        last_hit_ms: number;
+        expires_ms: number;
+      }[];
+    }>('/api/cache/entries'),
+  updateCacheConfig: (payload: {
+    enabled?: boolean;
+    cache_temp_zero_only?: boolean;
+    ttl_seconds?: number;
+    max_entries?: number;
+    max_body_kb?: number;
+  }) =>
+    jsonReq<{
+      enabled: boolean;
+      cache_temp_zero_only: boolean;
+      ttl_seconds: number;
+      max_entries: number;
+      max_body_kb: number;
+    }>('/api/cache/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  pinCacheEntry: (key: string, pinned: boolean) =>
+    jsonReq<{ ok: boolean; pinned: boolean }>(`/api/cache/entries/${encodeURIComponent(key)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned }),
+    }),
+  deleteCacheEntry: (key: string) =>
+    jsonReq<{ ok: boolean }>(`/api/cache/entries/${encodeURIComponent(key)}`, { method: 'DELETE' }),
+  clearCache: (include_pinned = false) =>
+    jsonReq<{ ok: boolean; removed: number }>('/api/cache/clear', {
+      method: 'POST',
+      body: JSON.stringify({ include_pinned }),
+    }),
+
+  // ---- Ops Backup & Restore ----
+  downloadBackup: async () => {
+    const res = await fetch('/api/ops/backup', {
+      credentials: 'same-origin',
+      headers: getAdminAuthHeaders(),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return await res.text();
+  },
+  restoreBackup: (backupJson: string) =>
+    jsonReq<{
+      ok: boolean;
+      restored: { alerts: boolean; response_cache: boolean; benchmarks: boolean; hub_config: boolean };
+      hub_error?: string;
+    }>('/api/ops/restore', {
+      method: 'POST',
+      body: backupJson,
+    }),
 };

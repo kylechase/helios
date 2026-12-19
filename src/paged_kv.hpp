@@ -217,6 +217,60 @@ public:
         return slot_tables_[size_t(slot_id)];
     }
 
+    // Find another active slot sharing the longest full-block prefix with `prompt_ids`.
+    // Returns {peer_slot_id, matched_tokens} (or {-1, 0} if none).
+    std::pair<int, int32_t> find_best_peer_slot(int exclude_slot, const std::vector<int32_t>& prompt_ids) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int32_t n_full = int32_t(prompt_ids.size()) / block_size_;
+        if (n_full <= 0) return {-1, 0};
+        std::vector<uint64_t> hashes(static_cast<size_t>(n_full));
+        uint64_t ch = 0;
+        for (int32_t b = 0; b < n_full; ++b) {
+            ch = hash_block(ch, prompt_ids.data() + size_t(b) * size_t(block_size_), block_size_);
+            hashes[size_t(b)] = ch;
+        }
+        int best_slot = -1;
+        int32_t best_blocks = 0;
+        for (int s = 0; s < kMaxLogicalSlots; ++s) {
+            if (s == exclude_slot) continue;
+            const auto& tbl = slot_tables_[size_t(s)];
+            if (tbl.empty()) continue;
+            int32_t matched = 0;
+            const int32_t lim = std::min<int32_t>(n_full, int32_t(tbl.size()));
+            for (int32_t b = 0; b < lim; ++b) {
+                const auto& blk = blocks_[size_t(tbl[size_t(b)])];
+                if (!blk.sealed || blk.prefix_hash != hashes[size_t(b)]) break;
+                matched++;
+            }
+            if (matched > best_blocks) {
+                best_blocks = matched;
+                best_slot = s;
+            }
+        }
+        return {best_slot, best_blocks * block_size_};
+    }
+
+    std::string render_prometheus() const {
+        auto s = stats();
+        std::ostringstream o;
+        o << "# HELP helios_paged_kv_blocks_total Total physical KV blocks in PagedKvBlockPool.\n"
+          << "# TYPE helios_paged_kv_blocks_total gauge\n"
+          << "helios_paged_kv_blocks_total " << s.total_blocks << "\n"
+          << "# HELP helios_paged_kv_blocks_used Active physical KV blocks currently referenced.\n"
+          << "# TYPE helios_paged_kv_blocks_used gauge\n"
+          << "helios_paged_kv_blocks_used " << s.used_blocks << "\n"
+          << "# HELP helios_paged_kv_blocks_shared Physical KV blocks shared across >=2 slots.\n"
+          << "# TYPE helios_paged_kv_blocks_shared gauge\n"
+          << "helios_paged_kv_blocks_shared " << s.shared_blocks << "\n"
+          << "# HELP helios_paged_kv_prefix_hits_total Content-addressed prefix block hits.\n"
+          << "# TYPE helios_paged_kv_prefix_hits_total counter\n"
+          << "helios_paged_kv_prefix_hits_total " << s.prefix_block_hits << "\n"
+          << "# HELP helios_paged_kv_memory_saved_ratio Fraction of KV blocks saved via prefix sharing.\n"
+          << "# TYPE helios_paged_kv_memory_saved_ratio gauge\n"
+          << "helios_paged_kv_memory_saved_ratio " << s.memory_saved_ratio << "\n";
+        return o.str();
+    }
+
     PagedKvStats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         PagedKvStats st;
