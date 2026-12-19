@@ -15,23 +15,32 @@ namespace halo {
 struct Qwen4Tokenizer {
     std::vector<std::string> id_to_piece;
     std::vector<std::string> id_to_bytes; // decoded raw UTF-8 bytes per token
+    std::vector<uint8_t>     is_special_id;
     std::unordered_map<std::string, int32_t> piece_to_id;
     std::unordered_map<std::string, int32_t> special_to_id;
     std::vector<std::pair<std::string, int32_t>> special_sorted; // longest-first
+    uint8_t special_first_char[256] = {};
     std::unordered_map<std::string, int32_t> merge_rank;
     mutable std::unordered_map<std::string, std::vector<int32_t>> bpe_cache;
 
     std::string byte_to_utf8[256];
     std::unordered_map<uint32_t, uint8_t> cp_to_byte;
 
-    int32_t id_eos       = 248046; // <|im_end|>
-    int32_t id_eot       = 248044; // <|endoftext|>
-    int32_t id_im_start  = 248045; // <|im_start|>
-    int32_t id_im_end    = 248046; // <|im_end|>
-    int32_t id_think_s      = 248068; // <think>
-    int32_t id_think_e      = 248069; // </think>
-    int32_t id_tool_call_s  = 248058; // <tool_call>
+    int32_t id_bos          = -1;
+    int32_t id_eos          = 248046; // <|im_end|>
+    int32_t id_eot          = 248044; // <|endoftext|>
+    int32_t id_im_start     = 248045; // <|im_start|>
+    int32_t id_im_end       = 248046; // <|im_end|>
+    int32_t id_think_s      = 248068; // <think> / [THINK]
+    int32_t id_think_e      = 248069; // </think> / [/THINK]
+    int32_t id_tool_call_s  = 248058; // <tool_call> / [TOOL_CALLS]
     int32_t id_tool_call_e  = 248059; // </tool_call>
+    int32_t id_eom          = -1;     // Muse Glimmer <|eom|>
+    int32_t id_msg_start    = -1;     // Muse Glimmer <|start|>
+    int32_t id_msg_sep      = -1;     // Muse Glimmer <|message|>
+    int32_t id_mask         = -1;     // Optional DFlash mask token
+    int     digit_group_max = 1;      // 1 for Qwen, 3 for tekken-num3 / inkling2
+    bool    add_bos         = false;
 
     static void append_utf8(std::string& s, uint32_t cp) {
         if (cp < 0x80) { s.push_back(char(cp)); }
@@ -85,17 +94,27 @@ struct Qwen4Tokenizer {
 
         id_to_piece = vocab;
         id_to_bytes.resize(vocab.size());
+        is_special_id.assign(vocab.size(), 0);
+        piece_to_id.clear();
+        special_to_id.clear();
+        special_sorted.clear();
+        merge_rank.clear();
+        bpe_cache.clear();
+        std::memset(special_first_char, 0, sizeof(special_first_char));
         piece_to_id.reserve(vocab.size() * 2);
 
+        const bool has_tt = !token_type.empty();
         for (size_t i = 0; i < vocab.size(); ++i) {
             const std::string& p = vocab[i];
             piece_to_id[p] = int32_t(i);
             bool is_ctrl = (i < token_type.size() && (token_type[i] == 3 || token_type[i] == 4));
-            if (is_ctrl || i >= 248044) {
+            if (is_ctrl || (!has_tt && i >= 248044)) {
+                is_special_id[i] = 1;
                 id_to_bytes[i] = p;
-                if (!p.empty() && p.find("[PAD") != 0) {
+                if (!p.empty() && p.find("[PAD") != 0 && p.find("<|reserved_special_token_") != 0 && p.find("<SPECIAL_") != 0) {
                     special_to_id[p] = int32_t(i);
                     special_sorted.push_back({p, int32_t(i)});
+                    special_first_char[(unsigned char)p[0]] = 1;
                 }
             } else {
                 std::string raw;
@@ -118,6 +137,21 @@ struct Qwen4Tokenizer {
             merge_rank[merges[r]] = int32_t(r);
         }
 
+        // Reset defaults before probing known special tokens
+        id_bos = -1;
+        id_eos = -1;
+        id_eot = -1;
+        id_im_start = -1;
+        id_im_end = -1;
+        id_think_s = -1;
+        id_think_e = -1;
+        id_tool_call_s = -1;
+        id_tool_call_e = -1;
+        id_eom = -1;
+        id_msg_start = -1;
+        id_msg_sep = -1;
+        id_mask = -1;
+
         if (auto it = special_to_id.find("<|im_start|>"); it != special_to_id.end()) id_im_start = it->second;
         if (auto it = special_to_id.find("<|im_end|>");   it != special_to_id.end()) { id_im_end = it->second; id_eos = it->second; }
         if (auto it = special_to_id.find("<|endoftext|>");it != special_to_id.end()) id_eot = it->second;
@@ -125,6 +159,49 @@ struct Qwen4Tokenizer {
         if (auto it = special_to_id.find("</think>");     it != special_to_id.end()) id_think_e = it->second;
         if (auto it = special_to_id.find("<tool_call>");  it != special_to_id.end()) id_tool_call_s = it->second;
         if (auto it = special_to_id.find("</tool_call>"); it != special_to_id.end()) id_tool_call_e = it->second;
+        // Muse Glimmer special tokens
+        if (auto it = special_to_id.find("<|begin_of_text|>"); it != special_to_id.end()) id_bos = it->second;
+        if (auto it = special_to_id.find("<|eot|>");           it != special_to_id.end()) { id_eot = it->second; if (id_eos < 0) id_eos = it->second; }
+        if (auto it = special_to_id.find("<|eom|>");           it != special_to_id.end()) id_eom = it->second;
+        if (auto it = special_to_id.find("<|start|>");         it != special_to_id.end()) id_msg_start = it->second;
+        if (auto it = special_to_id.find("<|message|>");       it != special_to_id.end()) id_msg_sep = it->second;
+        // Mistral / NemoChonk special tokens
+        if (auto it = special_to_id.find("<s>");          it != special_to_id.end()) id_bos = it->second;
+        if (auto it = special_to_id.find("</s>");         it != special_to_id.end()) { id_eos = it->second; if (id_eot < 0) id_eot = it->second; }
+        if (auto it = special_to_id.find("[THINK]");      it != special_to_id.end()) id_think_s = it->second;
+        if (auto it = special_to_id.find("[/THINK]");     it != special_to_id.end()) id_think_e = it->second;
+        if (auto it = special_to_id.find("[TOOL_CALLS]"); it != special_to_id.end()) id_tool_call_s = it->second;
+    }
+
+    void configure_from_kv(const std::unordered_map<std::string, uint64_t>& kv_u64,
+                           const std::unordered_map<std::string, std::string>& kv_str) {
+        if (auto it = kv_u64.find("tokenizer.ggml.bos_token_id"); it != kv_u64.end()) id_bos = int32_t(it->second);
+        if (auto it = kv_u64.find("tokenizer.ggml.eos_token_id"); it != kv_u64.end()) id_eos = int32_t(it->second);
+        if (auto it = kv_u64.find("tokenizer.ggml.eot_token_id"); it != kv_u64.end()) id_eot = int32_t(it->second);
+        if (auto it = kv_u64.find("tokenizer.ggml.add_bos_token"); it != kv_u64.end()) add_bos = (it->second != 0);
+        if (auto it = kv_u64.find("tokenizer.ggml.mask_token_id"); it != kv_u64.end()) id_mask = int32_t(it->second);
+        if (auto it = kv_str.find("tokenizer.ggml.pre"); it != kv_str.end()) {
+            if (it->second == "tekken-num3" || it->second == "inkling2") {
+                digit_group_max = 3;
+            }
+        }
+        // Ensure BOS/EOS/EOT are always recognized as special tokens during encode()
+        auto register_id = [&](int32_t tid) {
+            if (tid >= 0 && size_t(tid) < id_to_piece.size()) {
+                is_special_id[size_t(tid)] = 1;
+                const std::string& p = id_to_piece[size_t(tid)];
+                if (!p.empty() && special_to_id.find(p) == special_to_id.end()) {
+                    special_to_id[p] = tid;
+                    special_sorted.push_back({p, tid});
+                    special_first_char[(unsigned char)p[0]] = 1;
+                }
+            }
+        };
+        register_id(id_bos);
+        register_id(id_eos);
+        register_id(id_eot);
+        std::sort(special_sorted.begin(), special_sorted.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     }
 
     static bool is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
@@ -144,7 +221,7 @@ struct Qwen4Tokenizer {
 
     // Qwen2/Qwen3/Qwen4 GPT-4 style pre-tokenizer:
     // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-    static void pretokenize(const std::string& text, std::vector<std::string>& chunks) {
+    static void pretokenize(const std::string& text, std::vector<std::string>& chunks, int max_digits = 1) {
         size_t n = text.size(), i = 0;
         auto is_letter_at = [&](size_t p) -> bool {
             if (p >= n) return false;
@@ -183,10 +260,12 @@ struct Qwen4Tokenizer {
             }
             unsigned char c = (unsigned char)text[i];
 
-            // 2. Single digit \p{N} (Qwen2/3/4 splits digits individually!)
+            // 2. Digit run \p{N}{1,max_digits} (1 for Qwen, 3 for tekken-num3/inkling2)
             if (is_ascii_digit(c)) {
-                chunks.emplace_back(text, i, 1);
-                i += 1;
+                size_t j = i + 1;
+                while (j < n && int(j - i) < max_digits && is_ascii_digit((unsigned char)text[j])) j++;
+                chunks.emplace_back(text, i, j - i);
+                i = j;
                 continue;
             }
 
@@ -320,7 +399,7 @@ struct Qwen4Tokenizer {
         if (text.empty()) return out;
         auto encode_plain = [&](const std::string& sub) {
             std::vector<std::string> chunks;
-            pretokenize(sub, chunks);
+            pretokenize(sub, chunks, digit_group_max);
             for (const auto& ch : chunks) bpe_encode_chunk(ch, out);
         };
         if (!parse_special) { encode_plain(text); return out; }
@@ -328,7 +407,7 @@ struct Qwen4Tokenizer {
         size_t pos = 0, last = 0;
         while (pos < text.size()) {
             bool matched = false;
-            if (text[pos] == '<') {
+            if (special_first_char[(unsigned char)text[pos]]) {
                 for (const auto& sp : special_sorted) {
                     if (pos + sp.first.size() <= text.size() &&
                         std::memcmp(text.data() + pos, sp.first.data(), sp.first.size()) == 0) {
@@ -352,17 +431,23 @@ struct Qwen4Tokenizer {
         return id_to_bytes[id];
     }
 
+    bool is_special(int32_t id) const {
+        return id >= 0 && size_t(id) < is_special_id.size() && is_special_id[size_t(id)] != 0;
+    }
+
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = true) const {
         std::string s;
         for (int32_t id : ids) {
-            if (skip_special && id >= 248044) continue;
+            if (skip_special && is_special(id)) continue;
             s += decode_token(id);
         }
         return s;
     }
 
     bool is_stop(int32_t id) const {
-        return id == id_eos || id == id_eot || id == id_im_end;
+        return (id_eos >= 0 && id == id_eos) ||
+               (id_eot >= 0 && id == id_eot) ||
+               (id_im_end >= 0 && id == id_im_end);
     }
 };
 

@@ -4646,8 +4646,8 @@ static void test_muse_glimmer_and_mistral5_nano_scanner_and_puller() {
     gj.dest_path = gdir + "/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
     gj.total_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
     auto gp = halo::ModelPullManager::build_profile_for_pull(gj);
-    assert(gp.runner == "command" && gp.cap_vision && gp.context_length == 131072);
-    assert(gp.command.find("--spec-draft-model") != std::string::npos && gp.command.find("--mmproj") != std::string::npos);
+    assert(gp.runner == "helios" && gp.cap_vision && gp.context_length == 131072);
+    assert(!gp.dflash_dir.empty() && !gp.mmproj_path.empty());
 
     halo::PullJob nj;
     nj.repo_id = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF";
@@ -4655,11 +4655,89 @@ static void test_muse_glimmer_and_mistral5_nano_scanner_and_puller() {
     nj.dest_path = ndir + "/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
     nj.total_bytes = 53ULL * 1024ULL * 1024ULL * 1024ULL;
     auto np = halo::ModelPullManager::build_profile_for_pull(nj);
-    assert(np.runner == "command" && np.cap_vision && np.compact_before_load && np.tier == "heavy");
-    assert(np.command.find("--spec-type draft-mtp") != std::string::npos && np.command.find("--mmproj") != std::string::npos);
+    assert(np.runner == "helios" && np.cap_vision && np.compact_before_load && np.tier == "heavy");
+    assert(!np.mtp_path.empty() && !np.mmproj_path.empty());
 
     fs::remove_all(dir);
-    fprintf(stderr, "[PASS] test_muse_glimmer_and_mistral5_nano_scanner_and_puller (Muse Glimmer 1.5 + Mistral 5 Nano/NemoChonk mmproj/dflash/mtp auto-pairing)\n");
+    fprintf(stderr, "[PASS] test_muse_glimmer_and_mistral5_nano_scanner_and_puller (Muse Glimmer 1.5 + Mistral 5 Nano/NemoChonk native helios auto-pairing)\n");
+}
+
+static void test_mxfp4_and_muse_nemochonk_templates_and_parsers() {
+    // 1. MXFP4 dequantization exact check
+    assert(halo::ggml_block_elems(halo::GGML_MXFP4) == 32);
+    assert(halo::ggml_block_bytes(halo::GGML_MXFP4) == 17);
+    assert(std::fabs(halo::e8m0_to_fp32_half_host(127) - 0.5f) < 1e-7f);
+    assert(std::fabs(halo::e8m0_to_fp32_half_host(128) - 1.0f) < 1e-7f);
+    halo::block_mxfp4 blk{};
+    blk.e = 128; // scale = 1.0 (since kvalues are 2x E2M1)
+    for (int j = 0; j < 16; ++j) blk.qs[j] = uint8_t((j & 0xF) | (((15 - j) & 0xF) << 4));
+    float out32[32] = {};
+    halo::dequant_row_mxfp4_host(&blk, out32, 32);
+    assert(out32[0] == 0.0f && out32[7] == 12.0f && out32[15] == -12.0f);
+    assert(out32[16] == -12.0f && out32[23] == 0.0f && out32[31] == 0.0f);
+
+    // 2. Dynamic special-token tokenizer matching ([INST], [TOOL_CALLS], <|start|>)
+    {
+        halo::Qwen4Tokenizer tok;
+        std::vector<std::string> vocab = {"<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "Hi"};
+        std::vector<int32_t> tt = {3, 3, 3, 3, 3, 3, 3, 3, 3, 1};
+        tok.init(vocab, {}, tt);
+        auto ids = tok.encode("<s>[INST]Hi[/INST]", true);
+        assert(ids.size() == 4 && ids[0] == 1 && ids[1] == 3 && ids[2] == 9 && ids[3] == 4);
+        assert(tok.is_stop(2) && !tok.is_stop(9));
+        assert(tok.id_think_s == 5 && tok.id_think_e == 6);
+    }
+
+    // 3. Muse Glimmer chat template + ATEM tool call parser (batch + streaming)
+    {
+        halo::ChatMessage um; um.role = "user"; um.content = "Call get_weather for Seattle.";
+        std::vector<halo::ChatMessage> msgs = {um};
+        halo::JsonParser tp{"{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}", 0};
+        std::vector<halo::JsonVal> tools = {tp.parse()};
+        std::string mp = halo::format_muse_glimmer_prompt(msgs, true, tools, "auto", "", "low", "");
+        assert(mp.find("<|begin_of_text|>") == 0);
+        assert(mp.find("Reasoning strength: 8.") != std::string::npos);
+        assert(mp.find("<atem:function_calls>") != std::string::npos);
+        assert(mp.find("<|start|>assistant") != std::string::npos);
+
+        std::string raw_atem = "Checking now.\n<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Seattle</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        std::string cleaned;
+        auto calls = halo::parse_qwen_tool_calls(raw_atem, tools, cleaned);
+        assert(calls.size() == 1 && calls[0].name == "get_weather");
+        assert(calls[0].arguments.find("\"Seattle\"") != std::string::npos);
+        assert(cleaned == "Checking now.");
+
+        halo::StreamingToolCallParser sp(tools, "call_");
+        for (size_t i = 0; i < raw_atem.size(); i += 7) sp.feed(raw_atem.substr(i, 7));
+        sp.finish();
+        assert(sp.completed_calls.size() == 1 && sp.completed_calls[0].name == "get_weather");
+        assert(sp.completed_calls[0].arguments.find("\"Seattle\"") != std::string::npos);
+    }
+
+    // 4. NemoChonk chat template + Mistral [TOOL_CALLS]...[ARGS]... parser (batch + streaming)
+    {
+        halo::ChatMessage um; um.role = "user"; um.content = "Call get_weather for Seattle.";
+        std::vector<halo::ChatMessage> msgs = {um};
+        halo::JsonParser tp{"{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}", 0};
+        std::vector<halo::JsonVal> tools = {tp.parse()};
+        std::string np = halo::format_nemochonk_prompt(msgs, true, tools, "auto", "", "low", "");
+        assert(np.find("<s>") == 0);
+        assert(np.find("[AVAILABLE_TOOLS]") != std::string::npos);
+        assert(np.find("[MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS]") != std::string::npos);
+        assert(np.find("[INST]Call get_weather for Seattle.[/INST]") != std::string::npos);
+
+        std::string raw_m = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Seattle\"}";
+        std::string cleaned;
+        auto calls = halo::parse_qwen_tool_calls(raw_m, tools, cleaned);
+        assert(calls.size() == 1 && calls[0].name == "get_weather" && calls[0].arguments == "{\"city\":\"Seattle\"}");
+
+        halo::StreamingToolCallParser sp(tools, "call_");
+        for (size_t i = 0; i < raw_m.size(); i += 5) sp.feed(raw_m.substr(i, 5));
+        sp.finish();
+        assert(sp.completed_calls.size() == 1 && sp.completed_calls[0].name == "get_weather" && sp.completed_calls[0].arguments == "{\"city\":\"Seattle\"}");
+    }
+
+    fprintf(stderr, "[PASS] test_mxfp4_and_muse_nemochonk_templates_and_parsers (MXFP4 + dynamic tokenizer + Muse ATEM + Mistral TOOL_CALLS)\n");
 }
 
 int main(int argc, char** argv) {
@@ -4742,6 +4820,7 @@ int main(int argc, char** argv) {
     test_response_cache_and_pin_eviction();
     test_ops_persistence_backup_restore_and_openapi_docs();
     test_muse_glimmer_and_mistral5_nano_scanner_and_puller();
-    fprintf(stderr, "ALL 56 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
+    test_mxfp4_and_muse_nemochonk_templates_and_parsers();
+    fprintf(stderr, "ALL 57 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
     return 0;
 }

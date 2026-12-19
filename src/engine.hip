@@ -12,6 +12,8 @@
 #include "sampling_utils.hpp"
 #include "lora.hpp"
 #include "dflash.hpp"
+#include "muse_glimmer_hip.cuh"
+#include "nemochonk_hip.cuh"
 #include "admin_api.hpp"
 #include <algorithm>
 #include <chrono>
@@ -6787,6 +6789,87 @@ int main(int argc, char** argv) {
         npu_sup.stop();
         npu_mgr.shutdown();
         return 0;
+    }
+
+    // =========================================================================
+    // Multi-Architecture Auto-Dispatch: Muse Glimmer 1.5 & Mistral 5 Nano (NemoChonk)
+    // =========================================================================
+    const std::string detected_arch = halo::GGUFFile::peek_architecture(main_gguf);
+    if (detected_arch == "muse-glimmer" || detected_arch == "nemochonk") {
+        auto run_native_serve = [&](auto& arch_eng, halo::ChatFormat cfmt, const char* arch_label) -> int {
+            if (!do_serve) {
+                halo::GenRequest r;
+                r.model = model_alias;
+                r.max_tokens = 256;
+                r.temperature = 0.0f;
+                r.reasoning_effort = "low";
+                halo::ChatMessage um;
+                um.role = "user";
+                um.content = "In one concise sentence, what is 17 * 23?";
+                r.messages.push_back(std::move(um));
+                auto st = arch_eng.generate(r, nullptr);
+                fprintf(stderr, "[%s verify] reasoning=(%zu chars) content=%s\n",
+                        arch_label, st.reasoning.size(), st.content.c_str());
+                return 0;
+            }
+            // Quick warmup (captures HIP graphs before serving first request)
+            {
+                halo::GenRequest wr;
+                wr.model = model_alias;
+                wr.raw_prompt_mode = true;
+                wr.raw_prompt = "Hello";
+                wr.max_tokens = 4;
+                wr.temperature = 0.0f;
+                (void)arch_eng.generate(wr, nullptr);
+                arch_eng.reset_state();
+            }
+
+            halo::OpenAIServer srv;
+            srv.model_name = model_alias;
+            srv.chat_format = cfmt;
+            srv.default_reasoning_effort = default_reasoning_effort;
+            srv.memory_json_provider = [&]() { return arch_eng.memory_json(); };
+            srv.metrics_provider     = [&]() { return arch_eng.metrics_prometheus(); };
+            if (npu_isolated && !npu_cfg.requested_models.empty()) srv.npu_sup = &npu_sup;
+            else srv.npu = &npu_mgr;
+            srv.handler = [&](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)> cb) {
+                return arch_eng.generate(req, std::move(cb));
+            };
+            srv.count_tokens_fn = [&](const std::string& text) {
+                return int(arch_eng.tokenizer.encode(text, true).size());
+            };
+            srv.tokenize_fn = [&](const std::string& text, bool add_special) {
+                return arch_eng.tokenizer.encode(text, add_special);
+            };
+            srv.detokenize_fn = [&](const std::vector<int32_t>& ids) {
+                std::string out;
+                for (int32_t id : ids) out += arch_eng.tokenizer.decode_token(id);
+                return out;
+            };
+
+            static halo::OpenAIServer* g_arch_srv = nullptr;
+            g_arch_srv = &srv;
+            std::signal(SIGTERM, [](int) { if (g_arch_srv) g_arch_srv->stop_flag.store(true); });
+            std::signal(SIGINT,  [](int) { if (g_arch_srv) g_arch_srv->stop_flag.store(true); });
+
+            fprintf(stderr, "[%s] Serving native HIP engine on http://%s:%d (alias=%s, ctx=%d)\n",
+                    arch_label, host.c_str(), port, model_alias.c_str(), max_ctx_len);
+            srv.serve(host, port);
+            npu_sup.stop();
+            npu_mgr.shutdown();
+            return 0;
+        };
+
+        if (detected_arch == "muse-glimmer") {
+            halo::MuseGlimmerHipEngine meng;
+            meng.load(main_gguf, max_ctx_len, dflash_dir);
+            return run_native_serve(meng, halo::ChatFormat::MUSE_GLIMMER, "helios-muse");
+        } else {
+            halo::NemoChonkHipEngine neng;
+            bool q4_dense = (quant_profile == "q4" || quant_profile == "q4-fast");
+            neng.load(main_gguf, max_ctx_len, mtp_gguf, q4_dense);
+            return run_native_serve(neng, halo::ChatFormat::NEMOCHONK, "helios-nemochonk");
+        }
     }
 
     halo::Qwen4Engine eng;

@@ -27,6 +27,15 @@ __device__ __constant__ int8_t d_kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+__device__ __constant__ int8_t d_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+__device__ __forceinline__ float d_e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
+    return __uint_as_float(bits);
+}
+
 struct block_q8_1_act {
     float  d;
     float  s; // exact sum of the 32 FP32 values (for Q4_K / Q5_K dmin*m*s!)
@@ -1278,6 +1287,17 @@ __device__ __forceinline__ void dequant_row_fp16_dev(
             int q5 = ql | (int((qh >> lane) & 1u) << 4);
             out[(b << 5) + lane] = __float2half(d * float(q5) + mv);
         }
+    } else if (type == GGML_MXFP4) {
+        const auto* blk = reinterpret_cast<const block_mxfp4*>(ptr);
+        int nb = K >> 5;
+        int j = lane & 15;
+        bool hi = (lane >= 16);
+        for (int b = 0; b < nb; ++b) {
+            float d = d_e8m0_to_fp32_half(blk[b].e);
+            uint8_t qb = blk[b].qs[j];
+            int q = hi ? (qb >> 4) : (qb & 0x0F);
+            out[(b << 5) + lane] = __float2half(d * float(d_kvalues_mxfp4[q]));
+        }
     } else if (type == GGML_Q4_K) {
         const auto* blk = reinterpret_cast<const block_q4_K*>(ptr);
         int nb = K >> 8;
@@ -1404,6 +1424,21 @@ __global__ void k_repack_to_halo_q4(
             w = reinterpret_cast<const float*>(srow)[(b << 5) + lane];
         } else if (src_type == GGML_BF16) {
             w = d_bf16_to_f32(reinterpret_cast<const uint16_t*>(srow)[(b << 5) + lane]);
+        } else if (src_type == GGML_MXFP4) {
+            const block_mxfp4& blk = reinterpret_cast<const block_mxfp4*>(srow)[b];
+            uint8_t qb = blk.qs[lane & 15];
+            int qm = (lane >= 16) ? (qb >> 4) : (qb & 0xF);
+            w = d_e8m0_to_fp32_half(blk.e) * float(d_kvalues_mxfp4[qm]);
+        } else if (src_type == GGML_Q4_K) {
+            const block_q4_K& blk = reinterpret_cast<const block_q4_K*>(srow)[b >> 3];
+            int sub = b & 7; // 0..7 sub-blocks of 32 elements inside 256-elem Q4_K superblock
+            int c = sub >> 1;
+            bool hi = (sub & 1) != 0;
+            uint8_t sc, mn;
+            get_scale_min_k4_dev(sub, blk.scales, sc, mn);
+            uint8_t qb = blk.qs[(c << 5) + lane];
+            int qv = hi ? (qb >> 4) : (qb & 0xF);
+            w = d_fp16_to_f32(blk.d) * float(sc) * float(qv) - d_fp16_to_f32(blk.dmin) * float(mn);
         }
         int q = 0;
         if constexpr (IS_Q4_1) {
@@ -6616,7 +6651,7 @@ __global__ void k_dflash_conv_finish_add_rmsnorm(
     int gs = H / G;
     int nc = 2 * taps * G;
 
-    float s_reg[16];
+    float s_reg[32];
     float ss = 0.0f;
     int k_idx = 0;
     for (int c = tid; c < H; c += 256) {
@@ -6666,7 +6701,8 @@ __global__ void k_dflash_attn_causal_swa(
     const float* __restrict__ k_blk,       // [B, n_kv_heads, 128] FP32
     const float* __restrict__ v_blk,       // [B, n_kv_heads, 128] FP32
     float* __restrict__ out_buf,           // [B, n_q_heads, 128]
-    const int32_t* __restrict__ d_ctx_len, int B, int n_q_heads, int n_kv_heads, int swa_window)
+    const int32_t* __restrict__ d_ctx_len, int B, int n_q_heads, int n_kv_heads, int swa_window,
+    bool is_causal = true)
 {
     int qh = blockIdx.x;
     int t  = blockIdx.y;
@@ -6689,7 +6725,7 @@ __global__ void k_dflash_attn_causal_swa(
     if (c_start < 0) c_start = 0;
     int n_ctx = ctx_len - c_start;
     if (n_ctx < 0) n_ctx = 0;
-    int n_blk = t + 1; // causal within draft block (0..t)
+    int n_blk = is_causal ? (t + 1) : B; // causal (Qwen4) vs bidirectional diffusion (Muse Glimmer)
     int total_k = n_ctx + n_blk;
 
     float m_w = -1e30f;

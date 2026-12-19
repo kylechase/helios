@@ -952,9 +952,156 @@ inline std::string next_tool_call_id(size_t idx) {
     return "call_" + std::to_string(boot_ms) + "_" + std::to_string(n) + "_" + std::to_string(idx);
 }
 
+inline std::vector<ToolCall> parse_atem_tool_calls(const std::string& raw_content,
+                                                   const std::vector<JsonVal>& tools,
+                                                   std::string& cleaned_content) {
+    std::vector<ToolCall> calls;
+    cleaned_content.clear();
+    const std::string open_tag  = "<atem:function_calls>";
+    const std::string close_tag = "</atem:function_calls>";
+    size_t pos = 0;
+    while (pos < raw_content.size()) {
+        size_t s = raw_content.find(open_tag, pos);
+        if (s == std::string::npos) {
+            cleaned_content.append(raw_content, pos, raw_content.size() - pos);
+            break;
+        }
+        cleaned_content.append(raw_content, pos, s - pos);
+        size_t body_start = s + open_tag.size();
+        size_t e = raw_content.find(close_tag, body_start);
+        size_t next_pos = (e == std::string::npos) ? raw_content.size() : (e + close_tag.size());
+        std::string block = raw_content.substr(body_start, (e == std::string::npos ? raw_content.size() : e) - body_start);
+
+        bool parsed_any = false;
+        size_t icur = 0;
+        while (icur < block.size()) {
+            size_t is = block.find("<atem:invoke", icur);
+            if (is == std::string::npos) break;
+            size_t igt = block.find('>', is);
+            if (igt == std::string::npos) break;
+            std::string header = block.substr(is, igt - is);
+            std::string fname;
+            size_t np = header.find("name=\"");
+            if (np != std::string::npos) {
+                size_t ne = header.find('"', np + 6);
+                if (ne != std::string::npos) fname = header.substr(np + 6, ne - (np + 6));
+            }
+            size_t ie = block.find("</atem:invoke>", igt + 1);
+            if (ie == std::string::npos) ie = block.size();
+            if (!fname.empty()) {
+                std::string args_json = "{";
+                bool first_arg = true;
+                size_t pcur = igt + 1;
+                while (pcur < ie) {
+                    size_t ps = block.find("<atem:parameter", pcur);
+                    if (ps == std::string::npos || ps >= ie) break;
+                    size_t pgt = block.find('>', ps);
+                    if (pgt == std::string::npos || pgt >= ie) break;
+                    std::string phead = block.substr(ps, pgt - ps);
+                    std::string pname;
+                    size_t pnp = phead.find("name=\"");
+                    if (pnp != std::string::npos) {
+                        size_t pne = phead.find('"', pnp + 6);
+                        if (pne != std::string::npos) pname = phead.substr(pnp + 6, pne - (pnp + 6));
+                    }
+                    size_t pe = block.find("</atem:parameter>", pgt + 1);
+                    if (pe == std::string::npos || pe > ie) break;
+                    std::string pval = block.substr(pgt + 1, pe - (pgt + 1));
+                    if (!pname.empty()) {
+                        if (!first_arg) args_json += ",";
+                        first_arg = false;
+                        args_json += "\"" + json_escape(pname) + "\":" +
+                                     coerce_tool_param_json(fname, pname, pval, tools);
+                    }
+                    pcur = pe + 17;
+                }
+                args_json += "}";
+                ToolCall tc;
+                tc.id = next_tool_call_id(calls.size());
+                tc.name = std::move(fname);
+                tc.arguments = std::move(args_json);
+                calls.push_back(std::move(tc));
+                parsed_any = true;
+            }
+            icur = (ie < block.size()) ? (ie + 14) : block.size();
+        }
+        if (!parsed_any) cleaned_content.append(raw_content, s, next_pos - s);
+        pos = next_pos;
+    }
+    if (!calls.empty()) cleaned_content = trim_ws(cleaned_content);
+    return calls;
+}
+
+inline std::vector<ToolCall> parse_mistral_tool_calls(const std::string& raw_content,
+                                                      std::string& cleaned_content) {
+    std::vector<ToolCall> calls;
+    cleaned_content.clear();
+    const std::string tag = "[TOOL_CALLS]";
+    const std::string args_tag = "[ARGS]";
+    size_t pos = 0;
+    while (pos < raw_content.size()) {
+        size_t s = raw_content.find(tag, pos);
+        if (s == std::string::npos) {
+            cleaned_content.append(raw_content, pos, raw_content.size() - pos);
+            break;
+        }
+        cleaned_content.append(raw_content, pos, s - pos);
+        size_t name_start = s + tag.size();
+        size_t ap = raw_content.find(args_tag, name_start);
+        if (ap == std::string::npos) {
+            cleaned_content.append(raw_content, s, raw_content.size() - s);
+            break;
+        }
+        std::string fname = trim_ws(raw_content.substr(name_start, ap - name_start));
+        size_t jstart = ap + args_tag.size();
+        while (jstart < raw_content.size() && std::isspace((unsigned char)raw_content[jstart])) jstart++;
+        size_t jend = jstart;
+        if (jstart < raw_content.size() && (raw_content[jstart] == '{' || raw_content[jstart] == '[')) {
+            int depth = 0;
+            bool in_str = false, esc = false;
+            for (; jend < raw_content.size(); ++jend) {
+                char c = raw_content[jend];
+                if (in_str) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') in_str = false;
+                } else {
+                    if (c == '"') in_str = true;
+                    else if (c == '{' || c == '[') depth++;
+                    else if (c == '}' || c == ']') {
+                        depth--;
+                        if (depth == 0) { jend++; break; }
+                    }
+                }
+            }
+        } else {
+            size_t nxt = raw_content.find(tag, jstart);
+            jend = (nxt == std::string::npos) ? raw_content.size() : nxt;
+        }
+        std::string args = trim_ws(raw_content.substr(jstart, jend - jstart));
+        if (args.empty()) args = "{}";
+        if (!fname.empty()) {
+            ToolCall tc;
+            tc.id = next_tool_call_id(calls.size());
+            tc.name = std::move(fname);
+            tc.arguments = std::move(args);
+            calls.push_back(std::move(tc));
+        }
+        pos = jend;
+    }
+    if (!calls.empty()) cleaned_content = trim_ws(cleaned_content);
+    return calls;
+}
+
 inline std::vector<ToolCall> parse_qwen_tool_calls(const std::string& raw_content,
                                                    const std::vector<JsonVal>& tools,
                                                    std::string& cleaned_content) {
+    if (raw_content.find("<atem:function_calls>") != std::string::npos) {
+        return parse_atem_tool_calls(raw_content, tools, cleaned_content);
+    }
+    if (raw_content.find("[TOOL_CALLS]") != std::string::npos) {
+        return parse_mistral_tool_calls(raw_content, cleaned_content);
+    }
     std::vector<ToolCall> calls;
     cleaned_content.clear();
     const std::string open_tag = "<tool_call>";
@@ -1132,6 +1279,16 @@ public:
         } else if (state_ == State::JSON_BODY) {
             flush_json_block(buf_);
             buf_.clear();
+        } else if (state_ == State::ATEM_BODY) {
+            flush_atem_block(buf_);
+            buf_.clear();
+        } else if (state_ == State::MISTRAL_NAME) {
+            if (!buf_.empty()) emit_text("[TOOL_CALLS]" + buf_);
+            buf_.clear();
+        } else if (state_ == State::MISTRAL_ARGS) {
+            if (!buf_.empty()) emit_args(buf_);
+            buf_.clear();
+            finish_current_tool();
         } else if (state_ == State::IN_CALL_DETECT || state_ == State::XML_FUNC_NAME) {
             if (!buf_.empty()) emit_text("<tool_call>" + buf_);
             buf_.clear();
@@ -1152,7 +1309,10 @@ private:
         XML_PARAM_VAL_BUF,
         XML_AFTER_FUNC,
         JSON_BODY,
-        JSON_STREAM_ARGS
+        JSON_STREAM_ARGS,
+        ATEM_BODY,
+        MISTRAL_NAME,
+        MISTRAL_ARGS
     };
 
     const std::vector<JsonVal>& tools_;
@@ -1234,9 +1394,28 @@ private:
         emit_text("<tool_call>" + block + "</tool_call>");
     }
 
+    void flush_atem_block(const std::string& block) {
+        std::string wrapped = "<atem:function_calls>" + block + "</atem:function_calls>";
+        std::string cleaned;
+        auto parsed = parse_atem_tool_calls(wrapped, tools_, cleaned);
+        if (!parsed.empty()) {
+            for (const auto& tc : parsed) {
+                start_tool(tc.name);
+                emit_args(tc.arguments);
+                finish_current_tool();
+            }
+            return;
+        }
+        emit_text(wrapped);
+    }
+
     void process() {
         static const std::string kOpenTag      = "<tool_call>";
         static const std::string kCloseTag     = "</tool_call>";
+        static const std::string kAtemOpen     = "<atem:function_calls>";
+        static const std::string kAtemClose    = "</atem:function_calls>";
+        static const std::string kMistralOpen  = "[TOOL_CALLS]";
+        static const std::string kMistralArgs  = "[ARGS]";
         static const std::string kFuncOpen     = "<function=";
         static const std::string kFuncClose    = "</function>";
         static const std::string kParamOpen    = "<parameter=";
@@ -1244,17 +1423,91 @@ private:
 
         while (true) {
             if (state_ == State::TEXT) {
-                size_t p = buf_.find(kOpenTag);
+                size_t p_qwen = buf_.find(kOpenTag);
+                size_t p_atem = buf_.find(kAtemOpen);
+                size_t p_mist = buf_.find(kMistralOpen);
+                size_t p = std::min({p_qwen, p_atem, p_mist});
                 if (p != std::string::npos) {
                     if (p > 0) emit_text(buf_.substr(0, p));
-                    buf_.erase(0, p + kOpenTag.size());
-                    state_ = State::IN_CALL_DETECT;
+                    if (p == p_qwen) {
+                        buf_.erase(0, p + kOpenTag.size());
+                        state_ = State::IN_CALL_DETECT;
+                    } else if (p == p_atem) {
+                        buf_.erase(0, p + kAtemOpen.size());
+                        state_ = State::ATEM_BODY;
+                    } else {
+                        buf_.erase(0, p + kMistralOpen.size());
+                        state_ = State::MISTRAL_NAME;
+                    }
                     continue;
                 }
-                size_t hold = trailing_prefix_len(buf_, kOpenTag);
+                size_t hold = std::max({trailing_prefix_len(buf_, kOpenTag),
+                                        trailing_prefix_len(buf_, kAtemOpen),
+                                        trailing_prefix_len(buf_, kMistralOpen)});
                 if (buf_.size() > hold) {
                     emit_text(buf_.substr(0, buf_.size() - hold));
                     buf_.erase(0, buf_.size() - hold);
+                }
+                break;
+            }
+            if (state_ == State::ATEM_BODY) {
+                size_t ce = buf_.find(kAtemClose);
+                if (ce == std::string::npos) break;
+                std::string blk = buf_.substr(0, ce);
+                buf_.erase(0, ce + kAtemClose.size());
+                flush_atem_block(blk);
+                state_ = State::TEXT;
+                continue;
+            }
+            if (state_ == State::MISTRAL_NAME) {
+                size_t ap = buf_.find(kMistralArgs);
+                if (ap == std::string::npos) break;
+                std::string fname = trim_ws(buf_.substr(0, ap));
+                buf_.erase(0, ap + kMistralArgs.size());
+                start_tool(fname);
+                json_brace_depth_ = 0;
+                json_in_str_ = false;
+                json_esc_ = false;
+                state_ = State::MISTRAL_ARGS;
+                continue;
+            }
+            if (state_ == State::MISTRAL_ARGS) {
+                size_t i = 0;
+                if (json_brace_depth_ == 0) {
+                    while (i < buf_.size() && std::isspace((unsigned char)buf_[i])) i++;
+                    if (i > 0) buf_.erase(0, i);
+                    if (buf_.empty()) break;
+                }
+                size_t emit_end = 0;
+                bool done = false;
+                for (size_t k = 0; k < buf_.size(); ++k) {
+                    char c = buf_[k];
+                    if (json_in_str_) {
+                        if (json_esc_) json_esc_ = false;
+                        else if (c == '\\') json_esc_ = true;
+                        else if (c == '"') json_in_str_ = false;
+                    } else {
+                        if (c == '"') json_in_str_ = true;
+                        else if (c == '{' || c == '[') json_brace_depth_++;
+                        else if (c == '}' || c == ']') {
+                            json_brace_depth_--;
+                            if (json_brace_depth_ <= 0) {
+                                emit_end = k + 1;
+                                done = true;
+                                break;
+                            }
+                        }
+                    }
+                    emit_end = k + 1;
+                }
+                if (emit_end > 0) {
+                    emit_args(buf_.substr(0, emit_end));
+                    buf_.erase(0, emit_end);
+                }
+                if (done) {
+                    finish_current_tool();
+                    state_ = State::TEXT;
+                    continue;
                 }
                 break;
             }
@@ -1603,6 +1856,239 @@ inline std::string format_qwen4_prompt(const std::vector<ChatMessage>& msgs,
     return out;
 }
 
+enum class ChatFormat {
+    QWEN4        = 0,
+    MUSE_GLIMMER = 1,
+    NEMOCHONK    = 2
+};
+
+inline std::string muse_glimmer_esc(const std::string& v) {
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i + 1 < v.size() && v[i] == '<' && v[i + 1] == '|') {
+            out += "< |";
+            i++;
+        } else {
+            out.push_back(v[i]);
+        }
+    }
+    return out;
+}
+
+inline std::string format_muse_glimmer_prompt(const std::vector<ChatMessage>& msgs,
+                                              bool enable_thinking,
+                                              const std::vector<JsonVal>& tools = {},
+                                              const std::string& tool_choice = "auto",
+                                              const std::string& tool_choice_name = "",
+                                              const std::string& reasoning_effort = "",
+                                              const std::string& json_schema_str = "",
+                                              size_t* sys_boundary_byte_out = nullptr) {
+    std::string out = "<|begin_of_text|>";
+    bool active_tools = !tools.empty() && tool_choice != "none";
+    int strength = 32; // medium default
+    std::string eff = reasoning_effort;
+    for (char& c : eff) c = char(std::tolower((unsigned char)c));
+    if (!enable_thinking || eff == "off" || eff == "none" || eff == "low" || eff == "minimal") strength = 8;
+    else if (eff == "medium") strength = 32;
+    else if (eff == "high") strength = 256;
+    else if (eff == "xhigh" || eff == "max") strength = 512;
+
+    std::vector<std::string> sys_parts;
+    sys_parts.push_back("You are an open source large language model trained by Meta Superintelligence Labs");
+    sys_parts.push_back("Knowledge cutoff: 2026-02-28.");
+    size_t start_idx = 0;
+    if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+        if (!msgs[0].content.empty()) sys_parts.push_back(muse_glimmer_esc(msgs[0].content));
+        start_idx = 1;
+    }
+    if (active_tools) {
+        std::string td =
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+            "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+            "</atem:invoke>\n</atem:function_calls>\n\n"
+            "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+            "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+            "Here are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+        for (const auto& t : tools) {
+            const JsonVal& fn = t.has("function") ? t.at("function") : t;
+            std::string name = fn.has("name") ? fn.at("name").str : "";
+            if (tool_choice == "function" && !tool_choice_name.empty() && name != tool_choice_name) continue;
+            std::string desc = fn.has("description") ? fn.at("description").str : "";
+            std::string pstr = fn.has("parameters") ? json_stringify(fn.at("parameters"))
+                                                    : "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+            td += "\n{\"name\": \"" + json_escape(name) + "\", \"description\": \"" + json_escape(desc) +
+                  "\", \"parameters\": " + muse_glimmer_esc(pstr) + "}";
+        }
+        td += "\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+        if (tool_choice == "required") td += "\nYou MUST call at least one tool.";
+        else if (tool_choice == "function" && !tool_choice_name.empty()) td += "\nYou MUST call the function " + tool_choice_name + ".";
+        sys_parts.push_back(std::move(td));
+    }
+    if (!json_schema_str.empty()) {
+        sys_parts.push_back("In your final response to the user's latest message the output must adhere to the following json schema: " + muse_glimmer_esc(json_schema_str));
+    }
+    sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
+    {
+        std::string vr = "Use the appropriate recipient for each message:\n\n"
+                         "- \"self\": private reasoning and tool planning.\n"
+                         "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
+        std::string rec = "\"self\", \"commentary\"";
+        if (active_tools) {
+            std::string first_fn;
+            if (!tools.empty()) {
+                const JsonVal& fn = tools[0].has("function") ? tools[0].at("function") : tools[0];
+                if (fn.has("name")) first_fn = fn.at("name").str;
+            }
+            vr += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+            rec += ", \"[func_name] (e.g., " + (first_fn.empty() ? std::string("tool") : first_fn) + ")\"";
+        }
+        vr += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+              "# Valid recipients: " + rec + ", \"user\".";
+        sys_parts.push_back(std::move(vr));
+    }
+
+    out += "<|start|>system<|message|>";
+    for (size_t i = 0; i < sys_parts.size(); ++i) {
+        if (i) out += "\n\n";
+        out += sys_parts[i];
+    }
+    out += "<|eot|>";
+    if (sys_boundary_byte_out) *sys_boundary_byte_out = out.size();
+
+    for (size_t i = start_idx; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        bool same_next = (i + 1 < msgs.size() && msgs[i + 1].role == m.role);
+        std::string end_tok = same_next ? "<|eom|>" : "<|eot|>";
+        if (m.role == "system" || m.role == "developer") {
+            out += "<|start|>" + m.role + "<|message|>" + muse_glimmer_esc(m.content) + "<|eot|>";
+        } else if (m.role == "user") {
+            out += "<|start|>user<|message|>" + muse_glimmer_esc(m.content) + "<|eot|>";
+        } else if (m.role == "tool") {
+            std::string tname = m.tool_call_id;
+            for (size_t j = 0; j < i; ++j) {
+                for (const auto& tc : msgs[j].tool_calls) {
+                    if (!m.tool_call_id.empty() && tc.id == m.tool_call_id) tname = tc.name;
+                }
+            }
+            if (tname.empty()) tname = "tool";
+            out += "<|start|>tool " + tname + "<|message|><tool_output name=\"" + tname + "\">\n" +
+                   muse_glimmer_esc(m.content) + "\n</tool_output><|eot|>";
+        } else if (m.role == "assistant") {
+            if (!m.reasoning.empty()) {
+                out += "<|start|>assistant to=self<|message|>" + muse_glimmer_esc(m.reasoning) + "<|eom|>";
+            }
+            if (!m.tool_calls.empty()) {
+                if (!m.content.empty()) {
+                    out += "<|start|>assistant to=commentary<|message|>" + muse_glimmer_esc(m.content) + "<|eom|>";
+                }
+                for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
+                    const auto& tc = m.tool_calls[ti];
+                    out += "<|start|>assistant to=" + tc.name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + tc.name + "\">\n";
+                    JsonParser jp{tc.arguments, 0};
+                    JsonVal obj = jp.parse();
+                    if (obj.type == JsonVal::J_OBJ) {
+                        for (const auto& kv : obj.obj) {
+                            out += "<atem:parameter name=\"" + kv.first + "\">";
+                            if (kv.second.type == JsonVal::J_STR) out += muse_glimmer_esc(kv.second.str);
+                            else out += muse_glimmer_esc(json_stringify(kv.second));
+                            out += "</atem:parameter>\n";
+                        }
+                    }
+                    out += "</atem:invoke>\n</atem:function_calls>";
+                    out += (ti + 1 == m.tool_calls.size()) ? end_tok : "<|eom|>";
+                }
+            } else {
+                out += "<|start|>assistant to=user<|message|>" + muse_glimmer_esc(m.content) + "<|eot|>";
+            }
+        }
+    }
+    out += "<|start|>assistant";
+    return out;
+}
+
+inline std::string format_nemochonk_prompt(const std::vector<ChatMessage>& msgs,
+                                           bool enable_thinking,
+                                           const std::vector<JsonVal>& tools = {},
+                                           const std::string& tool_choice = "auto",
+                                           const std::string& tool_choice_name = "",
+                                           const std::string& reasoning_effort = "",
+                                           const std::string& json_schema_str = "",
+                                           size_t* sys_boundary_byte_out = nullptr) {
+    std::string out = "<s>";
+    bool active_tools = !tools.empty() && tool_choice != "none";
+    std::string eff = reasoning_effort;
+    for (char& c : eff) c = char(std::tolower((unsigned char)c));
+    if (!enable_thinking || eff == "off" || eff == "none" || eff == "low" || eff == "minimal" || eff.empty()) eff = "low";
+    else if (eff == "xhigh" || eff == "max") eff = "max";
+    else eff = "high";
+
+    bool first_user = true;
+    size_t sys_boundary = out.size();
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        if (m.role == "system" || m.role == "developer") {
+            out += "[SYSTEM_PROMPT]" + m.content + "[/SYSTEM_PROMPT]";
+            if (first_user) sys_boundary = out.size();
+        } else if (m.role == "user") {
+            if (first_user) {
+                first_user = false;
+                if (active_tools) {
+                    out += "[AVAILABLE_TOOLS][";
+                    bool first_t = true;
+                    for (const auto& t : tools) {
+                        const JsonVal& fn = t.has("function") ? t.at("function") : t;
+                        std::string name = fn.has("name") ? fn.at("name").str : "";
+                        if (tool_choice == "function" && !tool_choice_name.empty() && name != tool_choice_name) continue;
+                        if (!first_t) out += ", ";
+                        first_t = false;
+                        out += json_stringify(t);
+                    }
+                    out += "][/AVAILABLE_TOOLS]";
+                }
+                out += "[MODEL_SETTINGS]{";
+                if (!json_schema_str.empty()) {
+                    out += "\"json_schema\":" + json_schema_str + ",";
+                }
+                out += "\"reasoning_effort\":\"" + eff + "\"}[/MODEL_SETTINGS]";
+                sys_boundary = out.size();
+            }
+            out += "[INST]" + m.content + "[/INST]";
+        } else if (m.role == "assistant") {
+            if (!m.reasoning.empty()) out += "[THINK]" + m.reasoning + "[/THINK]";
+            out += m.content;
+            for (const auto& tc : m.tool_calls) {
+                out += "[TOOL_CALLS]" + tc.name + "[ARGS]" + (tc.arguments.empty() ? std::string("{}") : tc.arguments);
+            }
+            out += "</s>";
+        } else if (m.role == "tool") {
+            out += "[TOOL_RESULTS]" + m.content + "[/TOOL_RESULTS]";
+        }
+    }
+    if (sys_boundary_byte_out) *sys_boundary_byte_out = sys_boundary;
+    return out;
+}
+
+inline std::string format_chat_prompt(ChatFormat fmt,
+                                      const std::vector<ChatMessage>& msgs,
+                                      bool enable_thinking,
+                                      const std::vector<JsonVal>& tools = {},
+                                      const std::string& tool_choice = "auto",
+                                      const std::string& tool_choice_name = "",
+                                      const std::string& reasoning_effort = "",
+                                      const std::string& json_schema_str = "",
+                                      size_t* sys_boundary_byte_out = nullptr) {
+    if (fmt == ChatFormat::MUSE_GLIMMER) {
+        return format_muse_glimmer_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, json_schema_str, sys_boundary_byte_out);
+    }
+    if (fmt == ChatFormat::NEMOCHONK) {
+        return format_nemochonk_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, json_schema_str, sys_boundary_byte_out);
+    }
+    return format_qwen4_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, true, sys_boundary_byte_out);
+}
+
 } // namespace halo
 
 #include "anthropic_compat.hpp"
@@ -1626,6 +2112,7 @@ struct OpenAIServer {
     VisionHandlerFn mirage_vision_handler;
     bool mirage_enabled = false;
     std::string model_name = "helios";
+    ChatFormat  chat_format = ChatFormat::QWEN4;
     std::string default_reasoning_effort = "low"; // Qwen4 native: "off", "low", "high", "xhigh"
     halo::npu::NpuManager* npu = nullptr;
     halo::npu::NpuSupervisor* npu_sup = nullptr;
@@ -2695,7 +3182,7 @@ struct OpenAIServer {
             else if (root.has("content") && root.at("content").type == JsonVal::J_STR) text = root.at("content").str;
             else if (root.has("messages") && root.at("messages").type == JsonVal::J_ARR) {
                 auto msgs = parse_chat_messages(root.at("messages"));
-                text = format_qwen4_prompt(msgs, false);
+                text = format_chat_prompt(chat_format, msgs, false);
             }
             std::string mdl = (root.has("model") && root.at("model").type == JsonVal::J_STR && !root.at("model").str.empty())
                                   ? root.at("model").str : model_name;

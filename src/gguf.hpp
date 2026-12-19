@@ -26,6 +26,7 @@ enum GGMLType : uint32_t {
     GGML_Q6_K      = 14,
     GGML_IQ4_NL    = 20,
     GGML_BF16      = 30,
+    GGML_MXFP4     = 39,
     GGML_HALO_Q4_1    = 100, // Per-row SoA group-32 asymmetric 4-bit: qs[nb*16] + dm(__half2)[nb] (20 B/32)
     GGML_HALO_Q4_0    = 101, // Per-row SoA group-32 symmetric  4-bit: qs[nb*16] + d (__half) [nb] (18 B/32)
     GGML_HALO_Q8_0    = 102, // Per-row SoA lossless group-32 8-bit:   qs[nb*32] + d (__half) [nb] (34 B/32, 16B+ aligned!)
@@ -79,6 +80,10 @@ struct block_iq4_nl {
     uint16_t d;
     uint8_t  qs[16];
 };
+struct block_mxfp4 {
+    uint8_t  e;      // E8M0 shared exponent
+    uint8_t  qs[16]; // 32 packed 4-bit E2M1 nibbles (low=0..15, high=16..31)
+};
 #pragma pack(pop)
 
 static_assert(sizeof(block_q4_0)   == 18,  "block_q4_0 size");
@@ -88,6 +93,7 @@ static_assert(sizeof(block_q4_K)   == 144, "block_q4_K size");
 static_assert(sizeof(block_q5_K)   == 176, "block_q5_K size");
 static_assert(sizeof(block_q6_K)   == 210, "block_q6_K size");
 static_assert(sizeof(block_iq4_nl) == 18,  "block_iq4_nl size");
+static_assert(sizeof(block_mxfp4)  == 17,  "block_mxfp4 size");
 
 inline size_t ggml_block_elems(uint32_t t) {
     switch (t) {
@@ -98,6 +104,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_Q5_1:      return 32;
         case GGML_Q8_0:      return 32;
         case GGML_IQ4_NL:    return 32;
+        case GGML_MXFP4:     return 32;
         case GGML_HALO_Q4_1:    return 32;
         case GGML_HALO_Q4_0:    return 32;
         case GGML_HALO_Q8_0:    return 32;
@@ -119,6 +126,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_Q5_1:      return sizeof(block_q5_1);
         case GGML_Q8_0:      return sizeof(block_q8_0);
         case GGML_IQ4_NL:    return sizeof(block_iq4_nl);
+        case GGML_MXFP4:     return sizeof(block_mxfp4);
         case GGML_HALO_Q4_1:    return 20;
         case GGML_HALO_Q4_0:    return 18;
         case GGML_HALO_Q8_0:    return 34;
@@ -162,6 +170,30 @@ inline float fp16_to_fp32_host(uint16_t h) {
 static constexpr int8_t KVALUES_IQ4NL_HOST[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
+
+static constexpr int8_t KVALUES_MXFP4_HOST[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+inline float e8m0_to_fp32_half_host(uint8_t x) {
+    uint32_t bits = (x < 2) ? (0x00200000u << x) : (uint32_t(x - 1) << 23);
+    float out;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+inline void dequant_row_mxfp4_host(const void* src, float* dst, int64_t k) {
+    const auto* b = reinterpret_cast<const block_mxfp4*>(src);
+    int64_t nb = k / 32;
+    for (int64_t i = 0; i < nb; ++i) {
+        float d = e8m0_to_fp32_half_host(b[i].e);
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q = b[i].qs[j];
+            dst[i * 32 + j]      = d * float(KVALUES_MXFP4_HOST[q & 0x0Fu]);
+            dst[i * 32 + j + 16] = d * float(KVALUES_MXFP4_HOST[q >> 4]);
+        }
+    }
+}
 
 inline void dequant_row_q8_0_host(const void* src, float* dst, int64_t k) {
     const auto* b = reinterpret_cast<const block_q8_0*>(src);
@@ -292,6 +324,7 @@ struct GGUFFile {
     std::unordered_map<std::string, uint64_t> kv_u64;
     std::unordered_map<std::string, int64_t>  kv_i64;
     std::unordered_map<std::string, double>   kv_f64;
+    std::unordered_map<std::string, std::string> kv_str;
     std::unordered_map<std::string, std::vector<uint64_t>> kv_u64_arr;
     std::unordered_map<std::string, std::vector<int64_t>>  kv_i64_arr;
     std::unordered_map<std::string, TensorView> tensors;
@@ -411,25 +444,33 @@ struct GGUFFile {
                     read_bytes(token_type.data(), cnt * 4);
                 } else if (et == 10 || et == 4 || et == 7) {
                     std::vector<uint64_t> arr;
-                    if (cnt <= 1024) arr.reserve(cnt);
+                    std::vector<int64_t>  iarr;
+                    if (cnt <= 1024) { arr.reserve(cnt); iarr.reserve(cnt); }
                     for (uint64_t j = 0; j < cnt; ++j) {
                         uint64_t v = 0;
                         if (et == 10) read_bytes(&v, 8);
                         else if (et == 4) { uint32_t t; read_bytes(&t, 4); v = t; }
                         else { uint8_t t; read_bytes(&t, 1); v = t; }
-                        if (cnt <= 1024) arr.push_back(v);
+                        if (cnt <= 1024) { arr.push_back(v); iarr.push_back(int64_t(v)); }
                     }
-                    if (cnt <= 1024 && merge_kv) kv_u64_arr[key] = std::move(arr);
+                    if (cnt <= 1024 && merge_kv) {
+                        kv_u64_arr[key] = std::move(arr);
+                        kv_i64_arr[key] = std::move(iarr);
+                    }
                 } else if (et == 5 || et == 11) {
-                    std::vector<int64_t> arr;
-                    if (cnt <= 1024) arr.reserve(cnt);
+                    std::vector<int64_t>  arr;
+                    std::vector<uint64_t> uarr;
+                    if (cnt <= 1024) { arr.reserve(cnt); uarr.reserve(cnt); }
                     for (uint64_t j = 0; j < cnt; ++j) {
                         int64_t v = 0;
                         if (et == 11) read_bytes(&v, 8);
                         else { int32_t t; read_bytes(&t, 4); v = t; }
-                        if (cnt <= 1024) arr.push_back(v);
+                        if (cnt <= 1024) { arr.push_back(v); uarr.push_back(uint64_t(v)); }
                     }
-                    if (cnt <= 1024 && merge_kv) kv_i64_arr[key] = std::move(arr);
+                    if (cnt <= 1024 && merge_kv) {
+                        kv_i64_arr[key] = std::move(arr);
+                        kv_u64_arr[key] = std::move(uarr);
+                    }
                 } else {
                     for (uint64_t j = 0; j < cnt; ++j) skip_scalar(et);
                 }
@@ -462,6 +503,9 @@ struct GGUFFile {
                 if (vt == 6) { float t; read_bytes(&t, 4); v = t; }
                 else read_bytes(&v, 8);
                 if (merge_kv) kv_f64[key] = v;
+            } else if (vt == 8) {
+                std::string s = read_str();
+                if (merge_kv && s.size() <= 65536) kv_str[key] = std::move(s);
             } else {
                 skip_scalar(vt);
             }
@@ -557,6 +601,17 @@ struct GGUFFile {
 
     void open_merge(const std::string& path) {
         open_one_file(path, false, true, false, false);
+    }
+
+    static std::string peek_architecture(const std::string& path) {
+        try {
+            GGUFFile tmp;
+            tmp.open_one_file(path, false, false, true, false);
+            auto it = tmp.kv_str.find("general.architecture");
+            return (it != tmp.kv_str.end()) ? it->second : "";
+        } catch (...) {
+            return "";
+        }
     }
 
     bool has(const std::string& name) const {
