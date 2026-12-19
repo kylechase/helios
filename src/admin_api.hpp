@@ -1832,6 +1832,7 @@ private:
         active_logs().remove_listener(lid);
     }
 
+public:
     // Handle GET /v1/realtime WebSocket upgrade (ASR + Chat LLM + TTS bidirectional pipeline)
     bool handle_realtime_ws(OpenAIServer& srv,
                             int fd,
