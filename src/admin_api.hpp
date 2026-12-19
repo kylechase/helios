@@ -1,6 +1,7 @@
 #pragma once
 #include "auth_audit.hpp"
 #include "batch_manager.hpp"
+#include "bench_runner.hpp"
 #include "config_store.hpp"
 #include "gguf_tokenizer_cache.hpp"
 #include "http_proxy.hpp"
@@ -8,7 +9,9 @@
 #include "model_orchestrator.hpp"
 #include "model_puller.hpp"
 #include "observability.hpp"
+#include "openapi_docs.hpp"
 #include "realtime_ws.hpp"
+#include "response_cache.hpp"
 #include "server.hpp"
 #include "sys_telemetry.hpp"
 #include "web_assets.hpp"
@@ -98,6 +101,8 @@ public:
     ModelPullManager        puller;
     ObservabilityManager    obs;
     BatchManager            batches;
+    BenchmarkManager        bench;
+    ResponseCache           resp_cache;
     std::string             data_dir;
     std::string             ui_dir;                 // optional --ui-dir live override
     std::string             version_str = "helios-2.0";
@@ -126,7 +131,10 @@ public:
         audit.init(data_dir + "/audit_logs.jsonl", size_t(st.log_max_entries),
                    st.log_max_file_mb, st.log_max_backups, st.log_retention_days);
         obs.init(data_dir);
+        puller.init(data_dir);
         batches.init(data_dir, batches.local_port);
+        bench.init(data_dir, bench.local_port > 0 ? bench.local_port : batches.local_port);
+        resp_cache.init(data_dir);
         puller.on_completed = [this](const PullJob& j) {
             if (!orchestrator || !j.auto_register) return;
             auto cfg = orchestrator->get_config();
@@ -1050,6 +1058,157 @@ public:
             send_api_json(fd, ok ? 200 : 404, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return true;
         }
+        // --- Benchmark & Model Comparison Suite ---
+        if (method == "GET" && path == "/api/bench/runs") {
+            send_api_json(fd, 200, bench.runs_json());
+            return true;
+        }
+        if (method == "POST" && path == "/api/bench/run") {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string model = (root.type == JsonVal::J_OBJ && root.has("model") && root.at("model").type == JsonVal::J_STR)
+                                    ? root.at("model").str : "";
+            if (model.empty() && orchestrator) model = orchestrator->find_ready_chat_model();
+            if (model.empty()) model = standalone_model_id;
+            if (model.empty()) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Missing 'model' to benchmark\"}}");
+                return true;
+            }
+            std::string suite = (root.type == JsonVal::J_OBJ && root.has("suite") && root.at("suite").type == JsonVal::J_STR)
+                                    ? root.at("suite").str : "quick";
+            int max_tok = (root.type == JsonVal::J_OBJ && root.has("max_tokens") && root.at("max_tokens").type == JsonVal::J_NUM)
+                              ? int(root.at("max_tokens").num) : 96;
+            std::string auth_hdr;
+            auto ait = headers_lower.find("authorization");
+            if (ait != headers_lower.end()) auth_hdr = ait->second;
+            else {
+                auto cit = headers_lower.find("cookie");
+                if (cit != headers_lower.end()) {
+                    size_t sp = cit->second.find("helios_session=");
+                    if (sp != std::string::npos) {
+                        size_t se = cit->second.find(';', sp);
+                        std::string st = cit->second.substr(sp + 15, se == std::string::npos ? std::string::npos : se - sp - 15);
+                        if (!st.empty()) auth_hdr = "Bearer " + st;
+                    }
+                }
+            }
+            std::string rid = bench.start_run(model, suite, max_tok, auth_hdr);
+            std::string run_json;
+            if (bench.get_run_json(rid, run_json)) {
+                send_api_json(fd, 202, run_json);
+            } else {
+                send_api_json(fd, 202, "{\"id\":\"" + json_escape(rid) + "\",\"status\":\"running\"}");
+            }
+            return true;
+        }
+        if (method == "DELETE" && path.rfind("/api/bench/runs/", 0) == 0 && path.size() > 16) {
+            std::string rid = path.substr(16);
+            bool ok = bench.delete_run(rid);
+            send_api_json(fd, ok ? 200 : 404, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return true;
+        }
+        // --- Exact Deterministic Response Cache & Inspector ---
+        if (method == "GET" && path == "/api/cache/config") {
+            send_api_json(fd, 200, resp_cache.config_json());
+            return true;
+        }
+        if (method == "PUT" && path == "/api/cache/config") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            if (!resp_cache.update_config_from_json(jp.parse())) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Invalid cache config JSON\"}}");
+                return true;
+            }
+            send_api_json(fd, 200, resp_cache.config_json());
+            return true;
+        }
+        if (method == "GET" && path == "/api/cache/entries") {
+            send_api_json(fd, 200, resp_cache.entries_json());
+            return true;
+        }
+        if (method == "POST" && path == "/api/cache/clear") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal j = jp.parse();
+            bool inc_pinned = (j.type == JsonVal::J_OBJ && j.has("include_pinned") && j.at("include_pinned").type == JsonVal::J_BOOL && j.at("include_pinned").b);
+            size_t removed = resp_cache.clear(inc_pinned);
+            send_api_json(fd, 200, "{\"ok\":true,\"removed\":" + std::to_string(removed) + "}");
+            return true;
+        }
+        if (path.rfind("/api/cache/entries/", 0) == 0 && path.size() > 19) {
+            std::string rest = path.substr(19);
+            size_t sl = rest.find('/');
+            std::string key = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+            std::string act = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+            if (method == "POST" && act == "pin") {
+                if (!require_admin()) return true;
+                JsonParser jp{body, 0};
+                JsonVal j = jp.parse();
+                bool pin = !(j.type == JsonVal::J_OBJ && j.has("pinned") && j.at("pinned").type == JsonVal::J_BOOL && !j.at("pinned").b);
+                bool ok = resp_cache.set_pin(key, pin);
+                send_api_json(fd, ok ? 200 : 404, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"pinned\":" + (pin ? "true" : "false") + "}");
+                return true;
+            }
+            if (method == "DELETE" && act.empty()) {
+                if (!require_admin()) return true;
+                bool ok = resp_cache.erase(key);
+                send_api_json(fd, ok ? 200 : 404, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+                return true;
+            }
+        }
+        // --- Ops Backup & Restore ---
+        if (method == "GET" && path == "/api/ops/backup") {
+            if (!require_admin()) return true;
+            std::ostringstream o;
+            o << "{\"version\":\"helios-backup-1\",\"exported_ms\":"
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::system_clock::now().time_since_epoch()).count()
+              << ",\"alerts\":" << obs.config_json()
+              << ",\"response_cache\":" << resp_cache.config_json()
+              << ",\"benchmarks\":" << bench.runs_json();
+            if (orchestrator) {
+                o << ",\"hub_config\":" << json_stringify(hub_config_to_json(orchestrator->get_config()));
+            }
+            o << "}";
+            send_api_json(fd, 200, o.str(), "Content-Disposition: attachment; filename=\"helios-backup.json\"\r\n");
+            return true;
+        }
+        if (method == "POST" && path == "/api/ops/restore") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Invalid backup JSON\"}}");
+                return true;
+            }
+            bool restored_alerts = false, restored_cache = false, restored_bench = false, restored_hub = false;
+            std::string hub_err;
+            if (root.has("alerts") && root.at("alerts").type == JsonVal::J_OBJ) {
+                restored_alerts = obs.update_config_from_json(root.at("alerts"));
+            }
+            if (root.has("response_cache") && root.at("response_cache").type == JsonVal::J_OBJ) {
+                restored_cache = resp_cache.update_config_from_json(root.at("response_cache"));
+            }
+            if (root.has("benchmarks") && root.at("benchmarks").type == JsonVal::J_OBJ) {
+                bench.import_runs_from_json(root.at("benchmarks"));
+                restored_bench = true;
+            }
+            if (orchestrator && root.has("hub_config") && root.at("hub_config").type == JsonVal::J_OBJ) {
+                HubConfig nc;
+                if (hub_config_from_json_str(json_stringify(root.at("hub_config")), nc, hub_err)) {
+                    restored_hub = orchestrator->reload_config(nc, true, hub_err);
+                }
+            }
+            std::ostringstream o;
+            o << "{\"ok\":true,\"restored\":{\"alerts\":" << (restored_alerts ? "true" : "false")
+              << ",\"response_cache\":" << (restored_cache ? "true" : "false")
+              << ",\"benchmarks\":" << (restored_bench ? "true" : "false")
+              << ",\"hub_config\":" << (restored_hub ? "true" : "false") << "}";
+            if (!hub_err.empty()) o << ",\"hub_error\":\"" << json_escape(hub_err) << "\"";
+            o << "}";
+            send_api_json(fd, 200, o.str());
+            return true;
+        }
 
         // Hub-only management endpoints below
         if (!orchestrator) {
@@ -1457,6 +1616,29 @@ public:
         }
         if (req_model.empty()) return false;
 
+        // Exact Deterministic Response Cache lookup (serves instantly before waking/swapping GPU workers!)
+        std::string rcache_key, rcache_model, rcache_preview;
+        bool rcache_eligible = resp_cache.compute_cache_key(path, body, headers_lower, rcache_key, rcache_model, rcache_preview);
+        if (rcache_eligible) {
+            std::string cached_resp;
+            int cached_status = 200;
+            if (resp_cache.lookup(rcache_key, cached_resp, cached_status)) {
+                send_api_json(fd, cached_status, cached_resp, "X-Helios-Cache: HIT\r\n");
+                metrics.record_http_request(req_model, path, cached_status, "cache", 0.1, 0.1, 0, 0);
+                TraceSpan sp;
+                auto tpit = headers_lower.find("traceparent");
+                if (tpit != headers_lower.end()) parse_w3c_traceparent(tpit->second, sp.trace_id, sp.parent_span_id);
+                sp.name = method + " " + path + " [cache-hit]";
+                sp.endpoint = path;
+                sp.model = req_model;
+                sp.remote_node = "response-cache";
+                sp.http_status = cached_status;
+                sp.duration_ms = 0.1;
+                obs.record_span(std::move(sp));
+                return true;
+            }
+        }
+
         std::string resolved = orchestrator->resolve_model_id(req_model);
         if (resolved.empty()) {
             // Let local NPU or Mirage handle it if not in orchestrator config; otherwise if it's chat/completions return 404
@@ -1787,13 +1969,46 @@ public:
         }
 
         HttpResponseTap tap(size_t(auth_st.log_max_body_chars));
+        std::string rcache_raw;
         bool ok = http_proxy_stream(
             fd, lease.host, lease.port, method, path, headers_lower, fwd_body,
             5000, 600000,
-            [&](const char* data, size_t len) { tap.feed(data, len); });
+            [&](const char* data, size_t len) {
+                tap.feed(data, len);
+                if (rcache_eligible && rcache_raw.size() < 600000ULL) {
+                    rcache_raw.append(data, len);
+                }
+            });
         orchestrator->release(lease.model_id);
 
         tap.apply_to(audit_entry);
+        if (ok && rcache_eligible && audit_entry.status == 200 && !rcache_raw.empty()) {
+            size_t sep = rcache_raw.find("\r\n\r\n");
+            if (sep != std::string::npos) {
+                std::string hdrs = to_lower_copy(rcache_raw.substr(0, sep));
+                std::string up_body = rcache_raw.substr(sep + 4);
+                if (hdrs.find("transfer-encoding:") != std::string::npos && hdrs.find("chunked") != std::string::npos) {
+                    std::string dec;
+                    size_t p = 0;
+                    while (p < up_body.size()) {
+                        size_t crlf = up_body.find("\r\n", p);
+                        if (crlf == std::string::npos) break;
+                        size_t csz = 0;
+                        try { csz = std::stoull(up_body.substr(p, crlf - p), nullptr, 16); } catch (...) { break; }
+                        if (csz == 0) break;
+                        p = crlf + 2;
+                        if (p + csz > up_body.size()) break;
+                        dec.append(up_body, p, csz);
+                        p += csz + 2;
+                    }
+                    up_body = std::move(dec);
+                }
+                if (!up_body.empty() && up_body[0] == '{') {
+                    resp_cache.store(rcache_key, rcache_model.empty() ? lease.model_id : rcache_model,
+                                     path, rcache_preview, 200, up_body);
+                }
+            }
+        }
         if (!ok) {
             if (prof && prof->runner == "proxy") {
                 orchestrator->mark_remote_node_unhealthy(lease.host, lease.port);
@@ -1847,6 +2062,16 @@ public:
                   const std::string& path,
                   const std::map<std::string, std::string>& headers_lower) {
         if (method != "GET" && method != "HEAD") return false;
+        if (path == "/openapi.json") {
+            std::string spec = build_openapi_31_json();
+            OpenAIServer::send_response(fd, 200, "application/json; charset=utf-8", method == "HEAD" ? "" : spec, false);
+            return true;
+        }
+        if (path == "/docs" || path == "/docs/") {
+            std::string html = build_interactive_docs_html();
+            OpenAIServer::send_response(fd, 200, "text/html; charset=utf-8", method == "HEAD" ? "" : html, false);
+            return true;
+        }
         if (path.rfind("/api/", 0) == 0 || path.rfind("/v1/", 0) == 0) return false;
         if (path.find("..") != std::string::npos) return false;
 

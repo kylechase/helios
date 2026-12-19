@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
+import { DiagnosticsOpsPanels } from '../components/DiagnosticsOpsPanels';
 import type { TelemetryPoint } from '../hooks/useHeliosEvents';
 import type { LogEntry, ManagedModel, SystemTelemetry } from '../types/helios';
 
@@ -673,6 +674,9 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
           </div>
         </section>
       )}
+
+      {/* Benchmarks, Response Cache Inspector, Ops Backup/Restore & API Docs */}
+      <DiagnosticsOpsPanels models={models} />
 
       {/* Live Engine Console */}
       <section className="h-panel overflow-hidden flex flex-col">

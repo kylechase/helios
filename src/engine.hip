@@ -8,6 +8,7 @@
 #include "prefix_disk_cache.hpp"
 #include "speculative_policy.hpp"
 #include "json_schema_constraint.hpp"
+#include "paged_kv.hpp"
 #include "sampling_utils.hpp"
 #include "lora.hpp"
 #include "dflash.hpp"
@@ -4233,6 +4234,63 @@ struct Qwen4Engine {
         }
     }
 
+    // Clone saved prefix state + QSA KV/indexer blocks directly GPU-to-GPU from peer slot `src_sid` -> `dst_sid`.
+    bool clone_prefix_cache_from_peer(int dst_sid, int src_sid) {
+        if (!has_slot1 || dst_sid == src_sid || dst_sid < 0 || dst_sid > 1 || src_sid < 0 || src_sid > 1) return false;
+        if (cached_prefix_tokens[src_sid].empty() || !d_cache_mtp_h[src_sid] || !d_cache_mtp_h[dst_sid]) return false;
+        const size_t n_tok = cached_prefix_tokens[src_sid].size();
+        if (n_tok == 0 || int(n_tok) >= max_ctx) return false;
+        cached_prefix_tokens[dst_sid] = cached_prefix_tokens[src_sid];
+        cached_mtp_kv_len[dst_sid]    = cached_mtp_kv_len[src_sid];
+        HIP_CHECK(hipMemcpyAsync(d_cache_mtp_h[dst_sid], d_cache_mtp_h[src_sid], size_t(hc_dim) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_cache_ple_conv[dst_sid], d_cache_ple_conv[src_sid], size_t(9) * hc_dim * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        for (int il = 0; il < n_layer; ++il) {
+            if (layers[il].is_recr) {
+                HIP_CHECK(hipMemcpyAsync(d_cache_gdn_conv[dst_sid][il], d_cache_gdn_conv[src_sid][il], size_t(3) * gdn_qkv_dim * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_cache_gdn_ssm[dst_sid][il],  d_cache_gdn_ssm[src_sid][il],  size_t(128) * 128 * gdn_n_vh * sizeof(float), hipMemcpyDeviceToDevice, stream));
+            } else {
+                if (kv_q8) {
+                    auto* dk = (dst_sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                    auto* sk = (src_sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                    auto* dv = (dst_sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                    auto* sv = (src_sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                    auto* dks = (dst_sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                    auto* sks = (src_sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                    auto* dvs = (dst_sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                    auto* svs = (src_sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                    HIP_CHECK(hipMemcpyAsync(dk, sk, n_tok * size_t(qsa_n_kv) * 256, hipMemcpyDeviceToDevice, stream));
+                    HIP_CHECK(hipMemcpyAsync(dv, sv, n_tok * size_t(qsa_n_kv) * 256, hipMemcpyDeviceToDevice, stream));
+                    HIP_CHECK(hipMemcpyAsync(dks, sks, n_tok * size_t(qsa_n_kv) * 8 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                    HIP_CHECK(hipMemcpyAsync(dvs, svs, n_tok * size_t(qsa_n_kv) * 8 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                } else {
+                    auto* dk = (dst_sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                    auto* sk = (src_sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                    auto* dv = (dst_sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                    auto* sv = (src_sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                    HIP_CHECK(hipMemcpyAsync(dk, sk, n_tok * size_t(qsa_n_kv) * 256 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                    HIP_CHECK(hipMemcpyAsync(dv, sv, n_tok * size_t(qsa_n_kv) * 256 * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+                }
+                auto* dir = (dst_sid == 0) ? d_idx_raw_caches[il]  : s1_idx_raw_caches[il];
+                auto* sir = (src_sid == 0) ? d_idx_raw_caches[il]  : s1_idx_raw_caches[il];
+                auto* dip = (dst_sid == 0) ? d_idx_pool_caches[il] : s1_idx_pool_caches[il];
+                auto* sip = (src_sid == 0) ? d_idx_pool_caches[il] : s1_idx_pool_caches[il];
+                HIP_CHECK(hipMemcpyAsync(dir, sir, n_tok * 128 * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                size_t n_pool = (n_tok + 3) / 4;
+                if (n_pool > 0) HIP_CHECK(hipMemcpyAsync(dip, sip, n_pool * 128 * sizeof(float), hipMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (dflash_enabled && !d_df_cache_k[dst_sid].empty() && !d_df_cache_k[src_sid].empty()) {
+            cached_dflash_kv_pos[dst_sid] = cached_dflash_kv_pos[src_sid];
+            size_t kv_bytes = size_t(dflash_ckpt.cfg.sliding_window) * dflash_ckpt.cfg.num_key_value_heads * dflash_ckpt.cfg.head_dim * sizeof(uint16_t);
+            for (int l = 0; l < dflash_ckpt.cfg.num_hidden_layers; ++l) {
+                HIP_CHECK(hipMemcpyAsync(d_df_cache_k[dst_sid][l], d_df_cache_k[src_sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
+                HIP_CHECK(hipMemcpyAsync(d_df_cache_v[dst_sid][l], d_df_cache_v[src_sid][l], kv_bytes, hipMemcpyDeviceToDevice, stream));
+            }
+        }
+        restore_prefix_cache(dst_sid);
+        return true;
+    }
+
     // Snapshot slot `sid` current state into a contiguous shared payload buffer (FP16 or Q8_0 KV).
     std::shared_ptr<std::vector<uint8_t>> snapshot_slot_payload(int sid, uint32_t& out_recr, uint32_t& out_attn) {
         const auto& hist = (sid == 0) ? token_history : s1_token_history;
@@ -5041,13 +5099,14 @@ struct ServerScheduler {
     DraftCostModel draft_cost_model;
     ServerMetrics metrics;
     CompiledGrammarMaskCache grammar_mask_cache;
+    PagedKvBlockPool paged_kv;
     int interleave_chunk = 1024;
     int interleave_decode_steps = 2;
     std::vector<float> h_full_logits; // lazily allocated only when constrained top-32 misses
     std::atomic<bool> stop_flag{false};
     std::thread worker;
 
-    explicit ServerScheduler(Qwen4Engine& e) : eng(e) {
+    explicit ServerScheduler(Qwen4Engine& e) : eng(e), paged_kv(std::max<int32_t>(128, (e.max_ctx * 4) / 64), 64) {
         if (const char* v = std::getenv("HELIOS_PREFILL_CHUNK")) {
             int c = std::atoi(v);
             if (c >= 128 && c <= 4096) interleave_chunk = (c / 64) * 64;
@@ -5156,6 +5215,7 @@ struct ServerScheduler {
         s.pf_img_storage.clear();
         s.pf_img_map.clear();
         s.active = false;
+        paged_kv.release_slot(sid);
     }
 
     void cancel_slot(int sid) {
@@ -5325,11 +5385,20 @@ struct ServerScheduler {
 
         int start_pos = 0;
         const bool use_cache = (s.lora_idx < 0) && s.job->req.cache_prompt && !has_images;
+        (void)paged_kv.bind_slot_prompt(sid, prompt_ids);
         if (use_cache && !eng.cached_prefix_tokens[sid].empty() &&
             prompt_ids.size() > eng.cached_prefix_tokens[sid].size() &&
             std::equal(eng.cached_prefix_tokens[sid].begin(), eng.cached_prefix_tokens[sid].end(), prompt_ids.begin()))
         {
             eng.restore_prefix_cache(sid);
+            start_pos = int(eng.cached_prefix_tokens[sid].size());
+            s.st.cached_n = start_pos;
+        } else if (use_cache && eng.has_slot1 &&
+                   !eng.cached_prefix_tokens[1 - sid].empty() &&
+                   prompt_ids.size() > eng.cached_prefix_tokens[1 - sid].size() &&
+                   std::equal(eng.cached_prefix_tokens[1 - sid].begin(), eng.cached_prefix_tokens[1 - sid].end(), prompt_ids.begin()) &&
+                   eng.clone_prefix_cache_from_peer(sid, 1 - sid))
+        {
             start_pos = int(eng.cached_prefix_tokens[sid].size());
             s.st.cached_n = start_pos;
         } else {
@@ -6696,6 +6765,7 @@ int main(int argc, char** argv) {
             return admin.serve_ui(cfd, m, p, hdrs);
         };
         admin.batches.local_port = port;
+        admin.bench.local_port = port;
         srv.realtime_ws_handler = [&](int cfd, const std::string& q,
                                       const std::map<std::string, std::string>& hdrs) {
             return admin.handle_realtime_ws(srv, cfd, q, hdrs);
@@ -6772,7 +6842,17 @@ int main(int argc, char** argv) {
         halo::OpenAIServer srv;
         srv.model_name = model_alias;
         srv.default_reasoning_effort = default_reasoning_effort;
-        srv.memory_json_provider = [&]() { return eng.memory_json(); };
+        srv.memory_json_provider = [&]() {
+            std::string base = eng.memory_json();
+            if (!base.empty() && base.back() == '}') {
+                base.pop_back();
+                base += ",\"paged_kv\":" + sched.paged_kv.stats_json() +
+                        ",\"grammar_cache\":{\"entries\":" + std::to_string(sched.grammar_mask_cache.size()) +
+                        ",\"hits\":" + std::to_string(sched.grammar_mask_cache.hits()) +
+                        ",\"misses\":" + std::to_string(sched.grammar_mask_cache.misses()) + "}}";
+            }
+            return base;
+        };
         srv.loras_json_provider  = [&]() { return eng.loras_json(); };
         srv.metrics_provider = [&]() {
             std::ostringstream extra;
@@ -6819,6 +6899,13 @@ int main(int argc, char** argv) {
                       << "# TYPE helios_disk_cache_tokens_restored_total counter\n"
                       << "helios_disk_cache_tokens_restored_total " << restored << "\n";
             }
+            extra << sched.paged_kv.render_prometheus();
+            extra << "# HELP helios_grammar_cache_hits_total CompiledGrammarMaskCache hit count.\n"
+                  << "# TYPE helios_grammar_cache_hits_total counter\n"
+                  << "helios_grammar_cache_hits_total " << sched.grammar_mask_cache.hits() << "\n"
+                  << "# HELP helios_grammar_cache_misses_total CompiledGrammarMaskCache miss count.\n"
+                  << "# TYPE helios_grammar_cache_misses_total counter\n"
+                  << "helios_grammar_cache_misses_total " << sched.grammar_mask_cache.misses() << "\n";
             return sched.metrics.render_prometheus(extra.str());
         };
         if (npu_isolated && !npu_cfg.requested_models.empty()) srv.npu_sup = &npu_sup;
@@ -6889,6 +6976,7 @@ int main(int argc, char** argv) {
             return standalone_admin.serve_ui(cfd, m, p, hdrs);
         };
         standalone_admin.batches.local_port = port;
+        standalone_admin.bench.local_port = port;
         srv.realtime_ws_handler = [&](int cfd, const std::string& q,
                                       const std::map<std::string, std::string>& hdrs) {
             return standalone_admin.handle_realtime_ws(srv, cfd, q, hdrs);
