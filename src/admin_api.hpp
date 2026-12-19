@@ -927,7 +927,60 @@ public:
                 send_api_json(fd, 200, "{\"hub_mode\":false,\"config\":" + json_stringify(hub_config_to_json(empty)) + "}");
                 return true;
             }
+            if (path == "/api/routes" && method == "GET") {
+                send_api_json(fd, 200, "{\"hub_mode\":false,\"routes\":[],\"remote_pools\":[],\"models\":[]}");
+                return true;
+            }
             send_api_json(fd, 409, "{\"error\":{\"message\":\"Helios is running in single-model --serve mode. Start with --config <helios.json> to enable multi-model Hub orchestration.\"}}");
+            return true;
+        }
+
+        if (method == "GET" && path == "/api/routes") {
+            send_api_json(fd, 200, orchestrator->routes_and_pools_json());
+            return true;
+        }
+        if (method == "PUT" && path == "/api/routes") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ || !root.has("routes") || root.at("routes").type != JsonVal::J_ARR) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Body must be a JSON object with a 'routes' array\"}}");
+                return true;
+            }
+            std::vector<ModelRoute> routes;
+            for (const auto& item : root.at("routes").arr) {
+                if (item.type != JsonVal::J_OBJ) continue;
+                ModelRoute r;
+                if (item.has("name") && item.at("name").type == JsonVal::J_STR) r.name = trim_ws(item.at("name").str);
+                if (item.has("strategy") && item.at("strategy").type == JsonVal::J_STR && !item.at("strategy").str.empty()) {
+                    r.strategy = item.at("strategy").str;
+                }
+                if (item.has("targets") && item.at("targets").type == JsonVal::J_ARR) {
+                    for (const auto& t : item.at("targets").arr) {
+                        if (t.type == JsonVal::J_STR && !t.str.empty()) r.targets.push_back(trim_ws(t.str));
+                    }
+                }
+                if (!r.name.empty() && !r.targets.empty()) routes.push_back(std::move(r));
+            }
+            std::string err;
+            if (!orchestrator->update_routes(routes, true, err)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            send_api_json(fd, 200, orchestrator->routes_and_pools_json());
+            return true;
+        }
+        if (method == "POST" && path == "/api/routes/probe") {
+            if (!require_admin()) return true;
+            std::string mid;
+            if (!body.empty() && body[0] == '{') {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                if (root.type == JsonVal::J_OBJ && root.has("model_id") && root.at("model_id").type == JsonVal::J_STR) {
+                    mid = root.at("model_id").str;
+                }
+            }
+            send_api_json(fd, 200, orchestrator->probe_remote_pools_json(mid));
             return true;
         }
 
@@ -1870,9 +1923,10 @@ public:
             return r.body;
         };
 
-        cb.stream_chat = [&](const std::string& model,
-                             const std::vector<ChatMessage>& messages,
-                             std::function<void(const std::string&)> on_delta) -> std::string {
+        cb.stream_chat_cancel = [&](const std::string& model,
+                                    const std::vector<ChatMessage>& messages,
+                                    std::function<void(const std::string&)> on_delta,
+                                    std::function<bool()> is_cancelled) -> std::string {
             if (orchestrator) {
                 std::string target = model.empty() ? cb.default_model : model;
                 if (target.empty()) return {};
@@ -1900,6 +1954,7 @@ public:
                 http_proxy_consume(
                     fd, lease.host, lease.port, "POST", "/v1/chat/completions", fwd_hdrs, req.str(),
                     [&](const char* data, size_t len) -> bool {
+                        if (is_cancelled && is_cancelled()) return false;
                         buf.append(data, len);
                         if (!headers_done) {
                             size_t sep = buf.find("\r\n\r\n");
@@ -1909,6 +1964,7 @@ public:
                         }
                         size_t nl = 0;
                         while ((nl = buf.find('\n')) != std::string::npos) {
+                            if (is_cancelled && is_cancelled()) return false;
                             std::string line = buf.substr(0, nl);
                             buf.erase(0, nl + 1);
                             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -1930,7 +1986,7 @@ public:
                             }
                         }
                         return true;
-                    });
+                    }, 5000, 600000, is_cancelled);
                 orchestrator->release(lease.model_id);
                 return full_text;
             }
@@ -1944,10 +2000,11 @@ public:
                 gr.reasoning_effort = "off";
                 gr.stream = true;
                 gr.priority = 2; // Realtime voice gets high priority!
+                gr.is_cancelled = is_cancelled;
                 std::string full_text;
                 std::string utf8_pend;
                 auto st = srv.handler(gr, [&](const std::string& dc, const std::string&) {
-                    if (dc.empty()) return;
+                    if (dc.empty() || (is_cancelled && is_cancelled())) return;
                     utf8_pend += dc;
                     std::string out = utf8_extract_complete(utf8_pend);
                     if (!out.empty()) {
@@ -1955,7 +2012,7 @@ public:
                         if (on_delta) on_delta(out);
                     }
                 });
-                if (!utf8_pend.empty()) {
+                if (!utf8_pend.empty() && !(is_cancelled && is_cancelled())) {
                     full_text += utf8_pend;
                     if (on_delta) on_delta(utf8_pend);
                 }

@@ -123,21 +123,29 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [copiedVisionText, setCopiedVisionText] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Realtime Voice (/v1/realtime WebSocket)
+  // Realtime Voice (/v1/realtime WebSocket + Server VAD + Barge-In)
   const [rtModel, setRtModel] = useState('');
   const [rtVoice, setRtVoice] = useState('default');
   const [rtAudioOut, setRtAudioOut] = useState(true);
+  const [rtVadMode, setRtVadMode] = useState<'server_vad' | 'ptt'>('server_vad');
+  const [rtVadThreshold, setRtVadThreshold] = useState(0.018);
+  const [rtVadSilenceMs, setRtVadSilenceMs] = useState(700);
+  const [rtBargeIn, setRtBargeIn] = useState(true);
   const [rtInstructions, setRtInstructions] = useState(
     'You are Helios, a helpful, concise voice assistant. Respond naturally in 1 to 3 clear spoken sentences.'
   );
   const [rtStatus, setRtStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
   const [rtRecording, setRtRecording] = useState(false);
   const [rtSpeaking, setRtSpeaking] = useState(false);
+  const [rtVadState, setRtVadState] = useState<'idle' | 'listening' | 'speech' | 'interrupted'>('idle');
+  const [rtMicLevel, setRtMicLevel] = useState(0);
   const [rtTextInput, setRtTextInput] = useState('');
   const [rtTurns, setRtTurns] = useState<{ id: string; role: 'user' | 'assistant'; text: string }[]>([]);
   const rtWsRef = useRef<WebSocket | null>(null);
   const rtPlayCtxRef = useRef<AudioContext | null>(null);
   const rtPlayNextTimeRef = useRef<number>(0);
+  const rtActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const rtAudioOutRef = useRef<boolean>(true);
   const rtMicCtxRef = useRef<AudioContext | null>(null);
   const rtMicStreamRef = useRef<MediaStream | null>(null);
   const rtMicProcRef = useRef<ScriptProcessorNode | null>(null);
@@ -190,6 +198,50 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       .catch(() => {});
   }, [hasTts]);
 
+  useEffect(() => {
+    rtAudioOutRef.current = rtAudioOut;
+  }, [rtAudioOut]);
+
+  const buildRtSessionPayload = () => ({
+    model: rtModel,
+    voice: rtVoice,
+    instructions: rtInstructions,
+    modalities: rtAudioOut ? ['text', 'audio'] : ['text'],
+    input_audio_sample_rate: 16000,
+    turn_detection:
+      rtVadMode === 'server_vad'
+        ? {
+            type: 'server_vad',
+            threshold: rtVadThreshold,
+            prefix_padding_ms: 300,
+            silence_duration_ms: rtVadSilenceMs,
+            create_response: true,
+            interrupt_response: rtBargeIn,
+          }
+        : null,
+  });
+
+  const pushRtSessionUpdate = () => {
+    const ws = rtWsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'session.update', session: buildRtSessionPayload() }));
+  };
+
+  useEffect(() => {
+    if (rtStatus === 'connected') {
+      pushRtSessionUpdate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rtVoice, rtAudioOut, rtVadMode, rtVadThreshold, rtVadSilenceMs, rtBargeIn]);
+
+  const clearAudioPlayback = () => {
+    rtActiveSourcesRef.current.forEach((src) => {
+      try { src.stop(); } catch { /* ignore */ }
+    });
+    rtActiveSourcesRef.current.clear();
+    rtPlayNextTimeRef.current = 0;
+  };
+
   const stopRtMic = () => {
     if (rtMicProcRef.current) {
       try { rtMicProcRef.current.disconnect(); } catch { /* ignore */ }
@@ -204,10 +256,13 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       rtMicCtxRef.current = null;
     }
     setRtRecording(false);
+    setRtMicLevel(0);
+    setRtVadState('idle');
   };
 
   const disconnectRealtime = () => {
     stopRtMic();
+    clearAudioPlayback();
     if (rtWsRef.current) {
       try { rtWsRef.current.close(); } catch { /* ignore */ }
       rtWsRef.current = null;
@@ -219,6 +274,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     rtPlayNextTimeRef.current = 0;
     setRtStatus('disconnected');
     setRtSpeaking(false);
+    setRtVadState('idle');
   };
 
   useEffect(() => {
@@ -248,12 +304,26 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(ctx.destination);
+      rtActiveSourcesRef.current.add(src);
+      src.onended = () => {
+        rtActiveSourcesRef.current.delete(src);
+      };
       const now = ctx.currentTime;
       const startAt = Math.max(now + 0.02, rtPlayNextTimeRef.current);
       src.start(startAt);
       rtPlayNextTimeRef.current = startAt + buf.duration;
     } catch {
       // Ignore audio decode hiccups
+    }
+  };
+
+  const interruptRealtime = () => {
+    clearAudioPlayback();
+    setRtSpeaking(false);
+    setRtVadState('interrupted');
+    const ws = rtWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'response.cancel' }));
     }
   };
 
@@ -271,13 +341,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       ws.send(
         JSON.stringify({
           type: 'session.update',
-          session: {
-            model: rtModel,
-            voice: rtVoice,
-            instructions: rtInstructions,
-            modalities: rtAudioOut ? ['text', 'audio'] : ['text'],
-            input_audio_sample_rate: 16000,
-          },
+          session: buildRtSessionPayload(),
         })
       );
     };
@@ -286,7 +350,17 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       try {
         const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
         const typ = String(msg.type || '');
-        if (typ === 'conversation.item.input_audio_transcription.completed') {
+        if (typ === 'input_audio_buffer.speech_started') {
+          // Instant local barge-in: silence any queued assistant audio immediately!
+          clearAudioPlayback();
+          setRtVadState('speech');
+        } else if (typ === 'input_audio_buffer.speech_stopped') {
+          setRtVadState('listening');
+        } else if (typ === 'response.cancelled') {
+          clearAudioPlayback();
+          setRtSpeaking(false);
+          setRtVadState('interrupted');
+        } else if (typ === 'conversation.item.input_audio_transcription.completed') {
           const t = String(msg.transcript || '').trim();
           const iid = String(msg.item_id || `u_${Date.now()}`);
           if (t) {
@@ -309,7 +383,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         } else if (typ === 'response.audio.delta') {
           const d = String(msg.delta || '');
           const sr = Number(msg.sample_rate || 24000);
-          if (d && rtAudioOut) schedulePcm16Playback(d, sr);
+          if (d && rtAudioOutRef.current) schedulePcm16Playback(d, sr);
         } else if (typ === 'response.done') {
           setRtSpeaking(false);
         } else if (typ === 'error') {
@@ -328,6 +402,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     };
     ws.onclose = () => {
       stopRtMic();
+      clearAudioPlayback();
       setRtStatus('disconnected');
       setRtSpeaking(false);
     };
@@ -341,22 +416,31 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     }
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       const ctx = new AudioContext();
       const src = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
       const ratio = ctx.sampleRate / 16000;
       proc.onaudioprocess = (e) => {
         if (!rtWsRef.current || rtWsRef.current.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
         const outLen = Math.max(1, Math.floor(input.length / ratio));
         const bytes = new Uint8Array(outLen * 2);
+        let sumSq = 0;
         for (let i = 0; i < outLen; i++) {
           const s = Math.max(-1, Math.min(1, input[Math.min(input.length - 1, Math.floor(i * ratio))]));
+          sumSq += s * s;
           const v = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
           bytes[i * 2] = v & 0xff;
           bytes[i * 2 + 1] = (v >> 8) & 0xff;
         }
+        setRtMicLevel(Math.sqrt(sumSq / outLen));
         let bin = '';
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
         rtWsRef.current.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: btoa(bin) }));
@@ -367,6 +451,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       rtMicCtxRef.current = ctx;
       rtMicProcRef.current = proc;
       setRtRecording(true);
+      setRtVadState('listening');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Microphone permission denied');
     }
@@ -376,8 +461,10 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     stopRtMic();
     const ws = rtWsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
-    ws.send(JSON.stringify({ type: 'response.create' }));
+    if (rtVadMode === 'ptt') {
+      ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+      ws.send(JSON.stringify({ type: 'response.create' }));
+    }
   };
 
   const sendRtTextTurn = () => {
@@ -1444,6 +1531,86 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
             </div>
 
             <div>
+              <label className="h-label">Turn Detection</label>
+              <div
+                className="grid grid-cols-2 rounded-md border p-0.5 text-[12px]"
+                style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'var(--border-subtle)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setRtVadMode('server_vad')}
+                  className="rounded px-2 py-1.5 font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: rtVadMode === 'server_vad' ? 'var(--bg-elevated)' : 'transparent',
+                    color: rtVadMode === 'server_vad' ? 'var(--ink)' : 'var(--ink-secondary)',
+                  }}
+                >
+                  Hands-Free VAD
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRtVadMode('ptt')}
+                  className="rounded px-2 py-1.5 font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: rtVadMode === 'ptt' ? 'var(--bg-elevated)' : 'transparent',
+                    color: rtVadMode === 'ptt' ? 'var(--ink)' : 'var(--ink-secondary)',
+                  }}
+                >
+                  Push-to-Talk
+                </button>
+              </div>
+            </div>
+
+            {rtVadMode === 'server_vad' && (
+              <div
+                className="rounded-md border p-3 space-y-2.5 text-[12px]"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="space-y-1">
+                  <div className="flex justify-between">
+                    <span style={{ color: 'var(--ink-secondary)' }}>VAD threshold (RMS)</span>
+                    <span className="font-mono">{rtVadThreshold.toFixed(3)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.005}
+                    max={0.08}
+                    step={0.001}
+                    value={rtVadThreshold}
+                    onChange={(e) => setRtVadThreshold(Number(e.target.value))}
+                    className="w-full"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex justify-between">
+                    <span style={{ color: 'var(--ink-secondary)' }}>Silence pause</span>
+                    <span className="font-mono">{rtVadSilenceMs} ms</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={300}
+                    max={1500}
+                    step={50}
+                    value={rtVadSilenceMs}
+                    onChange={(e) => setRtVadSilenceMs(Number(e.target.value))}
+                    className="w-full"
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rtBargeIn}
+                    onChange={(e) => setRtBargeIn(e.target.checked)}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                  <span>Barge-in (interrupt assistant when speaking)</span>
+                </label>
+              </div>
+            )}
+
+            <div>
               <label className="h-label">System instructions</label>
               <textarea
                 rows={3}
@@ -1483,14 +1650,47 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
           </div>
 
           <div className="lg:col-span-8 h-panel p-4 flex flex-col justify-between min-h-[420px] space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-[14px] font-semibold">Live Voice Transcript</h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-[14px] font-semibold">Live Voice Transcript</h2>
+                {rtRecording && (
+                  <span
+                    className="font-mono text-[11px] uppercase px-2 py-0.5 rounded"
+                    style={{
+                      backgroundColor:
+                        rtVadState === 'speech'
+                          ? 'var(--status-ok-soft)'
+                          : rtVadState === 'interrupted'
+                            ? 'var(--status-warn-soft, var(--bg-elevated))'
+                            : 'var(--bg-elevated)',
+                      color:
+                        rtVadState === 'speech'
+                          ? 'var(--status-ok-text)'
+                          : 'var(--ink-secondary)',
+                    }}
+                  >
+                    {rtVadState === 'speech'
+                      ? 'Speech detected'
+                      : rtVadState === 'interrupted'
+                        ? 'Interrupted'
+                        : 'Listening'}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-2">
                 {rtSpeaking && (
-                  <span className="inline-flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--accent-text)' }}>
-                    <Volume2 className="h-3.5 w-3.5 animate-pulse" />
-                    Responding…
-                  </span>
+                  <>
+                    <span className="inline-flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--accent-text)' }}>
+                      <Volume2 className="h-3.5 w-3.5 animate-pulse" />
+                      Responding…
+                    </span>
+                    <button
+                      onClick={interruptRealtime}
+                      className="h-btn h-btn-danger px-2.5 py-1 text-[12px]"
+                    >
+                      Interrupt
+                    </button>
+                  </>
                 )}
                 {rtTurns.length > 0 && (
                   <button
@@ -1502,6 +1702,39 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 )}
               </div>
             </div>
+
+            {rtRecording && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                  <span>Mic RMS: {rtMicLevel.toFixed(3)}</span>
+                  {rtVadMode === 'server_vad' && <span>Threshold: {rtVadThreshold.toFixed(3)}</span>}
+                </div>
+                <div
+                  className="relative h-2 w-full overflow-hidden rounded-full"
+                  style={{ backgroundColor: 'var(--bg-canvas)' }}
+                >
+                  <div
+                    className="h-full transition-all duration-75"
+                    style={{
+                      width: `${Math.min(100, (rtMicLevel / 0.12) * 100)}%`,
+                      backgroundColor:
+                        rtVadMode === 'server_vad' && rtMicLevel >= rtVadThreshold
+                          ? 'var(--status-ok)'
+                          : 'var(--accent)',
+                    }}
+                  />
+                  {rtVadMode === 'server_vad' && (
+                    <div
+                      className="absolute top-0 bottom-0 w-0.5"
+                      style={{
+                        left: `${Math.min(100, (rtVadThreshold / 0.12) * 100)}%`,
+                        backgroundColor: 'var(--ink)',
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
 
             <div
               className="flex-1 overflow-y-auto rounded-md border p-3 space-y-2.5 max-h-[360px]"
@@ -1543,16 +1776,16 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                   className="h-btn h-btn-danger"
                 >
                   <Square className="h-3.5 w-3.5" />
-                  Stop &amp; Send Voice
+                  {rtVadMode === 'server_vad' ? 'Stop Hands-Free Mic' : 'Stop & Send Voice'}
                 </button>
               ) : (
                 <button
                   onClick={startRtVoiceCapture}
-                  disabled={rtStatus !== 'connected' || rtSpeaking}
+                  disabled={rtStatus !== 'connected' || (rtVadMode === 'ptt' && rtSpeaking)}
                   className="h-btn h-btn-primary"
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  Speak (16kHz PCM)
+                  {rtVadMode === 'server_vad' ? 'Start Hands-Free Mic' : 'Speak (16kHz PCM)'}
                 </button>
               )}
 

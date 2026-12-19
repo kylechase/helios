@@ -276,7 +276,8 @@ inline bool http_proxy_consume(int client_fd,
                                const std::string& req_body,
                                std::function<bool(const char*, size_t)> on_chunk,
                                int connect_timeout_ms = 5000,
-                               int idle_timeout_ms = 600000) {
+                               int idle_timeout_ms = 600000,
+                               std::function<bool()> cancel_fn = nullptr) {
     int ufd = tcp_connect_timeout(upstream_host, upstream_port, connect_timeout_ms);
     if (ufd < 0) return false;
 
@@ -306,7 +307,9 @@ inline bool http_proxy_consume(int client_fd,
 
     char buf[16384];
     bool any_recv = false;
+    int waited_ms = 0;
     while (true) {
+        if (cancel_fn && cancel_fn()) break;
         pollfd pfds[2];
         pfds[0].fd = ufd;
         pfds[0].events = POLLIN;
@@ -315,11 +318,21 @@ inline bool http_proxy_consume(int client_fd,
         pfds[1].events = POLLRDHUP | POLLERR | POLLHUP;
         pfds[1].revents = 0;
 
-        int pr = ::poll(pfds, 2, idle_timeout_ms);
-        if (pr <= 0) {
-            if (pr < 0 && errno == EINTR) continue;
+        int slice_ms = cancel_fn ? std::min(50, std::max(1, idle_timeout_ms - waited_ms)) : idle_timeout_ms;
+        int pr = ::poll(pfds, 2, slice_ms);
+        if (pr == 0) {
+            if (cancel_fn) {
+                waited_ms += slice_ms;
+                if (waited_ms >= idle_timeout_ms) break;
+                continue;
+            }
             break;
         }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        waited_ms = 0;
         if (pfds[1].revents & (POLLERR | POLLHUP | POLLRDHUP)) break;
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ssize_t n = ::recv(ufd, buf, sizeof(buf), 0);

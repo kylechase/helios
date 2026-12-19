@@ -7,7 +7,10 @@ import type {
   HubConfig,
   LogEntry,
   ManagedModel,
+  ModelRoute,
+  NodeProbeResult,
   ReviewStatus,
+  RoutesSnapshot,
   SystemTelemetry,
   UserQuota,
   UserRecord,
@@ -131,6 +134,17 @@ export const heliosApi = {
     jsonReq<{ ok: boolean; config: HubConfig }>('/api/config', {
       method: 'PUT',
       body: JSON.stringify({ config }),
+    }),
+  getRoutes: () => jsonReq<RoutesSnapshot>('/api/routes'),
+  saveRoutes: (routes: ModelRoute[]) =>
+    jsonReq<RoutesSnapshot>('/api/routes', {
+      method: 'PUT',
+      body: JSON.stringify({ routes }),
+    }),
+  probeRemoteNodes: (model_id?: string) =>
+    jsonReq<{ ok: boolean; results: NodeProbeResult[]; snapshot: RoutesSnapshot }>('/api/routes/probe', {
+      method: 'POST',
+      body: JSON.stringify(model_id ? { model_id } : {}),
     }),
   importLlamaSwap: (yaml: string, apply = false, merge = true) =>
     jsonReq<{ ok: boolean; imported_count: number; config: HubConfig }>('/api/config/import-llama-swap', {

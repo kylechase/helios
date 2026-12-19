@@ -406,6 +406,128 @@ public:
         logs.push("hub", "[helios-hub] Marking remote node " + key + " unhealthy for " + std::to_string(cooldown_ms / 1000) + "s", "warn");
     }
 
+    void mark_remote_node_healthy(const std::string& host, int port) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::string key = "http://" + host + ":" + std::to_string(port);
+        node_cooldown_until_ms_.erase(key);
+    }
+
+    bool update_routes(const std::vector<ModelRoute>& new_routes, bool save_to_disk, std::string& err) {
+        HubConfig next = get_config();
+        next.routes = new_routes;
+        return reload_config(next, save_to_disk, err);
+    }
+
+    std::string routes_and_pools_json() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        int64_t now = now_ms();
+        std::ostringstream o;
+        o << "{\"hub_mode\":true,\"routes\":[";
+        for (size_t i = 0; i < config_.routes.size(); ++i) {
+            if (i) o << ",";
+            const auto& r = config_.routes[i];
+            o << "{\"name\":\"" << json_escape(r.name)
+              << "\",\"strategy\":\"" << json_escape(r.strategy.empty() ? "fallback" : r.strategy)
+              << "\",\"targets\":[";
+            for (size_t j = 0; j < r.targets.size(); ++j) {
+                if (j) o << ",";
+                o << "\"" << json_escape(r.targets[j]) << "\"";
+            }
+            o << "]}";
+        }
+        o << "],\"remote_pools\":[";
+        bool first_pool = true;
+        for (const auto& m : config_.models) {
+            auto urls = m.effective_proxy_urls();
+            if (urls.empty()) continue;
+            if (!first_pool) o << ",";
+            first_pool = false;
+            o << "{\"model_id\":\"" << json_escape(m.id)
+              << "\",\"display_name\":\"" << json_escape(m.display_name.empty() ? m.id : m.display_name)
+              << "\",\"health_path\":\"" << json_escape(m.health_path.empty() ? "/health" : m.health_path)
+              << "\",\"nodes\":[";
+            for (size_t j = 0; j < urls.size(); ++j) {
+                if (j) o << ",";
+                const std::string& u = urls[j];
+                ParsedUrl pu = parse_http_url(u);
+                std::string key = pu.valid ? ("http://" + pu.host + ":" + std::to_string(pu.port)) : u;
+                int cd_s = 0;
+                auto fi = node_cooldown_until_ms_.find(key);
+                if (fi != node_cooldown_until_ms_.end() && fi->second > now) {
+                    cd_s = int((fi->second - now + 999) / 1000);
+                }
+                auto pi = node_last_probe_.find(key);
+                double lat_ms = (pi != node_last_probe_.end()) ? pi->second.latency_ms : -1.0;
+                std::string last_err = (pi != node_last_probe_.end()) ? pi->second.error : "";
+                bool healthy = (cd_s == 0) && (pi == node_last_probe_.end() || pi->second.ok);
+                o << "{\"url\":\"" << json_escape(u)
+                  << "\",\"healthy\":" << (healthy ? "true" : "false")
+                  << ",\"cooldown_remaining_s\":" << cd_s
+                  << ",\"latency_ms\":" << lat_ms
+                  << ",\"last_error\":\"" << json_escape(last_err) << "\"}";
+            }
+            o << "]}";
+        }
+        o << "],\"models\":[";
+        for (size_t i = 0; i < config_.models.size(); ++i) {
+            if (i) o << ",";
+            o << "\"" << json_escape(config_.models[i].id) << "\"";
+        }
+        o << "]}";
+        return o.str();
+    }
+
+    std::string probe_remote_pools_json(const std::string& filter_model_id = "") {
+        struct Target { std::string model_id; std::string url; std::string health_path; };
+        std::vector<Target> targets;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& m : config_.models) {
+                if (!filter_model_id.empty() && m.id != filter_model_id) continue;
+                auto urls = m.effective_proxy_urls();
+                std::string hp = m.health_path.empty() ? "/health" : m.health_path;
+                for (const auto& u : urls) targets.push_back({m.id, u, hp});
+            }
+        }
+        std::ostringstream o;
+        o << "{\"ok\":true,\"results\":[";
+        for (size_t i = 0; i < targets.size(); ++i) {
+            if (i) o << ",";
+            const auto& t = targets[i];
+            ParsedUrl pu = parse_http_url(t.url);
+            bool ok = false;
+            int status = 0;
+            std::string err;
+            auto t0 = std::chrono::steady_clock::now();
+            if (!pu.valid) {
+                err = "Invalid URL";
+            } else {
+                std::string hurl = "http://" + pu.host + ":" + std::to_string(pu.port) + t.health_path;
+                auto r = http_request_simple("GET", hurl, "", 2500);
+                ok = r.ok && r.status >= 200 && r.status < 400;
+                status = r.status;
+                err = ok ? "" : (r.error.empty() ? ("HTTP " + std::to_string(r.status)) : r.error);
+            }
+            double lat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (pu.valid) {
+                std::string key = "http://" + pu.host + ":" + std::to_string(pu.port);
+                if (ok) mark_remote_node_healthy(pu.host, pu.port);
+                else    mark_remote_node_unhealthy(pu.host, pu.port, 15000);
+                std::lock_guard<std::mutex> lk(mu_);
+                node_last_probe_[key] = NodeProbeInfo{ok, lat_ms, err, now_ms()};
+            }
+            o << "{\"model_id\":\"" << json_escape(t.model_id)
+              << "\",\"url\":\"" << json_escape(t.url)
+              << "\",\"healthy\":" << (ok ? "true" : "false")
+              << ",\"status\":" << status
+              << ",\"latency_ms\":" << lat_ms
+              << ",\"error\":\"" << json_escape(err) << "\"}";
+        }
+        o << "],\"snapshot\":" << routes_and_pools_json() << "}";
+        notify_ui();
+        return o.str();
+    }
+
     void release(const std::string& model_id) {
         bool changed = false;
         {
@@ -816,6 +938,17 @@ public:
                 if (i) oss << ",";
                 oss << "\"" << json_escape(s.profile.aliases[i]) << "\"";
             }
+            oss << "],\"fallback_models\":[";
+            for (size_t i = 0; i < s.profile.fallback_models.size(); ++i) {
+                if (i) oss << ",";
+                oss << "\"" << json_escape(s.profile.fallback_models[i]) << "\"";
+            }
+            auto eff_urls = s.profile.effective_proxy_urls();
+            oss << "],\"proxy_urls\":[";
+            for (size_t i = 0; i < eff_urls.size(); ++i) {
+                if (i) oss << ",";
+                oss << "\"" << json_escape(eff_urls[i]) << "\"";
+            }
             oss << "],\"capabilities\":{"
                 << "\"vision\":" << (s.profile.cap_vision ? "true" : "false")
                 << ",\"tools\":" << (s.profile.cap_tools ? "true" : "false")
@@ -838,8 +971,15 @@ private:
     std::condition_variable cv_;
     HubConfig config_;
     std::unordered_map<std::string, std::unique_ptr<ManagedModelSlot>> slots_;
+    struct NodeProbeInfo {
+        bool ok = true;
+        double latency_ms = -1.0;
+        std::string error;
+        int64_t ts_ms = 0;
+    };
     std::atomic<uint64_t> rr_counter_{0};
     std::unordered_map<std::string, int64_t> node_cooldown_until_ms_;
+    std::unordered_map<std::string, NodeProbeInfo> node_last_probe_;
     std::atomic<bool> stop_flag_{false};
     std::thread monitor_thr_;
 
