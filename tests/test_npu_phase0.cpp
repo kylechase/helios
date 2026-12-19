@@ -23,6 +23,7 @@
 #include "prefix_disk_cache.hpp"
 #include "speculative_policy.hpp"
 #include "json_schema_constraint.hpp"
+#include "paged_kv.hpp"
 #include "sampling_utils.hpp"
 #include "lora.hpp"
 #include "dflash.hpp"
@@ -4031,6 +4032,357 @@ static void test_realtime_server_vad_and_barge_in() {
     fprintf(stderr, "[PASS] test_realtime_server_vad_and_barge_in (Server VAD auto-turn + instant barge-in stream cancel)\n");
 }
 
+static void test_compiled_grammar_mask_cache_and_paged_kv() {
+    // 1. CompiledGrammarMaskCache parity vs uncached scan_full_vocab_top32 + hit tracking + LRU eviction
+    struct TinyTok {
+        int32_t id_im_end = 10;
+        int32_t id_eos = 11;
+        int32_t id_eot = 12;
+        int32_t id_tool_call_s = 13;
+        int32_t id_tool_call_e = 14;
+        std::vector<std::string> vocab;
+        bool is_stop(int32_t id) const { return id == id_im_end || id == id_eos || id == id_eot; }
+        std::string decode_token(int32_t id) const {
+            if (id < 0 || id >= int32_t(vocab.size())) return "";
+            return vocab[size_t(id)];
+        }
+    } tok;
+    tok.vocab = {
+        "{", "}", "\"ok\"", ":", "true", "false", ",", " ", "hello", "123",
+        "<|im_end|>", "<|eos|>", "<|eot|>", "<tool_call>", "</tool_call>"
+    };
+    const int n_vocab = int(tok.vocab.size());
+    std::vector<float> logits(size_t(n_vocab), -2.0f);
+    logits[0] = 5.0f;  // "{"
+    logits[2] = 4.5f;  // "\"ok\""
+    logits[3] = 4.0f;  // ":"
+    logits[4] = 3.5f;  // "true"
+    logits[5] = 3.0f;  // "false"
+    logits[1] = 2.5f;  // "}"
+    logits[8] = 9.0f;  // "hello" (invalid at JSON root!)
+    logits[10] = 6.0f; // <|im_end|>
+
+    halo::JsonParser jp{"{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"additionalProperties\":false}", 0};
+    auto schema = halo::JsonSchemaCompiled::compile_schema(jp.parse());
+    assert(schema != nullptr);
+
+    halo::CompiledGrammarMaskCache cache(2); // small LRU to exercise eviction
+    halo::JsonSchemaState st1(schema);
+    halo::JsonSchemaState st2(schema);
+
+    float uv[32], cv[32];
+    int32_t ui[32], ci[32];
+    int uk = halo::TokenConstraintSampler::scan_full_vocab_top32(st1, tok, logits.data(), n_vocab, false, uv, ui);
+    int ck = halo::TokenConstraintSampler::scan_full_vocab_top32_cached(cache, st1, tok, logits.data(), n_vocab, false, cv, ci);
+    assert(uk == ck && uk >= 1);
+    assert(ui[0] == ci[0] && ci[0] == 0); // "{" is top valid, "hello" (9.0) rejected!
+    assert(cache.misses() == 1 && cache.hits() == 0);
+
+    // Repeat on identical state -> cache hit!
+    int ck2 = halo::TokenConstraintSampler::scan_full_vocab_top32_cached(cache, st2, tok, logits.data(), n_vocab, true, cv, ci);
+    assert(ck2 == 1 && ci[0] == 0);
+    assert(cache.hits() == 1 && cache.misses() == 1);
+
+    // Advance through 3 distinct states to verify LRU cap == 2
+    assert(st1.advance("{"));
+    (void)halo::TokenConstraintSampler::scan_full_vocab_top32_cached(cache, st1, tok, logits.data(), n_vocab, true, cv, ci);
+    assert(ci[0] == 2); // "\"ok\""
+    assert(st1.advance("\"ok\""));
+    (void)halo::TokenConstraintSampler::scan_full_vocab_top32_cached(cache, st1, tok, logits.data(), n_vocab, true, cv, ci);
+    assert(ci[0] == 3); // ":"
+    assert(cache.size() <= 2);
+
+    // 2. PagedKvBlockPool: 4 concurrent slots sharing a 128-token prefix (block_size=64) + CoW + LRU eviction
+    halo::PagedKvBlockPool pool(12, 64);
+    std::vector<int32_t> sys_prefix(128);
+    for (int i = 0; i < 128; ++i) sys_prefix[size_t(i)] = 1000 + i;
+
+    for (int slot = 0; slot < 4; ++slot) {
+        std::vector<int32_t> prompt = sys_prefix;
+        for (int j = 0; j < 20; ++j) prompt.push_back(5000 + slot * 100 + j);
+        auto r = pool.bind_slot_prompt(slot, prompt);
+        assert(r.ok && r.allocated_blocks == 3);
+        if (slot == 0) assert(r.cached_tokens == 0);
+        else assert(r.cached_tokens == 128);
+    }
+    auto st = pool.stats();
+    assert(st.active_slots == 4);
+    assert(st.shared_blocks == 2);
+    assert(st.used_blocks == 6); // 2 shared + 4 unique tails (instead of 12!)
+    assert(st.memory_saved_ratio > 0.45);
+    assert(pool.stats_json().find("\"shared_blocks\":2") != std::string::npos);
+
+    // Bind slot 4 to exact 128-token prefix (tail block is shared!) -> append_token allocates fresh block cleanly
+    auto r4 = pool.bind_slot_prompt(4, sys_prefix);
+    assert(r4.ok && r4.cached_tokens == 128 && r4.allocated_blocks == 2);
+    int32_t cow_src = -1;
+    int32_t new_blk = pool.append_token(4, 9999, &cow_src);
+    assert(new_blk >= 0 && new_blk != r4.block_table.back());
+
+    // Release all slots -> sealed prefix blocks stay warm in LRU cache, then reuse on re-bind
+    for (int slot = 0; slot < 5; ++slot) pool.release_slot(slot);
+    auto st_idle = pool.stats();
+    assert(st_idle.active_slots == 0 && st_idle.cached_blocks == 2);
+
+    auto r_warm = pool.bind_slot_prompt(0, sys_prefix);
+    assert(r_warm.ok && r_warm.cached_tokens == 128);
+    pool.release_slot(0);
+
+    // Trigger LRU eviction under block pressure (pool has only 12 blocks total)
+    std::vector<int32_t> big_prompt(12 * 64);
+    for (size_t i = 0; i < big_prompt.size(); ++i) big_prompt[i] = int32_t(90000 + i);
+    auto r_big = pool.bind_slot_prompt(1, big_prompt);
+    assert(r_big.ok && r_big.allocated_blocks == 12);
+    assert(pool.stats().evictions >= 2);
+    fprintf(stderr, "[PASS] test_compiled_grammar_mask_cache_and_paged_kv (bitset LRU cache + 8-slot CoW paged KV prefix sharing)\n");
+}
+
+static void test_hf_model_puller_and_disk_space() {
+    halo::ModelPullManager puller;
+    assert(halo::ModelPullManager::is_safe_repo_id("unsloth/Qwen3.5-9B-GGUF"));
+    assert(!halo::ModelPullManager::is_safe_repo_id("../escape/repo"));
+    assert(!halo::ModelPullManager::is_safe_repo_id("no-slash"));
+    assert(!halo::ModelPullManager::is_safe_repo_id("org/repo;rm -rf /"));
+    assert(halo::ModelPullManager::is_safe_filename("Qwen3.5-9B-Q4_K_M.gguf"));
+    assert(!halo::ModelPullManager::is_safe_filename("../evil.gguf"));
+    assert(!halo::ModelPullManager::is_safe_filename("bad;file.gguf"));
+
+    std::string dj = halo::ModelPullManager::disk_space_json("/tmp");
+    halo::JsonParser djp{dj, 0};
+    auto dval = djp.parse();
+    assert(dval.type == halo::JsonVal::J_OBJ && dval.at("total_gb").num > 0.0);
+
+    puller.test_exec_override = [](const std::vector<std::string>& args) -> std::string {
+        const std::string& url = args.back();
+        if (url.find("/api/models?") != std::string::npos) {
+            return "[{\"id\":\"unsloth/Qwen3.5-9B-GGUF\",\"downloads\":42000,\"likes\":310,\"lastModified\":\"2026-04-01\"}]";
+        }
+        if (url.find("/tree/main") != std::string::npos) {
+            return "[{\"path\":\"README.md\",\"size\":1024},"
+                   "{\"path\":\"Qwen3.5-9B-Q4_K_M.gguf\",\"lfs\":{\"size\":5368709120}},"
+                   "{\"path\":\"mmproj-F16.gguf\",\"size\":629145600}]";
+        }
+        return "";
+    };
+
+    std::string sr = puller.search_hf_json("Qwen3.5", 10);
+    assert(sr.find("\"ok\":true") != std::string::npos);
+    assert(sr.find("unsloth/Qwen3.5-9B-GGUF") != std::string::npos);
+    assert(sr.find("42000") != std::string::npos);
+
+    std::string fl = puller.list_hf_files_json("unsloth/Qwen3.5-9B-GGUF");
+    assert(fl.find("\"ok\":true") != std::string::npos);
+    assert(fl.find("Qwen3.5-9B-Q4_K_M.gguf") != std::string::npos);
+    assert(fl.find("README.md") == std::string::npos); // non-GGUF filtered out
+    assert(fl.find("\"is_mmproj\":true") != std::string::npos);
+
+    halo::PullJob job;
+    job.repo_id = "unsloth/Qwen3.5-9B-GGUF";
+    job.filename = "Qwen3.5-9B-Q4_K_M.gguf";
+    job.dest_path = "/models/unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf";
+    auto prof = halo::ModelPullManager::build_profile_for_pull(job);
+    assert(prof.id == "qwen3.5-9b-q4_k_m");
+    assert(prof.runner == "command");
+    assert(prof.command.find("/models/unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf") != std::string::npos);
+    fprintf(stderr, "[PASS] test_hf_model_puller_and_disk_space (HF search/files, statvfs disk check, safe path validation, auto-profile)\n");
+}
+
+static void test_observability_alerts_and_w3c_otlp_traces() {
+    std::string dir = "/tmp/helios_test_obs_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // 1. W3C traceparent parse/format & OTLP span JSON
+    std::string tid, psid;
+    assert(halo::parse_w3c_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tid, psid));
+    assert(tid == "4bf92f3577b34da6a3ce929d0e0e4736" && psid == "00f067aa0ba902b7");
+    assert(halo::format_w3c_traceparent(tid, psid) == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    assert(!halo::parse_w3c_traceparent("invalid-header", tid, psid));
+
+    halo::TraceSpan sp;
+    sp.trace_id = tid;
+    sp.span_id = "1234567890abcdef";
+    sp.parent_span_id = psid;
+    sp.name = "POST /v1/chat/completions";
+    sp.endpoint = "/v1/chat/completions";
+    sp.model = "qwen3.5-9b";
+    sp.http_status = 200;
+    sp.duration_ms = 42.5;
+    sp.prompt_tokens = 20;
+    sp.completion_tokens = 15;
+    std::string otlp = halo::ObservabilityManager::build_otlp_span_json(sp);
+    assert(otlp.find("\"resourceSpans\"") != std::string::npos);
+    assert(otlp.find(tid) != std::string::npos);
+    assert(otlp.find("gen_ai.request.model") != std::string::npos);
+
+    // 2. Alert config persistence + cooldown suppression + forced test alert
+    int deliver_calls = 0;
+    {
+        halo::ObservabilityManager obs;
+        obs.init(dir);
+        obs.test_deliver_hook = [&](const std::string& url, const std::string&, const std::string&, std::string&) {
+            deliver_calls++;
+            return url.find("ntfy.example") != std::string::npos;
+        };
+        halo::JsonParser jp{"{\"enabled\":true,\"ntfy_url\":\"https://ntfy.example/helios\",\"gpu_temp_threshold_c\":85,\"cooldown_seconds\":300}", 0};
+        assert(obs.update_config_from_json(jp.parse()));
+
+        auto a1 = obs.trigger_alert("failover", "warn", "Failover", "Switched to backup", false, true);
+        assert(a1.id > 0 && a1.delivered);
+        // Same key within cooldown -> suppressed!
+        auto a2 = obs.trigger_alert("failover", "warn", "Failover", "Switched again", false, true);
+        assert(a2.id == 0);
+        assert(deliver_calls == 1);
+
+        // Forced test alert bypasses cooldown!
+        auto a3 = obs.trigger_alert("test", "info", "Test Alert", "Hello", true, true);
+        assert(a3.id > 0 && a3.delivered && deliver_calls == 2);
+        obs.record_span(sp);
+        assert(obs.traces_json().find(tid) != std::string::npos);
+    }
+
+    // 3. Reload persisted config + live Admin API HTTP endpoints (/api/alerts/config, /api/alerts/test, /api/alerts/history, /api/traces)
+    {
+        halo::HeliosAdminController admin;
+        admin.init_auth_audit(dir);
+        assert(admin.obs.get_config().enabled);
+        assert(admin.obs.get_config().ntfy_url == "https://ntfy.example/helios");
+        assert(admin.obs.get_config().gpu_temp_threshold_c == 85);
+        admin.obs.test_deliver_hook = [](const std::string&, const std::string&, const std::string&, std::string&) { return true; };
+
+        halo::OpenAIServer srv;
+        srv.admin_http_handler = [&](int fd, const std::string& m, const std::string& p, const std::string& q,
+                                     const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.handle_admin_http(fd, m, p, q, hdrs, b);
+        };
+
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        socklen_t alen = sizeof(addr);
+        assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+        int port = ntohs(addr.sin_port);
+        assert(::listen(lfd, 8) == 0);
+
+        std::thread sth([&]() {
+            for (int k = 0; k < 4; ++k) {
+                int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd >= 0) srv.handle_client(cfd);
+            }
+        });
+
+        auto r_get = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/api/alerts/config", "");
+        assert(r_get.ok && r_get.status == 200 && r_get.body.find("https://ntfy.example/helios") != std::string::npos);
+
+        auto r_test = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/api/alerts/test", "{}");
+        assert(r_test.ok && r_test.status == 200 && r_test.body.find("\"ok\":true") != std::string::npos);
+
+        auto r_hist = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/api/alerts/history", "");
+        assert(r_hist.ok && r_hist.status == 200 && r_hist.body.find("Helios Test Alert") != std::string::npos);
+
+        admin.obs.record_span(sp);
+        auto r_tr = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/api/traces", "");
+        assert(r_tr.ok && r_tr.status == 200 && r_tr.body.find(tid) != std::string::npos);
+
+        sth.join();
+        ::close(lfd);
+    }
+
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_observability_alerts_and_w3c_otlp_traces (ntfy/webhook cooldown + persistence + W3C traceparent + OTLP JSON)\n");
+}
+
+static void test_openai_files_and_batches_api() {
+    std::string dir = "/tmp/helios_test_batches_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    halo::HeliosAdminController admin;
+    admin.init_auth_audit(dir);
+    std::atomic<int> low_prio_hits{0};
+    admin.batches.custom_executor = [&](const std::string& ep, const std::string& body) -> std::pair<int, std::string> {
+        assert(ep == "/v1/chat/completions");
+        if (body.find("\"priority\":\"low\"") != std::string::npos &&
+            body.find("\"stream\":false") != std::string::npos) {
+            low_prio_hits.fetch_add(1);
+        }
+        return {200, "{\"id\":\"chatcmpl-batch\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"batch-ok\"}}]}"};
+    };
+
+    halo::OpenAIServer srv;
+    srv.v1_files_batches_handler = [&](int fd, const std::string& m, const std::string& p, const std::string& q,
+                                       const std::map<std::string, std::string>& hdrs, const std::string& b) {
+        return admin.handle_v1_files_batches(fd, m, p, q, hdrs, b);
+    };
+
+    const int port = 18998;
+    std::thread sth([&]() { srv.serve("127.0.0.1", port); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    // 1. POST /v1/files (JSON content upload)
+    std::string jsonl =
+        "{\"custom_id\":\"req-1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi 1\"}]}}\n"
+        "{\"custom_id\":\"req-2\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi 2\"}]}}\n";
+    std::string upload_body = "{\"filename\":\"jobs.jsonl\",\"purpose\":\"batch\",\"content\":\"" + halo::json_escape(jsonl) + "\"}";
+    auto r_up = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/files", upload_body);
+    assert(r_up.ok && r_up.status == 200);
+    halo::JsonParser up_jp{r_up.body, 0};
+    auto up_val = up_jp.parse();
+    std::string file_id = up_val.at("id").str;
+    assert(file_id.rfind("file-", 0) == 0);
+
+    // 2. GET /v1/files lists it
+    auto r_lf = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/v1/files", "");
+    assert(r_lf.ok && r_lf.status == 200 && r_lf.body.find(file_id) != std::string::npos);
+
+    // 3. POST /v1/batches -> poll until completed
+    auto r_cb = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/batches",
+                                          "{\"input_file_id\":\"" + file_id + "\",\"endpoint\":\"/v1/chat/completions\",\"completion_window\":\"24h\"}");
+    assert(r_cb.ok && r_cb.status == 200);
+    halo::JsonParser cb_jp{r_cb.body, 0};
+    std::string batch_id = cb_jp.parse().at("id").str;
+    assert(batch_id.rfind("batch_", 0) == 0);
+
+    std::string output_file_id;
+    bool completed = false;
+    for (int i = 0; i < 40; ++i) {
+        auto r_gb = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/v1/batches/" + batch_id, "");
+        assert(r_gb.ok && r_gb.status == 200);
+        halo::JsonParser gb_jp{r_gb.body, 0};
+        auto bv = gb_jp.parse();
+        if (bv.at("status").str == "completed") {
+            completed = true;
+            output_file_id = bv.at("output_file_id").str;
+            assert(int(bv.at("request_counts").at("completed").num) == 2);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    assert(completed && !output_file_id.empty());
+    assert(low_prio_hits.load() == 2);
+
+    // 4. Download output file content
+    auto r_out = halo::http_request_simple("GET", "http://127.0.0.1:" + std::to_string(port) + "/v1/files/" + output_file_id + "/content", "");
+    assert(r_out.ok && r_out.status == 200);
+    assert(r_out.body.find("\"custom_id\":\"req-1\"") != std::string::npos);
+    assert(r_out.body.find("\"custom_id\":\"req-2\"") != std::string::npos);
+    assert(r_out.body.find("batch-ok") != std::string::npos);
+
+    // 5. Cancel + Delete file
+    auto r_can = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/batches/" + batch_id + "/cancel", "{}");
+    assert(r_can.ok && r_can.status == 200);
+    auto r_del = halo::http_request_simple("DELETE", "http://127.0.0.1:" + std::to_string(port) + "/v1/files/" + file_id, "");
+    assert(r_del.ok && r_del.status == 200 && r_del.body.find("\"deleted\":true") != std::string::npos);
+
+    srv.stop_flag.store(true);
+    sth.join();
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_openai_files_and_batches_api (/v1/files + /v1/batches idle-priority queue + output download + cancel/delete)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -4102,6 +4454,10 @@ int main(int argc, char** argv) {
     test_priority_queue_backpressure_and_realtime_ws();
     test_routes_api_and_remote_node_probe();
     test_realtime_server_vad_and_barge_in();
-    fprintf(stderr, "ALL 47 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME VAD UNIT TESTS PASSED!\n");
+    test_compiled_grammar_mask_cache_and_paged_kv();
+    test_hf_model_puller_and_disk_space();
+    test_observability_alerts_and_w3c_otlp_traces();
+    test_openai_files_and_batches_api();
+    fprintf(stderr, "ALL 51 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES UNIT TESTS PASSED!\n");
     return 0;
 }

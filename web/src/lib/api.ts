@@ -146,6 +146,147 @@ export const heliosApi = {
       method: 'POST',
       body: JSON.stringify(model_id ? { model_id } : {}),
     }),
+  // Hugging Face GGUF Puller
+  searchHfModels: (q: string, limit = 15) =>
+    jsonReq<{ ok: boolean; error?: string; results: { id: string; downloads: number; likes: number; last_modified: string }[] }>(
+      `/api/models/hf/search?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
+  listHfFiles: (repo: string) =>
+    jsonReq<{
+      ok: boolean;
+      error?: string;
+      repo_id?: string;
+      files: { path: string; size_bytes: number; size_gb: number; is_mmproj: boolean; url: string }[];
+    }>(`/api/models/hf/files?repo=${encodeURIComponent(repo)}`),
+  getPullJobs: () =>
+    jsonReq<{
+      disk: { dir: string; total_gb: number; free_gb: number; available_gb: number };
+      jobs: {
+        id: string;
+        repo_id: string;
+        filename: string;
+        dest_path: string;
+        status: string;
+        error: string;
+        bytes_downloaded: number;
+        total_bytes: number;
+        speed_mbps: number;
+        pct: number;
+        auto_register: boolean;
+      }[];
+    }>('/api/models/pulls'),
+  startPull: (payload: {
+    repo_id: string;
+    filename: string;
+    size_bytes?: number;
+    auto_register?: boolean;
+    hf_token?: string;
+  }) =>
+    jsonReq<{ ok: boolean; job_id: string }>('/api/models/pull', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelPull: (jobId: string) =>
+    jsonReq<{ ok: boolean }>(`/api/models/pulls/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  // Alerting (ntfy / webhook) & W3C OTLP Tracing
+  getAlertConfig: () =>
+    jsonReq<{
+      enabled: boolean;
+      ntfy_url: string;
+      webhook_url: string;
+      otlp_endpoint: string;
+      gpu_temp_threshold_c: number;
+      ram_used_pct_threshold: number;
+      alert_on_worker_crash: boolean;
+      alert_on_npu_circuit: boolean;
+      alert_on_failover: boolean;
+      cooldown_seconds: number;
+    }>('/api/alerts/config'),
+  saveAlertConfig: (cfg: Record<string, unknown>) =>
+    jsonReq<Record<string, unknown>>('/api/alerts/config', {
+      method: 'PUT',
+      body: JSON.stringify(cfg),
+    }),
+  getAlertHistory: (limit = 50) =>
+    jsonReq<{
+      alerts: {
+        id: number;
+        ts_ms: number;
+        kind: string;
+        severity: string;
+        title: string;
+        message: string;
+        delivered: boolean;
+        target: string;
+        error: string;
+      }[];
+    }>(`/api/alerts/history?limit=${limit}`),
+  sendTestAlert: () =>
+    jsonReq<{ ok: boolean; target: string; error: string }>('/api/alerts/test', {
+      method: 'POST',
+      body: '{}',
+    }),
+  getTraces: (limit = 100) =>
+    jsonReq<{
+      otlp_endpoint: string;
+      spans: {
+        trace_id: string;
+        span_id: string;
+        parent_span_id: string;
+        name: string;
+        endpoint: string;
+        model: string;
+        user: string;
+        remote_node: string;
+        http_status: number;
+        fallback_used: boolean;
+        start_ms: number;
+        duration_ms: number;
+        ttft_ms: number;
+        prompt_tokens: number;
+        completion_tokens: number;
+      }[];
+    }>(`/api/traces?limit=${limit}`),
+  // OpenAI /v1/files & /v1/batches
+  uploadBatchFile: (filename: string, content: string) =>
+    jsonReq<{ id: string; filename: string; bytes: number; purpose: string }>('/v1/files', {
+      method: 'POST',
+      body: JSON.stringify({ filename, purpose: 'batch', content }),
+    }),
+  getFileContent: async (fileId: string) => {
+    const res = await fetch(`/v1/files/${encodeURIComponent(fileId)}/content`, {
+      headers: getStoredSessionToken() ? { 'X-Helios-Session': getStoredSessionToken() } : {},
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.text();
+  },
+  listBatches: () =>
+    jsonReq<{
+      data: {
+        id: string;
+        endpoint: string;
+        input_file_id: string;
+        output_file_id: string | null;
+        error_file_id: string | null;
+        status: string;
+        created_at: number;
+        completed_at?: number;
+        request_counts: { total: number; completed: number; failed: number };
+      }[];
+    }>('/v1/batches'),
+  createBatch: (input_file_id: string, endpoint = '/v1/chat/completions') =>
+    jsonReq<{ id: string; status: string }>('/v1/batches', {
+      method: 'POST',
+      body: JSON.stringify({ input_file_id, endpoint, completion_window: '24h' }),
+    }),
+  cancelBatch: (batchId: string) =>
+    jsonReq<{ id: string; status: string }>(`/v1/batches/${encodeURIComponent(batchId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    }),
   importLlamaSwap: (yaml: string, apply = false, merge = true) =>
     jsonReq<{ ok: boolean; imported_count: number; config: HubConfig }>('/api/config/import-llama-swap', {
       method: 'POST',

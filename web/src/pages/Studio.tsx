@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Eye,
+  FileSpreadsheet,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -25,7 +26,7 @@ import {
 import { heliosApi } from '../lib/api';
 import type { ManagedModel } from '../types/helios';
 
-type StudioTab = 'image' | 'audio' | 'voice' | 'vision' | 'embed';
+type StudioTab = 'image' | 'audio' | 'voice' | 'vision' | 'embed' | 'batches';
 type MirageMode = 'default' | 'search';
 
 const MIRAGE_PRESET_OBJECTS = [
@@ -159,6 +160,45 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     { index: number; score: number; mode: 'reranker' | 'cosine'; text: string }[]
   >([]);
   const [embedSummary, setEmbedSummary] = useState<string>('');
+
+  // OpenAI Batch API (/v1/files + /v1/batches)
+  const [batchEndpoint, setBatchEndpoint] = useState<'/v1/chat/completions' | '/v1/embeddings'>('/v1/chat/completions');
+  const [batchJsonl, setBatchJsonl] = useState(
+    '{"custom_id":"q1","method":"POST","url":"/v1/chat/completions","body":{"model":"default","messages":[{"role":"user","content":"Name 3 planets in one short sentence."}],"max_tokens":64}}\n' +
+      '{"custom_id":"q2","method":"POST","url":"/v1/chat/completions","body":{"model":"default","messages":[{"role":"user","content":"What is 17 * 23? Answer with just the number."}],"max_tokens":32}}'
+  );
+  const [batchList, setBatchList] = useState<Awaited<ReturnType<typeof heliosApi.listBatches>>['data']>([]);
+  const [batchPreview, setBatchPreview] = useState<{ id: string; content: string } | null>(null);
+
+  const refreshBatches = async () => {
+    try {
+      const res = await heliosApi.listBatches();
+      setBatchList(res.data || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== 'batches') return;
+    void refreshBatches();
+    const id = window.setInterval(() => void refreshBatches(), 2000);
+    return () => window.clearInterval(id);
+  }, [tab]);
+
+  const submitBatchJob = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const f = await heliosApi.uploadBatchFile(`batch_${Date.now()}.jsonl`, batchJsonl);
+      await heliosApi.createBatch(f.id, batchEndpoint);
+      await refreshBatches();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!imgModel && imageModels.length > 0) {
@@ -806,6 +846,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
               ['voice', 'Realtime Voice', Phone],
               ['vision', 'Mirage Vision', Eye],
               ['embed', 'Embed & Rank', Layers],
+              ['batches', 'Batches', FileSpreadsheet],
             ] as const
           ).map(([id, label, Icon]) => {
             const active = tab === id;
@@ -1812,6 +1853,127 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 Send
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* BATCHES (/v1/files + /v1/batches) */}
+      {tab === 'batches' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-6 h-panel p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FileSpreadsheet className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                <h2 className="text-[14px] font-semibold">Idle-Priority Batch Job (/v1/batches)</h2>
+              </div>
+              <select
+                value={batchEndpoint}
+                onChange={(e) => setBatchEndpoint(e.target.value as '/v1/chat/completions' | '/v1/embeddings')}
+                className="h-input px-2 py-1 text-[12px] font-mono"
+              >
+                <option value="/v1/chat/completions">/v1/chat/completions</option>
+                <option value="/v1/embeddings">/v1/embeddings</option>
+              </select>
+            </div>
+            <p className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              Each JSONL line runs asynchronously at <code>priority: "low"</code> so bulk evals or extraction never
+              slow down interactive chat or voice.
+            </p>
+            <textarea
+              rows={9}
+              value={batchJsonl}
+              onChange={(e) => setBatchJsonl(e.target.value)}
+              className="h-input w-full p-2.5 font-mono text-[12px]"
+            />
+            <button onClick={submitBatchJob} disabled={busy || !batchJsonl.trim()} className="h-btn h-btn-primary w-full justify-center">
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              Upload JSONL &amp; Start Batch
+            </button>
+          </div>
+
+          <div className="lg:col-span-6 h-panel p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[14px] font-semibold">Batch Jobs ({batchList.length})</h2>
+              <button onClick={() => void refreshBatches()} className="h-btn h-btn-ghost px-2 py-1 text-[12px]">
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh
+              </button>
+            </div>
+            {batchList.length === 0 ? (
+              <div className="py-12 text-center text-[13px]" style={{ color: 'var(--ink-muted)' }}>
+                No batch jobs submitted yet.
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[300px] overflow-y-auto">
+                {batchList.map((b) => {
+                  const pct =
+                    b.request_counts.total > 0
+                      ? ((b.request_counts.completed + b.request_counts.failed) / b.request_counts.total) * 100
+                      : 0;
+                  return (
+                    <div
+                      key={b.id}
+                      className="rounded-md border p-3 space-y-2 text-[12.5px]"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                        <span className="font-semibold">{b.id}</span>
+                        <span className="text-[11.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                          {b.status} · {b.request_counts.completed}/{b.request_counts.total} ok
+                          {b.request_counts.failed > 0 ? ` · ${b.request_counts.failed} err` : ''}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+                        <div className="h-full" style={{ width: `${pct}%`, backgroundColor: 'var(--accent)' }} />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {b.status === 'in_progress' && (
+                          <button
+                            onClick={() => void heliosApi.cancelBatch(b.id).then(refreshBatches)}
+                            className="h-btn h-btn-danger px-2.5 py-1 text-[11.5px]"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                        {b.output_file_id && (
+                          <button
+                            onClick={async () => {
+                              try {
+                                const txt = await heliosApi.getFileContent(b.output_file_id!);
+                                setBatchPreview({ id: b.output_file_id!, content: txt });
+                              } catch (e) {
+                                setError(e instanceof Error ? e.message : String(e));
+                              }
+                            }}
+                            className="h-btn h-btn-secondary px-2.5 py-1 text-[11.5px]"
+                          >
+                            <Download className="h-3 w-3" />
+                            View Output JSONL
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {batchPreview && (
+              <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="flex items-center justify-between text-[12px] font-mono">
+                  <span>{batchPreview.id}</span>
+                  <button onClick={() => setBatchPreview(null)} className="underline cursor-pointer">
+                    Close
+                  </button>
+                </div>
+                <pre
+                  className="max-h-48 overflow-auto rounded border p-2.5 font-mono text-[11.5px]"
+                  style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-subtle)' }}
+                >
+                  {batchPreview.content}
+                </pre>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -5,11 +5,14 @@ import {
   ArrowUp,
   Check,
   Code2,
+  Download,
   FolderSearch,
   GitBranch,
+  HardDrive,
   Loader2,
   Plus,
   Save,
+  Search,
   Server,
   Sliders,
   Trash2,
@@ -52,7 +55,7 @@ const BLANK_PROFILE: ModelProfile = {
 };
 
 export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) => {
-  const [subTab, setSubTab] = useState<'profiles' | 'routes' | 'scanner' | 'import'>('profiles');
+  const [subTab, setSubTab] = useState<'profiles' | 'routes' | 'pull' | 'scanner' | 'import'>('profiles');
   const [config, setConfig] = useState<HubConfig | null>(null);
   const [configPath, setConfigPath] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -64,6 +67,18 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
   const [remotePools, setRemotePools] = useState<RemotePoolStatus[]>([]);
   const [probing, setProbing] = useState(false);
   const [savingRoutes, setSavingRoutes] = useState(false);
+
+  // Hugging Face GGUF Puller
+  const [hfQuery, setHfQuery] = useState('unsloth Qwen');
+  const [hfSearching, setHfSearching] = useState(false);
+  const [hfRepos, setHfRepos] = useState<{ id: string; downloads: number; likes: number; last_modified: string }[]>([]);
+  const [hfSelectedRepo, setHfSelectedRepo] = useState('');
+  const [hfFilesLoading, setHfFilesLoading] = useState(false);
+  const [hfFiles, setHfFiles] = useState<{ path: string; size_bytes: number; size_gb: number; is_mmproj: boolean; url: string }[]>([]);
+  const [hfAutoReg, setHfAutoReg] = useState(true);
+  const [hfToken, setHfToken] = useState('');
+  const [pullDisk, setPullDisk] = useState<{ dir: string; total_gb: number; free_gb: number; available_gb: number } | null>(null);
+  const [pullJobs, setPullJobs] = useState<Awaited<ReturnType<typeof heliosApi.getPullJobs>>['jobs']>([]);
 
   const [scanDir, setScanDir] = useState('/models');
   const [scanning, setScanning] = useState(false);
@@ -100,10 +115,76 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
     }
   };
 
+  const loadPulls = async () => {
+    try {
+      const res = await heliosApi.getPullJobs();
+      setPullDisk(res.disk);
+      setPullJobs(res.jobs || []);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     loadConfig();
     loadRoutes();
+    loadPulls();
   }, []);
+
+  useEffect(() => {
+    if (subTab !== 'pull') return;
+    void loadPulls();
+    const id = window.setInterval(() => void loadPulls(), 1500);
+    return () => window.clearInterval(id);
+  }, [subTab]);
+
+  const handleHfSearch = async (qOverride?: string) => {
+    const q = (qOverride ?? hfQuery).trim();
+    setHfSearching(true);
+    setToast(null);
+    try {
+      const res = await heliosApi.searchHfModels(q, 15);
+      if (!res.ok) setToast({ kind: 'err', text: res.error || 'Search failed' });
+      setHfRepos(res.results || []);
+    } catch (e) {
+      setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setHfSearching(false);
+    }
+  };
+
+  const handleSelectHfRepo = async (repoId: string) => {
+    setHfSelectedRepo(repoId);
+    setHfFilesLoading(true);
+    setHfFiles([]);
+    setToast(null);
+    try {
+      const res = await heliosApi.listHfFiles(repoId);
+      if (!res.ok) setToast({ kind: 'err', text: res.error || 'Failed to list files' });
+      setHfFiles(res.files || []);
+    } catch (e) {
+      setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setHfFilesLoading(false);
+    }
+  };
+
+  const handleStartPull = async (repoId: string, f: { path: string; size_bytes: number }) => {
+    setToast(null);
+    try {
+      await heliosApi.startPull({
+        repo_id: repoId,
+        filename: f.path,
+        size_bytes: f.size_bytes,
+        auto_register: hfAutoReg,
+        hf_token: hfToken.trim() || undefined,
+      });
+      await loadPulls();
+      setToast({ kind: 'ok', text: `Started pulling ${repoId}/${f.path}` });
+    } catch (e) {
+      setToast({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    }
+  };
 
   const handleSaveRoutes = async () => {
     setSavingRoutes(true);
@@ -267,6 +348,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
               [
                 ['profiles', 'Profiles', Sliders],
                 ['routes', 'Routes & Pools', GitBranch],
+                ['pull', 'Pull from HF', Download],
                 ['scanner', 'Scan /models', FolderSearch],
                 ['import', 'Import YAML', Upload],
               ] as const
@@ -1082,6 +1164,242 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                         </div>
                       ))}
                     </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 3: HUGGING FACE GGUF MODEL PULLER */}
+      {subTab === 'pull' && (
+        <div className="space-y-5">
+          {/* Disk space + Search bar */}
+          <div className="h-panel p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Download className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
+                <h2 className="text-[15px] font-semibold">Hugging Face GGUF Puller</h2>
+              </div>
+              {pullDisk && (
+                <div className="inline-flex items-center gap-2 font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+                  <HardDrive className="h-3.5 w-3.5" />
+                  <span>
+                    {pullDisk.dir}: <strong style={{ color: 'var(--ink)' }}>{pullDisk.available_gb.toFixed(1)} GiB free</strong> /{' '}
+                    {pullDisk.total_gb.toFixed(0)} GiB
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={hfQuery}
+                onChange={(e) => setHfQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleHfSearch();
+                }}
+                placeholder="Search Hugging Face GGUF repos (e.g. unsloth Qwen3, bartowski Llama)..."
+                className="h-input flex-1 min-w-[240px] px-3 py-2"
+              />
+              <button onClick={() => void handleHfSearch()} disabled={hfSearching} className="h-btn h-btn-primary px-4 py-2">
+                {hfSearching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                Search HF
+              </button>
+              <button
+                onClick={() => {
+                  if (hfQuery.includes('/')) void handleSelectHfRepo(hfQuery.trim());
+                }}
+                disabled={!hfQuery.includes('/') || hfFilesLoading}
+                className="h-btn h-btn-secondary px-3 py-2 text-[12.5px]"
+                title="Load files directly from an exact org/repo"
+              >
+                Open org/repo
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 text-[12px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['unsloth Qwen', 'bartowski', 'ggml-org', 'Qwen3-Embedding'] as const).map((q) => (
+                  <button
+                    key={q}
+                    onClick={() => {
+                      setHfQuery(q);
+                      void handleHfSearch(q);
+                    }}
+                    className="h-btn h-btn-ghost px-2 py-0.5 text-[11.5px] font-mono"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={hfAutoReg}
+                    onChange={(e) => setHfAutoReg(e.target.checked)}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
+                  Auto-create profile on finish
+                </label>
+                <input
+                  type="password"
+                  value={hfToken}
+                  onChange={(e) => setHfToken(e.target.value)}
+                  placeholder="Optional HF_TOKEN (gated repos)"
+                  className="h-input px-2.5 py-1 text-[12px] font-mono w-56"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Search results & GGUF file picker */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-5 h-panel p-3 space-y-2 max-h-[420px] overflow-y-auto">
+              <div className="text-[12px] font-semibold px-1" style={{ color: 'var(--ink-secondary)' }}>
+                Repositories ({hfRepos.length})
+              </div>
+              {hfRepos.length === 0 ? (
+                <div className="py-12 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                  Search Hugging Face or enter an exact <code>org/repo</code> above.
+                </div>
+              ) : (
+                hfRepos.map((r) => {
+                  const active = hfSelectedRepo === r.id;
+                  return (
+                    <button
+                      key={r.id}
+                      onClick={() => void handleSelectHfRepo(r.id)}
+                      className="w-full text-left rounded-md border px-3 py-2 transition-colors cursor-pointer"
+                      style={{
+                        backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                        borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="font-mono text-[12.5px] font-medium truncate">{r.id}</div>
+                      <div className="text-[11px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
+                        {r.downloads.toLocaleString()} pulls · {r.likes.toLocaleString()} likes
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="lg:col-span-7 h-panel p-3 space-y-2 max-h-[420px] overflow-y-auto">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[12px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                  {hfSelectedRepo ? `GGUF files in ${hfSelectedRepo}` : 'GGUF files'}
+                </span>
+                {hfFilesLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent)' }} />}
+              </div>
+              {hfFiles.length === 0 && !hfFilesLoading ? (
+                <div className="py-12 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                  Select a repository on the left to inspect available GGUF quants and sizes.
+                </div>
+              ) : (
+                hfFiles.map((f) => (
+                  <div
+                    key={f.path}
+                    className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12.5px]"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono truncate">{f.path}</div>
+                      <div className="flex items-center gap-2 text-[11px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
+                        <span>{f.size_gb.toFixed(2)} GiB</span>
+                        {f.is_mmproj && (
+                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
+                            vision mmproj
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => void handleStartPull(hfSelectedRepo, f)}
+                      className="h-btn h-btn-primary px-3 py-1 text-[12px] shrink-0"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Pull
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {/* Active & Recent Pull Jobs */}
+          <div className="h-panel p-4 space-y-3">
+            <h3 className="text-[14px] font-semibold">Downloads ({pullJobs.length})</h3>
+            {pullJobs.length === 0 ? (
+              <div className="text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                No downloads started in this session yet. Downloads resume cleanly via <code>.part</code> files.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {pullJobs.map((j) => (
+                  <div
+                    key={j.id}
+                    className="rounded-md border p-3 space-y-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+                      <span className="font-mono font-medium truncate">
+                        {j.repo_id}/{j.filename}
+                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[11.5px]">
+                        <span style={{ color: 'var(--ink-secondary)' }}>
+                          {(j.bytes_downloaded / 1073741824).toFixed(2)}
+                          {j.total_bytes > 0 ? ` / ${(j.total_bytes / 1073741824).toFixed(2)} GiB` : ' GiB'}
+                        </span>
+                        {j.status === 'downloading' && j.speed_mbps > 0 && (
+                          <span style={{ color: 'var(--accent-text)' }}>{j.speed_mbps.toFixed(1)} MiB/s</span>
+                        )}
+                        <span
+                          className="rounded px-1.5 py-0.5 uppercase"
+                          style={{
+                            backgroundColor:
+                              j.status === 'completed'
+                                ? 'var(--status-ok-soft)'
+                                : j.status === 'error'
+                                  ? 'var(--status-err-soft)'
+                                  : 'var(--bg-surface)',
+                            color:
+                              j.status === 'completed'
+                                ? 'var(--status-ok-text)'
+                                : j.status === 'error'
+                                  ? 'var(--status-err-text)'
+                                  : 'var(--ink-secondary)',
+                          }}
+                        >
+                          {j.status} {j.status === 'downloading' ? `${j.pct.toFixed(0)}%` : ''}
+                        </span>
+                        {j.status === 'downloading' && (
+                          <button
+                            onClick={() => void heliosApi.cancelPull(j.id).then(loadPulls)}
+                            className="h-btn h-btn-danger px-2 py-0.5 text-[11.5px]"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ backgroundColor: 'var(--bg-canvas)' }}>
+                      <div
+                        className="h-full transition-all duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, j.pct))}%`,
+                          backgroundColor: j.status === 'error' ? 'var(--status-err)' : 'var(--accent)',
+                        }}
+                      />
+                    </div>
+                    {j.error && (
+                      <div className="text-[11.5px] font-mono" style={{ color: 'var(--status-err-text)' }}>
+                        {j.error}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

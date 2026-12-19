@@ -5067,6 +5067,7 @@ struct ServerScheduler {
     ActiveSlot slots[2];
     DraftCostModel draft_cost_model;
     ServerMetrics metrics;
+    CompiledGrammarMaskCache grammar_mask_cache;
     int interleave_chunk = 1024;
     int interleave_decode_steps = 2;
     std::vector<float> h_full_logits; // lazily allocated only when constrained top-32 misses
@@ -5199,8 +5200,8 @@ struct ServerScheduler {
         if (int(h_full_logits.size()) < eng.n_vocab) h_full_logits.resize(eng.n_vocab);
         eng.q.memcpy(h_full_logits.data(), eng.d_logits + size_t(batch_pos) * size_t(eng.n_vocab), size_t(eng.n_vocab) * sizeof(float));
         eng.q.wait();
-        return TokenConstraintSampler::scan_full_vocab_top32(
-            cst, eng.tokenizer, h_full_logits.data(), eng.n_vocab, greedy_only, out_val, out_idx);
+        return TokenConstraintSampler::scan_full_vocab_top32_cached(
+            grammar_mask_cache, cst, eng.tokenizer, h_full_logits.data(), eng.n_vocab, greedy_only, out_val, out_idx);
     }
 
     TokenLogprobInfo make_logprob(const float* vals, const int32_t* ids, int n, int32_t chosen_id, int top_n) const {
@@ -6730,9 +6731,14 @@ int main(int argc, char** argv) {
                                    const std::map<std::string, std::string>& hdrs) {
             return admin.serve_ui(cfd, m, p, hdrs);
         };
+        admin.batches.local_port = port;
         srv.realtime_ws_handler = [&](int cfd, const std::string& q,
                                       const std::map<std::string, std::string>& hdrs) {
             return admin.handle_realtime_ws(srv, cfd, q, hdrs);
+        };
+        srv.v1_files_batches_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                           const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.handle_v1_files_batches(cfd, m, p, q, hdrs, b);
         };
 
         static halo::OpenAIServer* g_hub_srv = nullptr;
@@ -6921,9 +6927,14 @@ int main(int argc, char** argv) {
                                    const std::map<std::string, std::string>& hdrs) {
             return standalone_admin.serve_ui(cfd, m, p, hdrs);
         };
+        standalone_admin.batches.local_port = port;
         srv.realtime_ws_handler = [&](int cfd, const std::string& q,
                                       const std::map<std::string, std::string>& hdrs) {
             return standalone_admin.handle_realtime_ws(srv, cfd, q, hdrs);
+        };
+        srv.v1_files_batches_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
+                                           const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return standalone_admin.handle_v1_files_batches(cfd, m, p, q, hdrs, b);
         };
 
         srv.serve(host, port);

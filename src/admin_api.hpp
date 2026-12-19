@@ -1,10 +1,13 @@
 #pragma once
 #include "auth_audit.hpp"
+#include "batch_manager.hpp"
 #include "config_store.hpp"
 #include "gguf_tokenizer_cache.hpp"
 #include "http_proxy.hpp"
 #include "log_ring.hpp"
 #include "model_orchestrator.hpp"
+#include "model_puller.hpp"
+#include "observability.hpp"
 #include "realtime_ws.hpp"
 #include "server.hpp"
 #include "sys_telemetry.hpp"
@@ -92,6 +95,9 @@ public:
     AuditLogStore           audit;
     ServerMetrics           metrics;
     GgufTokenizerCache      tok_cache;
+    ModelPullManager        puller;
+    ObservabilityManager    obs;
+    BatchManager            batches;
     std::string             data_dir;
     std::string             ui_dir;                 // optional --ui-dir live override
     std::string             version_str = "helios-2.0";
@@ -119,6 +125,24 @@ public:
         auto st = auth.get_settings();
         audit.init(data_dir + "/audit_logs.jsonl", size_t(st.log_max_entries),
                    st.log_max_file_mb, st.log_max_backups, st.log_retention_days);
+        obs.init(data_dir);
+        batches.init(data_dir, batches.local_port);
+        puller.on_completed = [this](const PullJob& j) {
+            if (!orchestrator || !j.auto_register) return;
+            auto cfg = orchestrator->get_config();
+            auto prof = ModelPullManager::build_profile_for_pull(j);
+            bool exists = false;
+            for (const auto& m : cfg.models) {
+                if (m.id == prof.id || m.model_path == prof.model_path) { exists = true; break; }
+            }
+            if (!exists) {
+                cfg.models.push_back(std::move(prof));
+                std::string err;
+                orchestrator->reload_config(cfg, true, err);
+            }
+            obs.trigger_alert("pull_completed", "info", "Helios Model Pull Complete",
+                              "Downloaded " + j.repo_id + "/" + j.filename);
+        };
     }
 
     // Gate /v1/* inference requests: validates API token / UI session, model allowlists, RPM/TPM & quotas.
@@ -163,10 +187,12 @@ public:
             req_model = standalone_model_id;
         }
 
-        // Tokenize / count_tokens shouldn't consume an RPM slot
+        // Tokenize / count_tokens / files / batches shouldn't consume an RPM slot
         bool count_rpm = (path != "/v1/messages/count_tokens" && path != "/messages/count_tokens" &&
                           path != "/v1/tokenize" && path != "/tokenize" &&
-                          path != "/v1/detokenize" && path != "/detokenize");
+                          path != "/v1/detokenize" && path != "/detokenize" &&
+                          path != "/v1/files" && path.rfind("/v1/files/", 0) != 0 &&
+                          path != "/v1/batches" && path.rfind("/v1/batches/", 0) != 0);
         auto chk = auth.authenticate_v1(headers_lower, req_model, resolved_model, count_rpm);
         if (chk.allowed) return false;
 
@@ -220,6 +246,20 @@ public:
         auth.record_usage(id, rec.prompt_tokens, rec.completion_tokens);
         metrics.record_http_request(rec.model, rec.endpoint, rec.status, id.username,
                                     rec.duration_ms, 0.0, rec.prompt_tokens, rec.completion_tokens);
+        {
+            TraceSpan sp;
+            auto tpit = headers_lower.find("traceparent");
+            if (tpit != headers_lower.end()) parse_w3c_traceparent(tpit->second, sp.trace_id, sp.parent_span_id);
+            sp.name = "POST " + rec.endpoint;
+            sp.endpoint = rec.endpoint;
+            sp.model = rec.model;
+            sp.user = id.username.empty() ? "anonymous" : id.username;
+            sp.http_status = rec.status;
+            sp.duration_ms = rec.duration_ms;
+            sp.prompt_tokens = rec.prompt_tokens;
+            sp.completion_tokens = rec.completion_tokens;
+            obs.record_span(std::move(sp));
+        }
 
         auto st = auth.get_settings();
         if (!st.log_prompts) return;
@@ -266,6 +306,7 @@ public:
 
     std::string build_system_json() {
         auto snap = telemetry.sample();
+        obs.check_telemetry_thresholds(snap.gpu_temp_c, snap.ram_used_gb, snap.ram_total_gb);
         std::string npu_frag = npu_health_fragment ? npu_health_fragment() : "";
         return SystemTelemetryCollector::to_json(snap, orchestrator != nullptr, version_str, npu_frag);
     }
@@ -917,6 +958,96 @@ public:
         if (method == "POST" && path == "/api/system/compact") {
             bool ok = orchestrator ? orchestrator->trigger_host_compaction() : false;
             send_api_json(fd, 200, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            return true;
+        }
+        // --- Observability: ntfy / Webhook Alerting & W3C OTLP Traces ---
+        if (method == "GET" && path == "/api/alerts/config") {
+            send_api_json(fd, 200, obs.config_json());
+            return true;
+        }
+        if (method == "PUT" && path == "/api/alerts/config") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (!obs.update_config_from_json(root)) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Invalid alert config JSON\"}}");
+                return true;
+            }
+            send_api_json(fd, 200, obs.config_json());
+            return true;
+        }
+        if (method == "GET" && path == "/api/alerts/history") {
+            auto qp = parse_query_params(query);
+            size_t lim = qp.count("limit") ? size_t(std::clamp(std::atoi(qp["limit"].c_str()), 1, 200)) : 50;
+            send_api_json(fd, 200, obs.alerts_history_json(lim));
+            return true;
+        }
+        if (method == "POST" && path == "/api/alerts/test") {
+            if (!require_admin()) return true;
+            auto ent = obs.trigger_alert("test", "info", "Helios Test Alert",
+                                         "Test notification from Helios Control Plane.", /*force=*/true, /*sync=*/true);
+            send_api_json(fd, 200, std::string("{\"ok\":") + (ent.delivered ? "true" : "false") +
+                                   ",\"target\":\"" + json_escape(ent.target) +
+                                   "\",\"error\":\"" + json_escape(ent.error) + "\"}");
+            return true;
+        }
+        if (method == "GET" && path == "/api/traces") {
+            auto qp = parse_query_params(query);
+            size_t lim = qp.count("limit") ? size_t(std::clamp(std::atoi(qp["limit"].c_str()), 1, 500)) : 100;
+            send_api_json(fd, 200, obs.traces_json(lim));
+            return true;
+        }
+        // --- Hugging Face GGUF Model Puller ---
+        if (method == "GET" && path == "/api/models/hf/search") {
+            auto qp = parse_query_params(query);
+            std::string qstr = qp.count("q") ? qp["q"] : "";
+            int lim = qp.count("limit") ? std::atoi(qp["limit"].c_str()) : 15;
+            send_api_json(fd, 200, puller.search_hf_json(qstr, lim));
+            return true;
+        }
+        if (method == "GET" && path == "/api/models/hf/files") {
+            auto qp = parse_query_params(query);
+            std::string repo = qp.count("repo") ? qp["repo"] : "";
+            send_api_json(fd, 200, puller.list_hf_files_json(repo));
+            return true;
+        }
+        if (method == "GET" && path == "/api/models/pulls") {
+            std::string mdir = orchestrator ? orchestrator->get_config().models_scan_dir : "/models";
+            send_api_json(fd, 200, puller.jobs_json(mdir));
+            return true;
+        }
+        if (method == "POST" && path == "/api/models/pull") {
+            if (!require_admin()) return true;
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ || !root.has("repo_id") || !root.has("filename")) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"Missing 'repo_id' or 'filename'\"}}");
+                return true;
+            }
+            std::string repo = root.at("repo_id").str;
+            std::string fn = root.at("filename").str;
+            uint64_t exp_bytes = (root.has("size_bytes") && root.at("size_bytes").type == JsonVal::J_NUM)
+                                     ? uint64_t(std::max(0.0, root.at("size_bytes").num)) : 0;
+            bool auto_reg = !(root.has("auto_register") && root.at("auto_register").type == JsonVal::J_BOOL && !root.at("auto_register").b);
+            std::string hf_tok = (root.has("hf_token") && root.at("hf_token").type == JsonVal::J_STR) ? root.at("hf_token").str : "";
+            std::string mdir = (root.has("models_dir") && root.at("models_dir").type == JsonVal::J_STR && !root.at("models_dir").str.empty())
+                                   ? root.at("models_dir").str
+                                   : (orchestrator ? orchestrator->get_config().models_scan_dir : "/models");
+            std::string err;
+            std::string jid = puller.start_pull(repo, fn, mdir, exp_bytes, auto_reg, hf_tok, err);
+            if (jid.empty()) {
+                send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                return true;
+            }
+            send_api_json(fd, 202, "{\"ok\":true,\"job_id\":\"" + json_escape(jid) + "\"}");
+            return true;
+        }
+        if (method == "POST" && path.rfind("/api/models/pulls/", 0) == 0 && path.size() > 25 &&
+            path.compare(path.size() - 7, 7, "/cancel") == 0) {
+            if (!require_admin()) return true;
+            std::string jid = path.substr(18, path.size() - 18 - 7);
+            bool ok = puller.cancel_pull(jid);
+            send_api_json(fd, ok ? 200 : 404, std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
             return true;
         }
 
@@ -1666,6 +1797,11 @@ public:
         if (!ok) {
             if (prof && prof->runner == "proxy") {
                 orchestrator->mark_remote_node_unhealthy(lease.host, lease.port);
+                obs.trigger_alert("failover", "warn", "Helios Remote Node Unhealthy",
+                                  "Proxy node " + lease.host + ":" + std::to_string(lease.port) + " failed for model " + lease.model_id);
+            } else {
+                obs.trigger_alert("worker_crash", "critical", "Helios Worker Proxy Failure",
+                                  "Worker failed to respond for model '" + lease.model_id + "' on " + path);
             }
             audit_entry.status = 502;
             if (audit_entry.error_message.empty()) {
@@ -1674,11 +1810,31 @@ public:
             send_api_json(fd, 502, is_anthropic_msg
                 ? anthropic_error_json("api_error", audit_entry.error_message)
                 : ("{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}"));
+        } else if (lease.used_fallback) {
+            obs.trigger_alert("failover", "warn", "Helios Route Failover Triggered",
+                              "Request for '" + req_model + "' failed over to '" + lease.model_id + "'");
         }
         auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
         metrics.record_http_request(audit_entry.model, path, audit_entry.status, caller_id.username,
                                     audit_entry.duration_ms, audit_entry.ttft_ms,
                                     audit_entry.prompt_tokens, audit_entry.completion_tokens);
+        {
+            TraceSpan sp;
+            auto tpit = headers_lower.find("traceparent");
+            if (tpit != headers_lower.end()) parse_w3c_traceparent(tpit->second, sp.trace_id, sp.parent_span_id);
+            sp.name = method + " " + path;
+            sp.endpoint = path;
+            sp.model = lease.model_id;
+            sp.user = caller_id.username.empty() ? "anonymous" : caller_id.username;
+            sp.remote_node = lease.host + ":" + std::to_string(lease.port);
+            sp.http_status = audit_entry.status;
+            sp.fallback_used = lease.used_fallback;
+            sp.duration_ms = audit_entry.duration_ms;
+            sp.ttft_ms = audit_entry.ttft_ms;
+            sp.prompt_tokens = audit_entry.prompt_tokens;
+            sp.completion_tokens = audit_entry.completion_tokens;
+            obs.record_span(std::move(sp));
+        }
         if (auth_st.log_prompts) {
             audit.append(std::move(audit_entry));
         }
@@ -2022,6 +2178,142 @@ public:
         };
 
         return run_realtime_ws_session(fd, query_str, headers_lower, cb);
+    }
+
+    // Handle OpenAI-compatible /v1/files and /v1/batches endpoints
+    bool handle_v1_files_batches(int fd,
+                                 const std::string& method,
+                                 const std::string& path,
+                                 const std::string& query,
+                                 const std::map<std::string, std::string>& headers_lower,
+                                 const std::string& body) {
+        if (path == "/v1/files") {
+            if (method == "GET") {
+                send_api_json(fd, 200, batches.list_files_json());
+                return true;
+            }
+            if (method == "POST") {
+                std::string content = body;
+                std::string purpose = "batch";
+                std::string filename = "batch_input.jsonl";
+                auto ctit = headers_lower.find("content-type");
+                bool is_mp = (ctit != headers_lower.end() && ctit->second.find("multipart/form-data") != std::string::npos);
+                if (is_mp) {
+                    std::string p = OpenAIServer::extract_multipart_field(body, "purpose");
+                    if (!p.empty()) purpose = trim_ws(p);
+                    std::string f = OpenAIServer::extract_multipart_field(body, "file");
+                    if (!f.empty()) content = std::move(f);
+                    size_t fn_p = body.find("filename=\"");
+                    if (fn_p != std::string::npos) {
+                        size_t fn_e = body.find('"', fn_p + 10);
+                        if (fn_e != std::string::npos && fn_e > fn_p + 10) filename = body.substr(fn_p + 10, fn_e - fn_p - 10);
+                    }
+                } else {
+                    auto qp = parse_query_params(query);
+                    if (qp.count("purpose") && !qp["purpose"].empty()) purpose = qp["purpose"];
+                    if (qp.count("filename") && !qp["filename"].empty()) filename = qp["filename"];
+                    if (!body.empty() && body[0] == '{') {
+                        JsonParser jp{body, 0};
+                        JsonVal j = jp.parse();
+                        if (j.type == JsonVal::J_OBJ && j.has("content") && j.at("content").type == JsonVal::J_STR) {
+                            content = j.at("content").str;
+                            if (j.has("purpose") && j.at("purpose").type == JsonVal::J_STR) purpose = j.at("purpose").str;
+                            if (j.has("filename") && j.at("filename").type == JsonVal::J_STR) filename = j.at("filename").str;
+                        }
+                    }
+                }
+                if (content.empty()) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"Uploaded file content is empty\"}}");
+                    return true;
+                }
+                auto rec = batches.store_file(filename, purpose, content);
+                send_api_json(fd, 200, BatchManager::file_to_json(rec));
+                return true;
+            }
+        }
+        if (path.rfind("/v1/files/", 0) == 0 && path.size() > 10) {
+            std::string rest = path.substr(10);
+            size_t sl = rest.find('/');
+            std::string fid = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+            std::string act = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+            if (act == "content" && method == "GET") {
+                std::string raw;
+                if (!batches.read_file_content(fid, raw)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"File not found\"}}");
+                    return true;
+                }
+                OpenAIServer::send_response(fd, 200, "application/x-ndjson; charset=utf-8", raw, false);
+                return true;
+            }
+            if (act.empty() && method == "GET") {
+                StoredFileRecord rec;
+                if (!batches.get_file(fid, rec)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"File not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, BatchManager::file_to_json(rec));
+                return true;
+            }
+            if (act.empty() && method == "DELETE") {
+                bool ok = batches.delete_file(fid);
+                send_api_json(fd, ok ? 200 : 404,
+                              std::string("{\"id\":\"") + json_escape(fid) + "\",\"object\":\"file\",\"deleted\":" + (ok ? "true" : "false") + "}");
+                return true;
+            }
+        }
+        if (path == "/v1/batches") {
+            if (method == "GET") {
+                send_api_json(fd, 200, batches.list_batches_json());
+                return true;
+            }
+            if (method == "POST") {
+                JsonParser jp{body, 0};
+                JsonVal root = jp.parse();
+                if (root.type != JsonVal::J_OBJ || !root.has("input_file_id") || root.at("input_file_id").type != JsonVal::J_STR) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"Missing 'input_file_id'\"}}");
+                    return true;
+                }
+                std::string fid = root.at("input_file_id").str;
+                std::string ep = (root.has("endpoint") && root.at("endpoint").type == JsonVal::J_STR) ? root.at("endpoint").str : "/v1/chat/completions";
+                std::string cw = (root.has("completion_window") && root.at("completion_window").type == JsonVal::J_STR) ? root.at("completion_window").str : "24h";
+                std::string auth_hdr;
+                auto ait = headers_lower.find("authorization");
+                if (ait != headers_lower.end()) auth_hdr = ait->second;
+                std::string err;
+                auto job = batches.create_batch(fid, ep, cw, auth_hdr, err);
+                if (!job) {
+                    send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, BatchManager::batch_to_json(*job));
+                return true;
+            }
+        }
+        if (path.rfind("/v1/batches/", 0) == 0 && path.size() > 12) {
+            std::string rest = path.substr(12);
+            size_t sl = rest.find('/');
+            std::string bid = (sl == std::string::npos) ? rest : rest.substr(0, sl);
+            std::string act = (sl == std::string::npos) ? "" : rest.substr(sl + 1);
+            if (act.empty() && method == "GET") {
+                std::string out;
+                if (!batches.get_batch_json(bid, out)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Batch not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, out);
+                return true;
+            }
+            if (act == "cancel" && method == "POST") {
+                std::string out;
+                if (!batches.cancel_batch(bid, out)) {
+                    send_api_json(fd, 404, "{\"error\":{\"message\":\"Batch not found\"}}");
+                    return true;
+                }
+                send_api_json(fd, 200, out);
+                return true;
+            }
+        }
+        return false;
     }
 };
 
