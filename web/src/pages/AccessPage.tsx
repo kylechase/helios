@@ -111,6 +111,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     daily_limit: '',
     monthly_limit: '',
     total_limit: '',
+    rpm_limit: '',
+    tpm_limit: '',
+    allowed_models: '',
     notes: '',
   });
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
@@ -122,6 +125,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     daily_limit: '',
     monthly_limit: '',
     total_limit: '',
+    rpm_limit: '',
+    tpm_limit: '',
+    allowed_models: '',
     notes: '',
   });
 
@@ -151,8 +157,12 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     log_prompts: true,
     log_max_entries: 2000,
     log_max_body_chars: 65536,
+    log_max_file_mb: 50,
+    log_max_backups: 5,
+    log_retention_days: 30,
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [rotatingLogs, setRotatingLogs] = useState(false);
 
   const notify = (kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -167,6 +177,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       log_prompts: authStatus.log_prompts,
       log_max_entries: authStatus.log_max_entries,
       log_max_body_chars: authStatus.log_max_body_chars,
+      log_max_file_mb: authStatus.log_max_file_mb ?? 50,
+      log_max_backups: authStatus.log_max_backups ?? 5,
+      log_retention_days: authStatus.log_retention_days ?? 30,
     });
   }, [authStatus]);
 
@@ -306,6 +319,12 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     }
   };
 
+  const parseCsvModels = (s: string) =>
+    s
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+
   // ---- User Directory Admin handlers ----
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,10 +335,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         role: newUserForm.role,
         password: newUserForm.password || undefined,
         notes: newUserForm.notes.trim() || undefined,
+        allowed_models: parseCsvModels(newUserForm.allowed_models),
         quota: {
           daily_token_limit: Number(newUserForm.daily_limit) || 0,
           monthly_token_limit: Number(newUserForm.monthly_limit) || 0,
           total_token_limit: Number(newUserForm.total_limit) || 0,
+          rpm_limit: Number(newUserForm.rpm_limit) || 0,
+          tpm_limit: Number(newUserForm.tpm_limit) || 0,
         },
       });
       setShowNewUser(false);
@@ -331,6 +353,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         daily_limit: '',
         monthly_limit: '',
         total_limit: '',
+        rpm_limit: '',
+        tpm_limit: '',
+        allowed_models: '',
         notes: '',
       });
       notify('ok', `Created user '${res.user.username}'`);
@@ -350,6 +375,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       daily_limit: u.quota.daily_token_limit ? String(u.quota.daily_token_limit) : '',
       monthly_limit: u.quota.monthly_token_limit ? String(u.quota.monthly_token_limit) : '',
       total_limit: u.quota.total_token_limit ? String(u.quota.total_token_limit) : '',
+      rpm_limit: u.quota.rpm_limit ? String(u.quota.rpm_limit) : '',
+      tpm_limit: u.quota.tpm_limit ? String(u.quota.tpm_limit) : '',
+      allowed_models: (u.allowed_models || []).join(', '),
       notes: u.notes || '',
     });
   };
@@ -362,10 +390,13 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         role: editUserForm.role,
         password: editUserForm.password || undefined,
         notes: editUserForm.notes,
+        allowed_models: parseCsvModels(editUserForm.allowed_models),
         quota: {
           daily_token_limit: Number(editUserForm.daily_limit) || 0,
           monthly_token_limit: Number(editUserForm.monthly_limit) || 0,
           total_token_limit: Number(editUserForm.total_limit) || 0,
+          rpm_limit: Number(editUserForm.rpm_limit) || 0,
+          tpm_limit: Number(editUserForm.tpm_limit) || 0,
         },
       });
       setEditingUserId(null);
@@ -413,11 +444,29 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     try {
       await heliosApi.updateAuthSettings(settingsDraft);
       await onAuthStatusChanged();
-      notify('ok', 'Saved authentication and logging settings');
+      notify('ok', 'Saved authentication, rate-limit, and audit rotation settings');
     } catch (err) {
       notify('err', err instanceof Error ? err.message : String(err));
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleRotateLogs = async () => {
+    setRotatingLogs(true);
+    try {
+      const res = await heliosApi.rotateAuditLogs();
+      notify(
+        'ok',
+        res.rotated
+          ? `Rotated audit_logs.jsonl (${res.storage.backup_count} backup archive${res.storage.backup_count === 1 ? '' : 's'})`
+          : 'No active audit_logs.jsonl file to rotate yet'
+      );
+      void loadAudit();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : String(err));
+    } finally {
+      setRotatingLogs(false);
     }
   };
 
@@ -1167,6 +1216,37 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   />
                 </label>
                 <label className="space-y-1">
+                  <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>RPM limit (reqs/min)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={newUserForm.rpm_limit}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, rpm_limit: e.target.value })}
+                    placeholder="0 = unlimited"
+                    className="h-input w-full px-2.5 py-1.5 font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>TPM limit (tokens/min)</span>
+                  <input
+                    type="number"
+                    min="0"
+                    value={newUserForm.tpm_limit}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, tpm_limit: e.target.value })}
+                    placeholder="0 = unlimited"
+                    className="h-input w-full px-2.5 py-1.5 font-mono"
+                  />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Allowed models (blank = all, supports * wildcard)</span>
+                  <input
+                    value={newUserForm.allowed_models}
+                    onChange={(e) => setNewUserForm({ ...newUserForm, allowed_models: e.target.value })}
+                    placeholder="e.g. qwen*, cactus-mirage-51m"
+                    className="h-input w-full px-2.5 py-1.5 font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
                   <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Notes</span>
                   <input
                     value={newUserForm.notes}
@@ -1257,6 +1337,29 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           >
                             <KeyRound className="h-2.5 w-2.5" /> {activeTokens} active key{activeTokens === 1 ? '' : 's'}
                           </span>
+                          {(u.quota.rpm_limit > 0 || u.quota.tpm_limit > 0) && (
+                            <span
+                              className="rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--accent-text)' }}
+                            >
+                              {[
+                                u.quota.rpm_limit > 0 ? `${u.quota.rpm_limit} RPM` : '',
+                                u.quota.tpm_limit > 0 ? `${fmtNum(u.quota.tpm_limit)} TPM` : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          )}
+                          {u.allowed_models && u.allowed_models.length > 0 && (
+                            <span
+                              className="rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }}
+                              title={`Allowed models: ${u.allowed_models.join(', ')}`}
+                            >
+                              models: {u.allowed_models.slice(0, 2).join(', ')}
+                              {u.allowed_models.length > 2 ? ` +${u.allowed_models.length - 2}` : ''}
+                            </span>
+                          )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
                           <span>{fmtNum(u.usage.total_requests)} reqs</span>
@@ -1441,6 +1544,37 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             />
                           </label>
                           <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>RPM limit (reqs/min)</span>
+                            <input
+                              type="number"
+                              min="0"
+                              value={editUserForm.rpm_limit}
+                              onChange={(e) => setEditUserForm({ ...editUserForm, rpm_limit: e.target.value })}
+                              placeholder="0 = unlimited"
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>TPM limit (tokens/min)</span>
+                            <input
+                              type="number"
+                              min="0"
+                              value={editUserForm.tpm_limit}
+                              onChange={(e) => setEditUserForm({ ...editUserForm, tpm_limit: e.target.value })}
+                              placeholder="0 = unlimited"
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
+                          <label className="space-y-1 sm:col-span-2">
+                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Allowed models (blank = all, * wildcard)</span>
+                            <input
+                              value={editUserForm.allowed_models}
+                              onChange={(e) => setEditUserForm({ ...editUserForm, allowed_models: e.target.value })}
+                              placeholder="e.g. qwen*, cactus-mirage-51m"
+                              className="h-input w-full px-2.5 py-1.5 font-mono"
+                            />
+                          </label>
+                          <label className="space-y-1">
                             <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Notes</span>
                             <input
                               value={editUserForm.notes}
@@ -1533,7 +1667,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
               />
             </label>
 
-            <div className="grid grid-cols-2 gap-3 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
               <label className="space-y-1">
                 <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Max retained entries</span>
                 <input
@@ -1557,7 +1691,62 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   className="h-input w-full px-2.5 py-1.5 font-mono"
                 />
               </label>
+              <label className="space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Rotate at size (MB)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2048}
+                  value={settingsDraft.log_max_file_mb}
+                  onChange={(e) => setSettingsDraft({ ...settingsDraft, log_max_file_mb: Number(e.target.value) })}
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Backup archives</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={settingsDraft.log_max_backups}
+                  onChange={(e) => setSettingsDraft({ ...settingsDraft, log_max_backups: Number(e.target.value) })}
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Retention days (0 = forever)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={settingsDraft.log_retention_days}
+                  onChange={(e) => setSettingsDraft({ ...settingsDraft, log_retention_days: Number(e.target.value) })}
+                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                />
+              </label>
             </div>
+
+            {auditData?.storage && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[12px] font-mono"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--ink-secondary)' }}
+              >
+                <span>
+                  Disk: {(auditData.storage.active_bytes / (1024 * 1024)).toFixed(2)} MB active ·{' '}
+                  {(auditData.storage.total_bytes / (1024 * 1024)).toFixed(2)} MB total ·{' '}
+                  {auditData.storage.backup_count} backup{auditData.storage.backup_count === 1 ? '' : 's'}
+                </span>
+                <button
+                  type="button"
+                  disabled={rotatingLogs}
+                  onClick={() => void handleRotateLogs()}
+                  className="h-btn h-btn-secondary px-2.5 py-1 text-[11.5px]"
+                >
+                  {rotatingLogs ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                  Rotate now
+                </button>
+              </div>
+            )}
 
             <div className="flex justify-end pt-2">
               <button

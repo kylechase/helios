@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <fcntl.h>
@@ -344,12 +345,17 @@ struct AuthSettings {
     bool log_prompts        = true;
     int  log_max_entries    = 2000;
     int  log_max_body_chars = 65536;
+    int  log_max_file_mb    = 50;   // Rotate active audit_logs.jsonl once it exceeds this size (1..2048 MB)
+    int  log_max_backups    = 5;    // Rotated archive files to retain (audit_logs.jsonl.1 .. .N, 0..50)
+    int  log_retention_days = 30;   // Prune entries & rotated archives older than N days (0 = keep forever)
 };
 
 struct UserQuota {
     int64_t daily_token_limit   = 0; // 0 = unlimited
     int64_t monthly_token_limit = 0; // 0 = unlimited
     int64_t total_token_limit   = 0; // 0 = unlimited
+    int64_t rpm_limit           = 0; // 0 = unlimited (requests per 60s sliding window)
+    int64_t tpm_limit           = 0; // 0 = unlimited (tokens per 60s sliding window)
 };
 
 struct UserUsage {
@@ -377,6 +383,9 @@ struct ApiTokenRecord {
     int64_t     prompt_tokens     = 0;
     int64_t     completion_tokens = 0;
     int64_t     total_tokens      = 0;
+    int64_t     rpm_limit         = 0; // 0 = inherit user quota
+    int64_t     tpm_limit         = 0; // 0 = inherit user quota
+    std::vector<std::string> allowed_models; // empty = all models allowed (supports exact or prefix* glob)
 };
 
 struct UserRecord {
@@ -390,6 +399,7 @@ struct UserRecord {
     UserQuota   quota;
     UserUsage   usage;
     int64_t     created_at_ms = 0;
+    std::vector<std::string> allowed_models; // empty = all models allowed (supports exact or prefix* glob)
     std::vector<ApiTokenRecord> tokens;
 };
 
@@ -414,10 +424,15 @@ struct AuthIdentity {
 };
 
 struct AuthCheckResult {
-    bool         allowed     = true;
-    int          http_status = 200;
+    bool         allowed         = true;
+    int          http_status     = 200;
     std::string  error_type;
     std::string  error_message;
+    int          retry_after_sec = 0;
+    int64_t      limit_rpm       = 0;
+    int64_t      remaining_rpm   = -1;
+    int64_t      limit_tpm       = 0;
+    int64_t      remaining_tpm   = -1;
     AuthIdentity identity;
 };
 
@@ -458,6 +473,15 @@ public:
         }
         if (body.has("log_max_body_chars") && body.at("log_max_body_chars").type == JsonVal::J_NUM) {
             next.log_max_body_chars = std::clamp(int(body.at("log_max_body_chars").num), 2048, 524288);
+        }
+        if (body.has("log_max_file_mb") && body.at("log_max_file_mb").type == JsonVal::J_NUM) {
+            next.log_max_file_mb = std::clamp(int(body.at("log_max_file_mb").num), 1, 2048);
+        }
+        if (body.has("log_max_backups") && body.at("log_max_backups").type == JsonVal::J_NUM) {
+            next.log_max_backups = std::clamp(int(body.at("log_max_backups").num), 0, 50);
+        }
+        if (body.has("log_retention_days") && body.at("log_retention_days").type == JsonVal::J_NUM) {
+            next.log_retention_days = std::clamp(int(body.at("log_retention_days").num), 0, 3650);
         }
         if (next.require_ui_auth && !has_admin_with_password_locked()) {
             err_out = "Create an enabled admin user with a password before enabling Web UI authentication.";
@@ -512,8 +536,62 @@ public:
         return anon;
     }
 
-    // Authenticate and quota-check a /v1/* inference call.
-    AuthCheckResult authenticate_v1(const std::map<std::string, std::string>& headers_lower) {
+    static bool model_matches_allowlist(const std::vector<std::string>& allowlist,
+                                        const std::string& requested_model,
+                                        const std::string& resolved_model = "") {
+        if (allowlist.empty()) return true;
+        if (requested_model.empty() && resolved_model.empty()) return true;
+        std::string req_l = to_lower_copy(requested_model);
+        std::string res_l = to_lower_copy(resolved_model);
+        auto matches_one = [](const std::string& pat_l, const std::string& target_l) -> bool {
+            if (target_l.empty()) return false;
+            if (pat_l == "*") return true;
+            if (!pat_l.empty() && pat_l.back() == '*') {
+                std::string pfx = pat_l.substr(0, pat_l.size() - 1);
+                return target_l.rfind(pfx, 0) == 0;
+            }
+            return target_l == pat_l;
+        };
+        for (const auto& pat : allowlist) {
+            std::string pl = to_lower_copy(pat);
+            if (pl.empty()) continue;
+            if (matches_one(pl, req_l) || matches_one(pl, res_l)) return true;
+        }
+        return false;
+    }
+
+    static std::vector<std::string> parse_allowed_models(const JsonVal& v) {
+        std::vector<std::string> out;
+        auto push_clean = [&](std::string s) {
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+            if (s.empty()) return;
+            for (const auto& ex : out) {
+                if (to_lower_copy(ex) == to_lower_copy(s)) return;
+            }
+            out.push_back(std::move(s));
+        };
+        if (v.type == JsonVal::J_ARR) {
+            for (const auto& item : v.arr) {
+                if (item.type == JsonVal::J_STR) push_clean(item.str);
+            }
+        } else if (v.type == JsonVal::J_STR) {
+            size_t pos = 0;
+            while (pos < v.str.size()) {
+                size_t comma = v.str.find(',', pos);
+                if (comma == std::string::npos) comma = v.str.size();
+                push_clean(v.str.substr(pos, comma - pos));
+                pos = comma + 1;
+            }
+        }
+        return out;
+    }
+
+    // Authenticate, enforce model allowlist, and check sliding-window RPM/TPM + quotas on /v1/* calls.
+    AuthCheckResult authenticate_v1(const std::map<std::string, std::string>& headers_lower,
+                                    const std::string& requested_model = "",
+                                    const std::string& resolved_model = "",
+                                    bool record_rpm_hit = true) {
         std::lock_guard<std::mutex> lk(mu_);
         AuthCheckResult res;
         int64_t now = now_epoch_ms();
@@ -527,6 +605,13 @@ public:
             for (auto& u : users_) {
                 for (const auto& t : u.tokens) {
                     if (ct_equal(t.token_hash, h)) {
+                        res.identity.user_id      = u.id;
+                        res.identity.username     = u.username;
+                        res.identity.display_name = u.display_name.empty() ? u.username : u.display_name;
+                        res.identity.role         = u.role;
+                        res.identity.token_id     = t.id;
+                        res.identity.token_name   = t.name;
+                        res.identity.token_prefix = t.prefix;
                         if (!u.enabled) {
                             res.allowed = false;
                             res.http_status = 403;
@@ -548,23 +633,37 @@ public:
                             res.error_message = "API token '" + t.prefix + "' has expired.";
                             return res;
                         }
+                        // Model allowlist check (user-level AND token-level)
+                        if (!model_matches_allowlist(u.allowed_models, requested_model, resolved_model)) {
+                            res.allowed = false;
+                            res.http_status = 403;
+                            res.error_type = "model_not_allowed";
+                            res.error_message = "User '" + u.username + "' is not permitted to access model '" +
+                                                (!resolved_model.empty() ? resolved_model : requested_model) + "'.";
+                            return res;
+                        }
+                        if (!model_matches_allowlist(t.allowed_models, requested_model, resolved_model)) {
+                            res.allowed = false;
+                            res.http_status = 403;
+                            res.error_type = "model_not_allowed";
+                            res.error_message = "API token '" + t.name + "' is not permitted to access model '" +
+                                                (!resolved_model.empty() ? resolved_model : requested_model) + "'.";
+                            return res;
+                        }
                         if (!check_quota_locked(u, res.error_message)) {
                             res.allowed = false;
                             res.http_status = 429;
                             res.error_type = "rate_limit_exceeded";
+                            res.retry_after_sec = 60;
+                            return res;
+                        }
+                        if (!check_rate_limits_locked(u, &t, now, record_rpm_hit, res)) {
                             return res;
                         }
                         res.allowed = true;
                         res.identity.authenticated = true;
                         res.identity.is_admin      = (u.role == "admin");
                         res.identity.auth_method   = "api_token";
-                        res.identity.user_id       = u.id;
-                        res.identity.username      = u.username;
-                        res.identity.display_name  = u.display_name.empty() ? u.username : u.display_name;
-                        res.identity.role          = u.role;
-                        res.identity.token_id      = t.id;
-                        res.identity.token_name    = t.name;
-                        res.identity.token_prefix  = t.prefix;
                         return res;
                     }
                 }
@@ -584,15 +683,29 @@ public:
         if (!sess_tok.empty()) {
             AuthIdentity id = resolve_session_locked(sess_tok);
             if (id.authenticated) {
+                res.identity = id;
                 auto* u = find_user_locked(id.user_id);
-                if (u && !check_quota_locked(*u, res.error_message)) {
-                    res.allowed = false;
-                    res.http_status = 429;
-                    res.error_type = "rate_limit_exceeded";
-                    return res;
+                if (u) {
+                    if (!model_matches_allowlist(u->allowed_models, requested_model, resolved_model)) {
+                        res.allowed = false;
+                        res.http_status = 403;
+                        res.error_type = "model_not_allowed";
+                        res.error_message = "User '" + u->username + "' is not permitted to access model '" +
+                                            (!resolved_model.empty() ? resolved_model : requested_model) + "'.";
+                        return res;
+                    }
+                    if (!check_quota_locked(*u, res.error_message)) {
+                        res.allowed = false;
+                        res.http_status = 429;
+                        res.error_type = "rate_limit_exceeded";
+                        res.retry_after_sec = 60;
+                        return res;
+                    }
+                    if (!check_rate_limits_locked(*u, nullptr, now, record_rpm_hit, res)) {
+                        return res;
+                    }
                 }
                 res.allowed = true;
-                res.identity = id;
                 return res;
             }
         }
@@ -640,6 +753,11 @@ public:
         u->usage.daily_tokens      += tot;
         u->usage.monthly_tokens    += tot;
         u->usage.last_used_ms       = now;
+        if (tot > 0) {
+            auto& uw = user_windows_[u->id];
+            uw.tok_events.push_back({now, tot});
+            prune_window_locked(uw, now);
+        }
 
         if (!id.token_id.empty()) {
             for (auto& t : u->tokens) {
@@ -649,6 +767,11 @@ public:
                     t.completion_tokens += c;
                     t.total_tokens      += tot;
                     t.last_used_ms       = now;
+                    if (tot > 0) {
+                        auto& tw = token_windows_[t.id];
+                        tw.tok_events.push_back({now, tot});
+                        prune_window_locked(tw, now);
+                    }
                     break;
                 }
             }
@@ -791,6 +914,11 @@ public:
             if (q.has("daily_token_limit")   && q.at("daily_token_limit").type == JsonVal::J_NUM)   u.quota.daily_token_limit   = std::max<int64_t>(0, int64_t(q.at("daily_token_limit").num));
             if (q.has("monthly_token_limit") && q.at("monthly_token_limit").type == JsonVal::J_NUM) u.quota.monthly_token_limit = std::max<int64_t>(0, int64_t(q.at("monthly_token_limit").num));
             if (q.has("total_token_limit")   && q.at("total_token_limit").type == JsonVal::J_NUM)   u.quota.total_token_limit   = std::max<int64_t>(0, int64_t(q.at("total_token_limit").num));
+            if (q.has("rpm_limit")           && q.at("rpm_limit").type == JsonVal::J_NUM)           u.quota.rpm_limit           = std::max<int64_t>(0, int64_t(q.at("rpm_limit").num));
+            if (q.has("tpm_limit")           && q.at("tpm_limit").type == JsonVal::J_NUM)           u.quota.tpm_limit           = std::max<int64_t>(0, int64_t(q.at("tpm_limit").num));
+        }
+        if (body.has("allowed_models")) {
+            u.allowed_models = parse_allowed_models(body.at("allowed_models"));
         }
         u.created_at_ms = now_epoch_ms();
         u.usage.daily_day = current_utc_day();
@@ -825,6 +953,11 @@ public:
             if (q.has("daily_token_limit")   && q.at("daily_token_limit").type == JsonVal::J_NUM)   u->quota.daily_token_limit   = std::max<int64_t>(0, int64_t(q.at("daily_token_limit").num));
             if (q.has("monthly_token_limit") && q.at("monthly_token_limit").type == JsonVal::J_NUM) u->quota.monthly_token_limit = std::max<int64_t>(0, int64_t(q.at("monthly_token_limit").num));
             if (q.has("total_token_limit")   && q.at("total_token_limit").type == JsonVal::J_NUM)   u->quota.total_token_limit   = std::max<int64_t>(0, int64_t(q.at("total_token_limit").num));
+            if (q.has("rpm_limit")           && q.at("rpm_limit").type == JsonVal::J_NUM)           u->quota.rpm_limit           = std::max<int64_t>(0, int64_t(q.at("rpm_limit").num));
+            if (q.has("tpm_limit")           && q.at("tpm_limit").type == JsonVal::J_NUM)           u->quota.tpm_limit           = std::max<int64_t>(0, int64_t(q.at("tpm_limit").num));
+        }
+        if (body.has("allowed_models")) {
+            u->allowed_models = parse_allowed_models(body.at("allowed_models"));
         }
         if (settings_.require_ui_auth && !has_admin_with_password_locked()) {
             *u = backup;
@@ -867,11 +1000,13 @@ public:
         u->usage = UserUsage{};
         u->usage.daily_day = current_utc_day();
         u->usage.monthly_month = current_utc_month();
+        user_windows_.erase(u->id);
         for (auto& t : u->tokens) {
             t.total_requests = 0;
             t.prompt_tokens = 0;
             t.completion_tokens = 0;
             t.total_tokens = 0;
+            token_windows_.erase(t.id);
         }
         save_locked();
         return true;
@@ -900,6 +1035,15 @@ public:
         t.enabled       = true;
         t.expires_at_ms = expires_at_ms;
         t.created_at_ms = now_epoch_ms();
+        if (body.has("rpm_limit") && body.at("rpm_limit").type == JsonVal::J_NUM) {
+            t.rpm_limit = std::max<int64_t>(0, int64_t(body.at("rpm_limit").num));
+        }
+        if (body.has("tpm_limit") && body.at("tpm_limit").type == JsonVal::J_NUM) {
+            t.tpm_limit = std::max<int64_t>(0, int64_t(body.at("tpm_limit").num));
+        }
+        if (body.has("allowed_models")) {
+            t.allowed_models = parse_allowed_models(body.at("allowed_models"));
+        }
 
         u->tokens.push_back(t);
         tok_out = t;
@@ -936,6 +1080,17 @@ public:
         return true;
     }
 
+    static std::string str_array_json(const std::vector<std::string>& items) {
+        std::ostringstream o;
+        o << "[";
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) o << ",";
+            o << "\"" << json_escape(items[i]) << "\"";
+        }
+        o << "]";
+        return o.str();
+    }
+
     // ---- JSON Serialization (Public API views, NEVER expose hashes/secrets!) ----
     static std::string token_public_json(const ApiTokenRecord& t) {
         std::ostringstream o;
@@ -949,7 +1104,10 @@ public:
           << ",\"total_requests\":" << t.total_requests
           << ",\"prompt_tokens\":" << t.prompt_tokens
           << ",\"completion_tokens\":" << t.completion_tokens
-          << ",\"total_tokens\":" << t.total_tokens << "}";
+          << ",\"total_tokens\":" << t.total_tokens
+          << ",\"rpm_limit\":" << t.rpm_limit
+          << ",\"tpm_limit\":" << t.tpm_limit
+          << ",\"allowed_models\":" << str_array_json(t.allowed_models) << "}";
         return o.str();
     }
 
@@ -967,9 +1125,12 @@ public:
           << ",\"has_password\":" << (!u.password_hash.empty() ? "true" : "false")
           << ",\"notes\":\"" << json_escape(u.notes) << "\""
           << ",\"created_at_ms\":" << u.created_at_ms
+          << ",\"allowed_models\":" << str_array_json(u.allowed_models)
           << ",\"quota\":{\"daily_token_limit\":" << u.quota.daily_token_limit
           << ",\"monthly_token_limit\":" << u.quota.monthly_token_limit
-          << ",\"total_token_limit\":" << u.quota.total_token_limit << "}"
+          << ",\"total_token_limit\":" << u.quota.total_token_limit
+          << ",\"rpm_limit\":" << u.quota.rpm_limit
+          << ",\"tpm_limit\":" << u.quota.tpm_limit << "}"
           << ",\"usage\":{\"total_requests\":" << u.usage.total_requests
           << ",\"prompt_tokens\":" << u.usage.prompt_tokens
           << ",\"completion_tokens\":" << u.usage.completion_tokens
@@ -1009,6 +1170,9 @@ public:
           << ",\"log_prompts\":" << (settings_.log_prompts ? "true" : "false")
           << ",\"log_max_entries\":" << settings_.log_max_entries
           << ",\"log_max_body_chars\":" << settings_.log_max_body_chars
+          << ",\"log_max_file_mb\":" << settings_.log_max_file_mb
+          << ",\"log_max_backups\":" << settings_.log_max_backups
+          << ",\"log_retention_days\":" << settings_.log_retention_days
           << ",\"has_admin_with_password\":" << (has_admin_with_password_locked() ? "true" : "false")
           << ",\"user_count\":" << users_.size()
           << ",\"authenticated\":" << (id.authenticated ? "true" : "false");
@@ -1026,10 +1190,97 @@ public:
     }
 
 private:
+    struct RateWindow {
+        std::deque<int64_t> req_ts;
+        std::deque<std::pair<int64_t, int64_t>> tok_events;
+    };
+
     mutable std::mutex           mu_;
     AuthSettings                 settings_;
     std::vector<UserRecord>      users_;
     std::vector<UiSessionRecord> sessions_;
+    std::unordered_map<std::string, RateWindow> user_windows_;
+    std::unordered_map<std::string, RateWindow> token_windows_;
+
+    static constexpr int64_t kRateWindowMs = 60000;
+
+    static void prune_window_locked(RateWindow& w, int64_t now_ms) {
+        int64_t cutoff = now_ms - kRateWindowMs;
+        while (!w.req_ts.empty() && w.req_ts.front() <= cutoff) w.req_ts.pop_front();
+        while (!w.tok_events.empty() && w.tok_events.front().first <= cutoff) w.tok_events.pop_front();
+    }
+
+    static int64_t sum_window_tokens(const RateWindow& w) {
+        int64_t s = 0;
+        for (const auto& ev : w.tok_events) s += ev.second;
+        return s;
+    }
+
+    bool check_rate_limits_locked(const UserRecord& u, const ApiTokenRecord* tok,
+                                  int64_t now_ms, bool record_rpm_hit, AuthCheckResult& res) {
+        auto check_one = [&](RateWindow& w, int64_t rpm_lim, int64_t tpm_lim, const std::string& scope) -> bool {
+            prune_window_locked(w, now_ms);
+            if (rpm_lim > 0) {
+                int64_t cur_rpm = int64_t(w.req_ts.size());
+                if (cur_rpm >= rpm_lim) {
+                    int64_t oldest = w.req_ts.empty() ? now_ms : w.req_ts.front();
+                    int retry_s = int(std::max<int64_t>(1, (oldest + kRateWindowMs - now_ms + 999) / 1000));
+                    res.allowed = false;
+                    res.http_status = 429;
+                    res.error_type = "rate_limit_exceeded";
+                    res.retry_after_sec = retry_s;
+                    res.limit_rpm = rpm_lim;
+                    res.remaining_rpm = 0;
+                    res.error_message = scope + " RPM limit exceeded (" + std::to_string(cur_rpm) +
+                                        " / " + std::to_string(rpm_lim) + " requests per minute). Retry in " +
+                                        std::to_string(retry_s) + "s.";
+                    return false;
+                }
+                if (res.limit_rpm == 0 || rpm_lim < res.limit_rpm) {
+                    res.limit_rpm = rpm_lim;
+                    res.remaining_rpm = std::max<int64_t>(0, rpm_lim - cur_rpm - (record_rpm_hit ? 1 : 0));
+                }
+            }
+            if (tpm_lim > 0) {
+                int64_t cur_tpm = sum_window_tokens(w);
+                if (cur_tpm >= tpm_lim) {
+                    int64_t oldest = w.tok_events.empty() ? now_ms : w.tok_events.front().first;
+                    int retry_s = int(std::max<int64_t>(1, (oldest + kRateWindowMs - now_ms + 999) / 1000));
+                    res.allowed = false;
+                    res.http_status = 429;
+                    res.error_type = "rate_limit_exceeded";
+                    res.retry_after_sec = retry_s;
+                    res.limit_tpm = tpm_lim;
+                    res.remaining_tpm = 0;
+                    res.error_message = scope + " TPM limit exceeded (" + std::to_string(cur_tpm) +
+                                        " / " + std::to_string(tpm_lim) + " tokens per minute). Retry in " +
+                                        std::to_string(retry_s) + "s.";
+                    return false;
+                }
+                if (res.limit_tpm == 0 || tpm_lim < res.limit_tpm) {
+                    res.limit_tpm = tpm_lim;
+                    res.remaining_tpm = std::max<int64_t>(0, tpm_lim - cur_tpm);
+                }
+            }
+            return true;
+        };
+
+        auto& uw = user_windows_[u.id];
+        if (!check_one(uw, u.quota.rpm_limit, u.quota.tpm_limit, "User '" + u.username + "'")) {
+            return false;
+        }
+        if (tok && (tok->rpm_limit > 0 || tok->tpm_limit > 0)) {
+            auto& tw = token_windows_[tok->id];
+            if (!check_one(tw, tok->rpm_limit, tok->tpm_limit, "API token '" + tok->name + "'")) {
+                return false;
+            }
+        }
+        if (record_rpm_hit) {
+            if (u.quota.rpm_limit > 0) uw.req_ts.push_back(now_ms);
+            if (tok && tok->rpm_limit > 0) token_windows_[tok->id].req_ts.push_back(now_ms);
+        }
+        return true;
+    }
 
     UserRecord* find_user_locked(const std::string& id) {
         for (auto& u : users_) if (u.id == id) return &u;
@@ -1151,6 +1402,9 @@ private:
             if (st.has("log_prompts")        && st.at("log_prompts").type == JsonVal::J_BOOL)        settings_.log_prompts        = st.at("log_prompts").b;
             if (st.has("log_max_entries")    && st.at("log_max_entries").type == JsonVal::J_NUM)     settings_.log_max_entries    = std::clamp(int(st.at("log_max_entries").num), 50, 20000);
             if (st.has("log_max_body_chars") && st.at("log_max_body_chars").type == JsonVal::J_NUM)  settings_.log_max_body_chars = std::clamp(int(st.at("log_max_body_chars").num), 2048, 524288);
+            if (st.has("log_max_file_mb")    && st.at("log_max_file_mb").type == JsonVal::J_NUM)     settings_.log_max_file_mb    = std::clamp(int(st.at("log_max_file_mb").num), 1, 2048);
+            if (st.has("log_max_backups")    && st.at("log_max_backups").type == JsonVal::J_NUM)     settings_.log_max_backups    = std::clamp(int(st.at("log_max_backups").num), 0, 50);
+            if (st.has("log_retention_days") && st.at("log_retention_days").type == JsonVal::J_NUM)  settings_.log_retention_days = std::clamp(int(st.at("log_retention_days").num), 0, 3650);
         }
 
         users_.clear();
@@ -1171,6 +1425,11 @@ private:
                     if (q.has("daily_token_limit"))   u.quota.daily_token_limit   = int64_t(q.at("daily_token_limit").num);
                     if (q.has("monthly_token_limit")) u.quota.monthly_token_limit = int64_t(q.at("monthly_token_limit").num);
                     if (q.has("total_token_limit"))   u.quota.total_token_limit   = int64_t(q.at("total_token_limit").num);
+                    if (q.has("rpm_limit"))           u.quota.rpm_limit           = int64_t(q.at("rpm_limit").num);
+                    if (q.has("tpm_limit"))           u.quota.tpm_limit           = int64_t(q.at("tpm_limit").num);
+                }
+                if (uj.has("allowed_models")) {
+                    u.allowed_models = parse_allowed_models(uj.at("allowed_models"));
                 }
                 if (uj.has("usage") && uj.at("usage").type == JsonVal::J_OBJ) {
                     const auto& us = uj.at("usage");
@@ -1200,6 +1459,9 @@ private:
                         if (tj.has("prompt_tokens"))     t.prompt_tokens     = int64_t(tj.at("prompt_tokens").num);
                         if (tj.has("completion_tokens")) t.completion_tokens = int64_t(tj.at("completion_tokens").num);
                         if (tj.has("total_tokens"))      t.total_tokens      = int64_t(tj.at("total_tokens").num);
+                        if (tj.has("rpm_limit"))         t.rpm_limit         = int64_t(tj.at("rpm_limit").num);
+                        if (tj.has("tpm_limit"))         t.tpm_limit         = int64_t(tj.at("tpm_limit").num);
+                        if (tj.has("allowed_models"))    t.allowed_models    = parse_allowed_models(tj.at("allowed_models"));
                         if (!t.id.empty() && !t.token_hash.empty()) u.tokens.push_back(std::move(t));
                     }
                 }
@@ -1232,6 +1494,9 @@ private:
           << ",\"log_prompts\":" << (settings_.log_prompts ? "true" : "false")
           << ",\"log_max_entries\":" << settings_.log_max_entries
           << ",\"log_max_body_chars\":" << settings_.log_max_body_chars
+          << ",\"log_max_file_mb\":" << settings_.log_max_file_mb
+          << ",\"log_max_backups\":" << settings_.log_max_backups
+          << ",\"log_retention_days\":" << settings_.log_retention_days
           << "},\n  \"users\": [\n";
         for (size_t i = 0; i < users_.size(); ++i) {
             const auto& u = users_[i];
@@ -1244,9 +1509,12 @@ private:
               << ",\"password_hash\":\"" << json_escape(u.password_hash) << "\""
               << ",\"notes\":\"" << json_escape(u.notes) << "\""
               << ",\"created_at_ms\":" << u.created_at_ms
+              << ",\"allowed_models\":" << str_array_json(u.allowed_models)
               << ",\"quota\":{\"daily_token_limit\":" << u.quota.daily_token_limit
               << ",\"monthly_token_limit\":" << u.quota.monthly_token_limit
-              << ",\"total_token_limit\":" << u.quota.total_token_limit << "}"
+              << ",\"total_token_limit\":" << u.quota.total_token_limit
+              << ",\"rpm_limit\":" << u.quota.rpm_limit
+              << ",\"tpm_limit\":" << u.quota.tpm_limit << "}"
               << ",\"usage\":{\"total_requests\":" << u.usage.total_requests
               << ",\"prompt_tokens\":" << u.usage.prompt_tokens
               << ",\"completion_tokens\":" << u.usage.completion_tokens
@@ -1271,7 +1539,10 @@ private:
                   << ",\"total_requests\":" << t.total_requests
                   << ",\"prompt_tokens\":" << t.prompt_tokens
                   << ",\"completion_tokens\":" << t.completion_tokens
-                  << ",\"total_tokens\":" << t.total_tokens << "}";
+                  << ",\"total_tokens\":" << t.total_tokens
+                  << ",\"rpm_limit\":" << t.rpm_limit
+                  << ",\"tpm_limit\":" << t.tpm_limit
+                  << ",\"allowed_models\":" << str_array_json(t.allowed_models) << "}";
             }
             o << "]}";
         }
@@ -1370,10 +1641,21 @@ inline std::string flatten_message_content(const JsonVal& c) {
         std::string out;
         for (const auto& p : c.arr) {
             if (p.type != JsonVal::J_OBJ) continue;
+            std::string pt = (p.has("type") && p.at("type").type == JsonVal::J_STR) ? p.at("type").str : "";
             if (p.has("text") && p.at("text").type == JsonVal::J_STR) {
                 if (!out.empty()) out += "\n";
                 out += p.at("text").str;
-            } else if (p.has("type") && p.at("type").type == JsonVal::J_STR && p.at("type").str == "image_url") {
+            } else if (pt == "thinking" && p.has("thinking") && p.at("thinking").type == JsonVal::J_STR) {
+                if (!out.empty()) out += "\n";
+                out += "[thinking] " + p.at("thinking").str;
+            } else if (pt == "tool_use" && p.has("name") && p.at("name").type == JsonVal::J_STR) {
+                if (!out.empty()) out += "\n";
+                out += "[tool_use:" + p.at("name").str + "] " + (p.has("input") ? json_stringify(p.at("input")) : "{}");
+            } else if (pt == "tool_result") {
+                if (!out.empty()) out += "\n";
+                std::string rc = p.has("content") ? flatten_message_content(p.at("content")) : "";
+                out += "[tool_result] " + rc;
+            } else if (pt == "image_url" || pt == "image" || pt == "input_image") {
                 if (!out.empty()) out += "\n";
                 out += "[image]";
             }
@@ -1415,6 +1697,17 @@ inline void extract_request_audit_fields(const std::string& endpoint,
     msgs_out.type = JsonVal::J_ARR;
     std::string last_user_text;
     std::string first_text;
+
+    if (root.has("system")) {
+        std::string sys_txt = flatten_message_content(sanitize_json_for_audit(root.at("system"), size_t(max_body_chars)));
+        if (!sys_txt.empty()) {
+            if (first_text.empty()) first_text = sys_txt;
+            JsonVal mo; mo.type = JsonVal::J_OBJ;
+            JsonVal rv; rv.type = JsonVal::J_STR; rv.str = "system"; mo.obj["role"] = std::move(rv);
+            JsonVal cv; cv.type = JsonVal::J_STR; cv.str = truncate_utf8_safe(sys_txt, size_t(max_body_chars)); mo.obj["content"] = std::move(cv);
+            msgs_out.arr.push_back(std::move(mo));
+        }
+    }
 
     if (root.has("messages") && root.at("messages").type == JsonVal::J_ARR) {
         for (const auto& m : root.at("messages").arr) {
@@ -1467,7 +1760,7 @@ inline void extract_request_audit_fields(const std::string& endpoint,
     JsonVal params; params.type = JsonVal::J_OBJ;
     static const char* kParamKeys[] = {
         "temperature", "top_p", "top_k", "min_p", "max_tokens", "max_completion_tokens",
-        "reasoning_effort", "seed", "size", "steps", "voice", "lora", "stream", "response_format"
+        "reasoning_effort", "thinking", "stop_sequences", "seed", "size", "steps", "voice", "lora", "stream", "response_format"
     };
     for (const char* k : kParamKeys) {
         if (root.has(k)) params.obj[k] = sanitize_json_for_audit(root.at(k), 512);
@@ -1479,17 +1772,47 @@ class AuditLogStore {
 public:
     std::string file_path;
 
-    bool init(const std::string& jsonl_path, size_t max_entries = 2000) {
+    bool init(const std::string& jsonl_path, size_t max_entries = 2000,
+              int max_file_mb = 50, int max_backups = 5, int retention_days = 30) {
         std::lock_guard<std::mutex> lk(mu_);
         file_path = jsonl_path;
-        max_entries_ = std::clamp<size_t>(max_entries, 50, 20000);
-        return load_locked();
+        max_entries_    = std::clamp<size_t>(max_entries, 50, 20000);
+        max_file_bytes_ = size_t(std::clamp(max_file_mb, 1, 2048)) * 1024ULL * 1024ULL;
+        max_backups_    = std::clamp(max_backups, 0, 50);
+        retention_days_ = std::clamp(retention_days, 0, 3650);
+        bool ok = load_locked();
+        prune_retention_locked();
+        return ok;
     }
 
     void set_max_entries(size_t max_entries) {
         std::lock_guard<std::mutex> lk(mu_);
         max_entries_ = std::clamp<size_t>(max_entries, 50, 20000);
         while (entries_.size() > max_entries_) entries_.pop_front();
+    }
+
+    void configure_rotation(size_t max_entries, int max_file_mb, int max_backups, int retention_days) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_entries_    = std::clamp<size_t>(max_entries, 50, 20000);
+        max_file_bytes_ = size_t(std::clamp(max_file_mb, 1, 2048)) * 1024ULL * 1024ULL;
+        max_backups_    = std::clamp(max_backups, 0, 50);
+        retention_days_ = std::clamp(retention_days, 0, 3650);
+        while (entries_.size() > max_entries_) entries_.pop_front();
+        prune_retention_locked();
+    }
+
+    // Override active size threshold directly (useful for unit tests)
+    void set_max_file_bytes(size_t bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        max_file_bytes_ = std::max<size_t>(bytes, 256);
+    }
+
+    std::string rotate_now_json() {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool rotated = rotate_file_locked();
+        prune_old_backups_locked();
+        return "{\"ok\":true,\"rotated\":" + std::string(rotated ? "true" : "false") +
+               ",\"storage\":" + storage_json_locked() + "}";
     }
 
     uint64_t append(AuditLogEntry e) {
@@ -1506,11 +1829,18 @@ public:
         }
         entries_.push_back(e);
         while (entries_.size() > max_entries_) entries_.pop_front();
+        if (retention_days_ > 0 && (entries_.size() % 64 == 0)) {
+            prune_retention_locked();
+        }
 
         if (!file_path.empty()) {
-            append_line_locked(e);
+            size_t wrote = append_line_locked(e);
+            current_file_bytes_ += wrote;
             disk_lines_++;
-            if (disk_lines_ > max_entries_ + (max_entries_ / 2)) {
+            if (max_file_bytes_ > 0 && current_file_bytes_ >= max_file_bytes_) {
+                rotate_file_locked();
+                prune_old_backups_locked();
+            } else if (disk_lines_ > max_entries_ + (max_entries_ / 2)) {
                 compact_file_locked();
             }
         }
@@ -1568,7 +1898,8 @@ public:
             fm = false;
             o << "\"" << json_escape(m) << "\"";
         }
-        o << "],\"entries\":[";
+        o << "],\"storage\":" << storage_json_locked()
+          << ",\"entries\":[";
         for (size_t i = start; i < end; ++i) {
             if (i > start) o << ",";
             o << entry_to_json(*matched[i], false);
@@ -1712,6 +2043,10 @@ private:
     uint64_t                  next_id_ = 0;
     size_t                    max_entries_ = 2000;
     size_t                    disk_lines_ = 0;
+    size_t                    max_file_bytes_ = 50ULL * 1024ULL * 1024ULL;
+    size_t                    current_file_bytes_ = 0;
+    int                       max_backups_ = 5;
+    int                       retention_days_ = 30;
 
     static bool matches_filter(const AuditLogEntry& e, const AuditFilter& f) {
         if (!f.user_id.empty()) {
@@ -1783,7 +2118,14 @@ private:
         entries_.clear();
         next_id_ = 0;
         disk_lines_ = 0;
+        current_file_bytes_ = 0;
         if (file_path.empty()) return true;
+        {
+            struct stat st{};
+            if (::stat(file_path.c_str(), &st) == 0 && st.st_size > 0) {
+                current_file_bytes_ = size_t(st.st_size);
+            }
+        }
         std::ifstream ifs(file_path);
         if (!ifs) return true;
         std::string line;
@@ -1801,14 +2143,14 @@ private:
         return true;
     }
 
-    void append_line_locked(const AuditLogEntry& e) {
-        if (file_path.empty()) return;
+    size_t append_line_locked(const AuditLogEntry& e) {
+        if (file_path.empty()) return 0;
         namespace fs = std::filesystem;
         std::error_code ec;
         fs::path p(file_path);
         if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
         int fd = ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-        if (fd < 0) return;
+        if (fd < 0) return 0;
         std::string line = entry_to_json(e, true) + "\n";
         size_t off = 0;
         while (off < line.size()) {
@@ -1817,6 +2159,7 @@ private:
             off += size_t(n);
         }
         ::close(fd);
+        return off;
     }
 
     void compact_file_locked() {
@@ -1825,8 +2168,99 @@ private:
         for (const auto& e : entries_) {
             o << entry_to_json(e, true) << "\n";
         }
-        write_file_atomic_secure(file_path, o.str());
+        std::string data = o.str();
+        write_file_atomic_secure(file_path, data);
         disk_lines_ = entries_.size();
+        current_file_bytes_ = data.size();
+    }
+
+    bool rotate_file_locked() {
+        if (file_path.empty()) return false;
+        struct stat st{};
+        if (::stat(file_path.c_str(), &st) != 0) {
+            current_file_bytes_ = 0;
+            disk_lines_ = 0;
+            return false;
+        }
+        if (max_backups_ <= 0) {
+            ::unlink(file_path.c_str());
+        } else {
+            // Delete oldest beyond max_backups_ and shift .k -> .(k+1)
+            std::string oldest = file_path + "." + std::to_string(max_backups_);
+            ::unlink(oldest.c_str());
+            for (int k = max_backups_ - 1; k >= 1; --k) {
+                std::string src = file_path + "." + std::to_string(k);
+                std::string dst = file_path + "." + std::to_string(k + 1);
+                ::rename(src.c_str(), dst.c_str());
+            }
+            std::string first_bak = file_path + ".1";
+            ::rename(file_path.c_str(), first_bak.c_str());
+        }
+        current_file_bytes_ = 0;
+        disk_lines_ = 0;
+        return true;
+    }
+
+    void prune_old_backups_locked() {
+        if (file_path.empty()) return;
+        // Remove any numbered backups beyond max_backups_ (e.g. if user lowered max_backups_)
+        for (int k = max_backups_ + 1; k <= 64; ++k) {
+            std::string p = file_path + "." + std::to_string(k);
+            if (::unlink(p.c_str()) != 0) break;
+        }
+        if (retention_days_ <= 0) return;
+        std::time_t cutoff_s = std::time(nullptr) - std::time_t(retention_days_) * 86400;
+        for (int k = 1; k <= max_backups_; ++k) {
+            std::string p = file_path + "." + std::to_string(k);
+            struct stat st{};
+            if (::stat(p.c_str(), &st) == 0 && st.st_mtime < cutoff_s) {
+                ::unlink(p.c_str());
+            }
+        }
+    }
+
+    void prune_retention_locked() {
+        if (retention_days_ > 0) {
+            int64_t cutoff_ms = now_epoch_ms() - int64_t(retention_days_) * 86400LL * 1000LL;
+            bool removed = false;
+            while (!entries_.empty() && entries_.front().ts_ms > 0 && entries_.front().ts_ms < cutoff_ms) {
+                entries_.pop_front();
+                removed = true;
+            }
+            if (removed && !file_path.empty()) {
+                compact_file_locked();
+            }
+        }
+        prune_old_backups_locked();
+    }
+
+    std::string storage_json_locked() const {
+        uint64_t active_bytes = 0;
+        uint64_t total_bytes = 0;
+        int backup_count = 0;
+        if (!file_path.empty()) {
+            struct stat st{};
+            if (::stat(file_path.c_str(), &st) == 0 && st.st_size > 0) {
+                active_bytes = uint64_t(st.st_size);
+                total_bytes += active_bytes;
+            }
+            for (int k = 1; k <= std::max(max_backups_, 50); ++k) {
+                std::string p = file_path + "." + std::to_string(k);
+                struct stat bst{};
+                if (::stat(p.c_str(), &bst) == 0) {
+                    backup_count++;
+                    if (bst.st_size > 0) total_bytes += uint64_t(bst.st_size);
+                }
+            }
+        }
+        std::ostringstream o;
+        o << "{\"active_bytes\":" << active_bytes
+          << ",\"total_bytes\":" << total_bytes
+          << ",\"backup_count\":" << backup_count
+          << ",\"max_file_mb\":" << (max_file_bytes_ / (1024ULL * 1024ULL))
+          << ",\"max_backups\":" << max_backups_
+          << ",\"retention_days\":" << retention_days_ << "}";
+        return o.str();
     }
 };
 
@@ -1998,6 +2432,8 @@ private:
                 total_tokens = int64_t(u.at("total_tokens").num);
             if (u.has("prompt_tokens_details") && u.at("prompt_tokens_details").has("cached_tokens"))
                 cached_tokens = int64_t(u.at("prompt_tokens_details").at("cached_tokens").num);
+            if (u.has("cache_read_input_tokens") && u.at("cache_read_input_tokens").type == JsonVal::J_NUM && cached_tokens == 0)
+                cached_tokens = int64_t(u.at("cache_read_input_tokens").num);
         }
         if (j.has("timings") && j.at("timings").type == JsonVal::J_OBJ) {
             const auto& tm = j.at("timings");
@@ -2023,10 +2459,29 @@ private:
         if (ev.has("response") && ev.at("response").type == JsonVal::J_OBJ) {
             extract_usage_and_timings(ev.at("response"));
         }
-        if (ev.has("type") && ev.at("type").type == JsonVal::J_STR && ev.at("type").str == "response.output_text.delta") {
-            if (ev.has("delta") && ev.at("delta").type == JsonVal::J_STR && !ev.at("delta").str.empty()) {
-                mark_first_tok();
-                if (response_content.size() < max_body_ + 1024) response_content += ev.at("delta").str;
+        if (ev.has("message") && ev.at("message").type == JsonVal::J_OBJ) {
+            extract_usage_and_timings(ev.at("message"));
+        }
+        if (ev.has("type") && ev.at("type").type == JsonVal::J_STR) {
+            const std::string& et = ev.at("type").str;
+            if (et == "response.output_text.delta") {
+                if (ev.has("delta") && ev.at("delta").type == JsonVal::J_STR && !ev.at("delta").str.empty()) {
+                    mark_first_tok();
+                    if (response_content.size() < max_body_ + 1024) response_content += ev.at("delta").str;
+                }
+            } else if (et == "content_block_delta" && ev.has("delta") && ev.at("delta").type == JsonVal::J_OBJ) {
+                const auto& d = ev.at("delta");
+                std::string dt = (d.has("type") && d.at("type").type == JsonVal::J_STR) ? d.at("type").str : "";
+                if (dt == "text_delta" && d.has("text") && d.at("text").type == JsonVal::J_STR && !d.at("text").str.empty()) {
+                    mark_first_tok();
+                    if (response_content.size() < max_body_ + 1024) response_content += d.at("text").str;
+                } else if (dt == "thinking_delta" && d.has("thinking") && d.at("thinking").type == JsonVal::J_STR && !d.at("thinking").str.empty()) {
+                    mark_first_tok();
+                    if (response_reasoning.size() < max_body_ + 1024) response_reasoning += d.at("thinking").str;
+                } else if (dt == "input_json_delta" && d.has("partial_json") && d.at("partial_json").type == JsonVal::J_STR && !d.at("partial_json").str.empty()) {
+                    mark_first_tok();
+                    if (response_content.size() < max_body_ + 1024) response_content += d.at("partial_json").str;
+                }
             }
         }
         if (ev.has("choices") && ev.at("choices").type == JsonVal::J_ARR && !ev.at("choices").arr.empty()) {
@@ -2075,6 +2530,22 @@ private:
                 if (response_content.empty() && m.has("tool_calls")) response_content = json_stringify(m.at("tool_calls"));
             } else if (ch.has("text") && ch.at("text").type == JsonVal::J_STR) {
                 response_content = ch.at("text").str;
+            }
+        } else if (j.has("content") && j.at("content").type == JsonVal::J_ARR) {
+            // Anthropic /v1/messages JSON response
+            for (const auto& blk : j.at("content").arr) {
+                if (blk.type != JsonVal::J_OBJ) continue;
+                std::string bt = (blk.has("type") && blk.at("type").type == JsonVal::J_STR) ? blk.at("type").str : "";
+                if (bt == "text" && blk.has("text") && blk.at("text").type == JsonVal::J_STR) {
+                    if (!response_content.empty()) response_content += "\n";
+                    response_content += blk.at("text").str;
+                } else if (bt == "thinking" && blk.has("thinking") && blk.at("thinking").type == JsonVal::J_STR) {
+                    if (!response_reasoning.empty()) response_reasoning += "\n";
+                    response_reasoning += blk.at("thinking").str;
+                } else if (bt == "tool_use" && blk.has("name") && blk.at("name").type == JsonVal::J_STR) {
+                    if (!response_content.empty()) response_content += "\n";
+                    response_content += "[tool_use:" + blk.at("name").str + "] " + (blk.has("input") ? json_stringify(blk.at("input")) : "{}");
+                }
             }
         } else if (j.has("output_text") && j.at("output_text").type == JsonVal::J_STR) {
             response_content = j.at("output_text").str;

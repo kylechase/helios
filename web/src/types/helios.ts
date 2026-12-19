@@ -197,6 +197,9 @@ export interface AuthStatus {
   log_prompts: boolean;
   log_max_entries: number;
   log_max_body_chars: number;
+  log_max_file_mb: number;
+  log_max_backups: number;
+  log_retention_days: number;
   has_admin_with_password: boolean;
   user_count: number;
   authenticated: boolean;
@@ -207,6 +210,8 @@ export interface UserQuota {
   daily_token_limit: number;
   monthly_token_limit: number;
   total_token_limit: number;
+  rpm_limit: number;
+  tpm_limit: number;
 }
 
 export interface UserUsage {
@@ -231,6 +236,9 @@ export interface ApiTokenRecord {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
+  rpm_limit?: number;
+  tpm_limit?: number;
+  allowed_models?: string[];
 }
 
 export interface UserRecord {
@@ -242,6 +250,7 @@ export interface UserRecord {
   has_password: boolean;
   notes: string;
   created_at_ms: number;
+  allowed_models?: string[];
   quota: UserQuota;
   usage: UserUsage;
   tokens: ApiTokenRecord[];
@@ -300,5 +309,13 @@ export interface AuditLogsResponse {
     error_count: number;
   };
   models: string[];
+  storage?: {
+    active_bytes: number;
+    total_bytes: number;
+    backup_count: number;
+    max_file_mb: number;
+    max_backups: number;
+    retention_days: number;
+  };
   entries: AuditLogEntrySummary[];
 }

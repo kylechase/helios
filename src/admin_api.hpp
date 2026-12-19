@@ -113,16 +113,51 @@ public:
         while (data_dir.size() > 1 && data_dir.back() == '/') data_dir.pop_back();
         auth.init(data_dir + "/users.json");
         auto st = auth.get_settings();
-        audit.init(data_dir + "/audit_logs.jsonl", size_t(st.log_max_entries));
+        audit.init(data_dir + "/audit_logs.jsonl", size_t(st.log_max_entries),
+                   st.log_max_file_mb, st.log_max_backups, st.log_retention_days);
     }
 
-    // Gate /v1/* inference requests: validates API token / UI session & quotas.
+    // Gate /v1/* inference requests: validates API token / UI session, model allowlists, RPM/TPM & quotas.
     // Returns true if rejected (HTTP error response already written to fd).
     bool check_v1_auth(int fd,
                        const std::string& /*method*/,
                        const std::string& path,
-                       const std::map<std::string, std::string>& headers_lower) {
-        auto chk = auth.authenticate_v1(headers_lower);
+                       const std::map<std::string, std::string>& headers_lower,
+                       const std::string& body = "") {
+        std::string req_model;
+        if (path == "/v1/vision/infer" || path == "/vision/infer" ||
+            path == "/v1/vision/infer_batch" || path == "/vision/infer_batch") {
+            req_model = "cactus-mirage-51m";
+        } else if (!body.empty() && body[0] == '{') {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type == JsonVal::J_OBJ && root.has("model") && root.at("model").type == JsonVal::J_STR) {
+                req_model = root.at("model").str;
+            }
+        } else if (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") {
+            req_model = OpenAIServer::extract_multipart_field(body, "model");
+        }
+        std::string resolved_model;
+        if (orchestrator) {
+            if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
+                                      path == "/v1/completions" || path == "/completions" ||
+                                      path == "/v1/responses" || path == "/responses" ||
+                                      path == "/v1/messages" || path == "/messages")) {
+                auto cfg = orchestrator->get_config();
+                for (const auto& m : cfg.models) {
+                    if (m.runner != "npu") { req_model = m.id; break; }
+                }
+            }
+            if (!req_model.empty()) {
+                resolved_model = orchestrator->resolve_model_id(req_model);
+            }
+        } else if (req_model.empty() && !standalone_model_id.empty()) {
+            req_model = standalone_model_id;
+        }
+
+        // count_tokens shouldn't consume an RPM slot
+        bool count_rpm = (path != "/v1/messages/count_tokens" && path != "/messages/count_tokens");
+        auto chk = auth.authenticate_v1(headers_lower, req_model, resolved_model, count_rpm);
         if (chk.allowed) return false;
 
         auto st = auth.get_settings();
@@ -130,37 +165,60 @@ public:
             AuditLogEntry e;
             e.ts_ms = now_epoch_ms();
             e.endpoint = path;
+            e.model = !resolved_model.empty() ? resolved_model : req_model;
             e.status = chk.http_status;
             e.error_message = chk.error_message;
             e.username = chk.identity.username.empty() ? "anonymous" : chk.identity.username;
             e.user_id = chk.identity.user_id;
+            e.token_id = chk.identity.token_id;
+            e.token_name = chk.identity.token_name;
+            e.token_prefix = chk.identity.token_prefix;
             auto cip = headers_lower.find("x-helios-client-ip");
             if (cip != headers_lower.end()) e.client_ip = cip->second;
             audit.append(std::move(e));
         }
 
-        std::string err_json = "{\"error\":{\"type\":\"" + json_escape(chk.error_type) +
-                               "\",\"message\":\"" + json_escape(chk.error_message) + "\"}}";
-        send_api_json(fd, chk.http_status, err_json);
+        std::ostringstream extra;
+        if (chk.retry_after_sec > 0) extra << "Retry-After: " << chk.retry_after_sec << "\r\n";
+        if (chk.limit_rpm > 0) {
+            extra << "X-RateLimit-Limit-Requests: " << chk.limit_rpm << "\r\n";
+            if (chk.remaining_rpm >= 0) extra << "X-RateLimit-Remaining-Requests: " << chk.remaining_rpm << "\r\n";
+        }
+        if (chk.limit_tpm > 0) {
+            extra << "X-RateLimit-Limit-Tokens: " << chk.limit_tpm << "\r\n";
+            if (chk.remaining_tpm >= 0) extra << "X-RateLimit-Remaining-Tokens: " << chk.remaining_tpm << "\r\n";
+        }
+        auto xrid = headers_lower.find("x-request-id");
+        if (xrid != headers_lower.end() && !xrid->second.empty()) {
+            extra << "X-Request-Id: " << xrid->second << "\r\n";
+        }
+
+        bool is_anthropic = (path == "/v1/messages" || path == "/messages" ||
+                             path == "/v1/messages/count_tokens" || path == "/messages/count_tokens");
+        std::string err_json = is_anthropic
+            ? anthropic_error_json(chk.error_type, chk.error_message)
+            : ("{\"error\":{\"type\":\"" + json_escape(chk.error_type) +
+               "\",\"message\":\"" + json_escape(chk.error_message) + "\"}}");
+        send_api_json(fd, chk.http_status, err_json, extra.str());
         return true;
     }
 
     // Record standalone / local NPU / Mirage /v1/* requests into AuthStore usage + AuditLogStore.
     void record_local_v1_audit(const std::map<std::string, std::string>& headers_lower,
                                const OpenAIServer::LocalAuditRecord& rec) {
-        auto chk = auth.authenticate_v1(headers_lower);
-        auth.record_usage(chk.identity, rec.prompt_tokens, rec.completion_tokens);
+        auto id = auth.resolve_request_identity(headers_lower);
+        auth.record_usage(id, rec.prompt_tokens, rec.completion_tokens);
 
         auto st = auth.get_settings();
         if (!st.log_prompts) return;
 
         AuditLogEntry e;
         e.ts_ms              = now_epoch_ms();
-        e.user_id            = chk.identity.user_id;
-        e.username           = chk.identity.username.empty() ? "anonymous" : chk.identity.username;
-        e.token_id           = chk.identity.token_id;
-        e.token_name         = chk.identity.token_name;
-        e.token_prefix       = chk.identity.token_prefix;
+        e.user_id            = id.user_id;
+        e.username           = id.username.empty() ? "anonymous" : id.username;
+        e.token_id           = id.token_id;
+        e.token_name         = id.token_name;
+        e.token_prefix       = id.token_prefix;
         e.model              = rec.model;
         e.stream             = rec.stream;
         e.status             = rec.status;
@@ -466,7 +524,9 @@ public:
                 send_api_json(fd, 400, "{\"error\":{\"message\":\"" + json_escape(err) + "\"}}");
                 return true;
             }
-            audit.set_max_entries(size_t(auth.get_settings().log_max_entries));
+            auto next_st = auth.get_settings();
+            audit.configure_rotation(size_t(next_st.log_max_entries), next_st.log_max_file_mb,
+                                     next_st.log_max_backups, next_st.log_retention_days);
             send_api_json(fd, 200, "{\"ok\":true,\"status\":" + auth.auth_status_json(caller) + "}");
             return true;
         }
@@ -614,6 +674,11 @@ public:
 
         if (method == "GET" && path == "/api/audit/logs") {
             send_api_json(fd, 200, audit.query_json(build_audit_filter()));
+            return true;
+        }
+        if (method == "POST" && path == "/api/audit/rotate") {
+            if (!require_admin()) return true;
+            send_api_json(fd, 200, audit.rotate_now_json());
             return true;
         }
         if (method == "GET" && path == "/api/audit/logs/export") {
@@ -942,6 +1007,8 @@ public:
         if (path != "/v1/chat/completions" && path != "/chat/completions" &&
             path != "/v1/completions" && path != "/completions" &&
             path != "/v1/responses" && path != "/responses" &&
+            path != "/v1/messages" && path != "/messages" &&
+            path != "/v1/messages/count_tokens" && path != "/messages/count_tokens" &&
             path != "/v1/embeddings" && path != "/embeddings" &&
             path != "/v1/rerank" && path != "/rerank" &&
             path != "/v1/images/generations" && path != "/images/generations" &&
@@ -949,6 +1016,21 @@ public:
             path != "/v1/audio/transcriptions" && path != "/audio/transcriptions") {
             return false;
         }
+
+        // Fast-path Anthropic token counting in Hub mode without loading/waking a model
+        if (path == "/v1/messages/count_tokens" || path == "/messages/count_tokens") {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            if (root.type != JsonVal::J_OBJ || !root.has("messages")) {
+                send_api_json(fd, 400, anthropic_error_json("invalid_request_error", "Missing 'messages' field"));
+                return true;
+            }
+            int64_t toks = estimate_anthropic_input_tokens(root);
+            send_api_json(fd, 200, "{\"input_tokens\":" + std::to_string(toks) + "}");
+            return true;
+        }
+
+        const bool is_anthropic_msg = (path == "/v1/messages" || path == "/messages");
 
         // Extract "model" from JSON body OR multipart form-data (e.g. /v1/audio/transcriptions for phonon-2.5-en)
         std::string req_model;
@@ -962,10 +1044,11 @@ public:
         } else if (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") {
             req_model = OpenAIServer::extract_multipart_field(body, "model");
         }
-        // If no model specified on chat/completions, default to the first ready/configured helios/command model
+        // If no model specified on chat/completions/messages, default to the first ready/configured helios/command model
         if (req_model.empty() && (path == "/v1/chat/completions" || path == "/chat/completions" ||
                                   path == "/v1/completions" || path == "/completions" ||
-                                  path == "/v1/responses" || path == "/responses")) {
+                                  path == "/v1/responses" || path == "/responses" ||
+                                  is_anthropic_msg)) {
             auto cfg = orchestrator->get_config();
             for (const auto& m : cfg.models) {
                 if (m.runner != "npu") { req_model = m.id; break; }
@@ -983,8 +1066,12 @@ public:
             }
             if (path == "/v1/chat/completions" || path == "/chat/completions" ||
                 path == "/v1/completions" || path == "/completions" ||
-                path == "/v1/responses" || path == "/responses") {
-                send_api_json(fd, 404, "{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(req_model) + "' not configured in Helios Hub\"}}");
+                path == "/v1/responses" || path == "/responses" ||
+                is_anthropic_msg) {
+                std::string err = is_anthropic_msg
+                    ? anthropic_error_json("not_found_error", "Model '" + req_model + "' not configured in Helios Hub")
+                    : ("{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(req_model) + "' not configured in Helios Hub\"}}");
+                send_api_json(fd, 404, err);
                 return true;
             }
             return false;
@@ -994,6 +1081,166 @@ public:
         auto cfg = orchestrator->get_config();
         const auto* prof = cfg.find_by_id_or_alias(resolved);
         if (prof && prof->runner == "npu") return false;
+
+        // Acquire upstream (auto-loads + smart eviction + coalescing)
+        auto caller_id = auth.resolve_request_identity(headers_lower);
+        auto auth_st   = auth.get_settings();
+        AuditLogEntry audit_entry;
+        audit_entry.ts_ms        = now_epoch_ms();
+        audit_entry.user_id      = caller_id.user_id;
+        audit_entry.username     = caller_id.username.empty() ? "anonymous" : caller_id.username;
+        audit_entry.token_id     = caller_id.token_id;
+        audit_entry.token_name   = caller_id.token_name;
+        audit_entry.token_prefix = caller_id.token_prefix;
+        audit_entry.model        = resolved;
+        auto cip_it = headers_lower.find("x-helios-client-ip");
+        if (cip_it != headers_lower.end()) audit_entry.client_ip = cip_it->second;
+        extract_request_audit_fields(path, body, auth_st.log_max_body_chars, audit_entry);
+
+        // If /v1/messages targets a non-helios runner (e.g. llama-server / external), translate Anthropic <-> OpenAI seamlessly!
+        if (is_anthropic_msg && (!prof || prof->runner != "helios")) {
+            JsonParser jp{body, 0};
+            JsonVal root = jp.parse();
+            std::string oai_body, parse_err;
+            bool want_stream = false;
+            std::string upstream_model = (prof && !prof->use_model_name.empty()) ? prof->use_model_name : resolved;
+            if (!anthropic_request_to_openai_json(root, upstream_model, oai_body, want_stream, parse_err)) {
+                send_api_json(fd, 400, anthropic_error_json("invalid_request_error", parse_err));
+                return true;
+            }
+            if (prof && (!prof->strip_params.empty() || !prof->override_params.empty())) {
+                JsonParser ojp{oai_body, 0};
+                JsonVal oroot = ojp.parse();
+                if (oroot.type == JsonVal::J_OBJ) {
+                    for (const auto& k : prof->strip_params) oroot.obj.erase(k);
+                    for (const auto& kv : prof->override_params) oroot.obj[kv.first] = kv.second;
+                    oai_body = json_stringify(oroot);
+                }
+            }
+
+            auto lease = orchestrator->acquire(resolved);
+            if (!lease.ok) {
+                audit_entry.status = 503;
+                audit_entry.error_message = lease.error;
+                if (auth_st.log_prompts) audit.append(std::move(audit_entry));
+                send_api_json(fd, 503, anthropic_error_json("overloaded_error", lease.error));
+                return true;
+            }
+
+            auto t0 = std::chrono::steady_clock::now();
+            std::string msg_id = "msg_" + std::to_string(now_epoch_ms());
+            std::string req_id_hdr;
+            auto xrid = headers_lower.find("x-request-id");
+            if (xrid != headers_lower.end() && !xrid->second.empty()) {
+                req_id_hdr = "X-Request-Id: " + xrid->second + "\r\n";
+            }
+
+            if (want_stream) {
+                OpenAIToAnthropicSseTranslator tr(
+                    msg_id, req_model,
+                    [fd](const std::string& frame) -> bool { return OpenAIServer::send_str(fd, frame); },
+                    req_id_hdr);
+                bool ok = http_proxy_consume(
+                    fd, lease.host, lease.port, "POST", "/v1/chat/completions",
+                    headers_lower, oai_body,
+                    [&](const char* data, size_t len) -> bool {
+                        tr.feed(data, len);
+                        return !tr.writer.broken;
+                    });
+                orchestrator->release(lease.model_id);
+                tr.finish();
+
+                if (!ok) {
+                    audit_entry.status = 502;
+                    audit_entry.error_message = "Failed to proxy request to worker for '" + lease.model_id + "'";
+                    send_api_json(fd, 502, anthropic_error_json("api_error", audit_entry.error_message), req_id_hdr);
+                } else if (tr.http_status != 200 || !tr.is_sse) {
+                    audit_entry.status = tr.http_status;
+                    audit_entry.error_message = tr.raw_error_body.empty() ? "Upstream worker error" : tr.raw_error_body;
+                    send_api_json(fd, tr.http_status >= 400 ? tr.http_status : 502,
+                                  anthropic_error_json("api_error", audit_entry.error_message), req_id_hdr);
+                } else {
+                    audit_entry.status = 200;
+                    audit_entry.prompt_tokens = tr.prompt_tokens;
+                    audit_entry.completion_tokens = tr.completion_tokens;
+                    audit_entry.total_tokens = tr.prompt_tokens + tr.completion_tokens;
+                    audit_entry.cached_tokens = tr.cached_tokens;
+                    audit_entry.response_content = truncate_utf8_safe(tr.resp_content, size_t(auth_st.log_max_body_chars));
+                    audit_entry.response_reasoning = truncate_utf8_safe(tr.resp_reasoning, size_t(auth_st.log_max_body_chars));
+                }
+                audit_entry.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            } else {
+                std::string raw_resp;
+                bool ok = http_proxy_consume(
+                    fd, lease.host, lease.port, "POST", "/v1/chat/completions",
+                    headers_lower, oai_body,
+                    [&](const char* data, size_t len) -> bool {
+                        if (raw_resp.size() < 16ULL * 1024ULL * 1024ULL) raw_resp.append(data, len);
+                        return true;
+                    });
+                orchestrator->release(lease.model_id);
+                audit_entry.duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+                if (!ok) {
+                    audit_entry.status = 502;
+                    audit_entry.error_message = "Failed to proxy request to worker for '" + lease.model_id + "'";
+                    send_api_json(fd, 502, anthropic_error_json("api_error", audit_entry.error_message), req_id_hdr);
+                } else {
+                    size_t sep = raw_resp.find("\r\n\r\n");
+                    int up_status = 200;
+                    std::string up_body;
+                    if (sep != std::string::npos) {
+                        std::string hdrs = raw_resp.substr(0, sep);
+                        size_t sp1 = hdrs.find(' ');
+                        if (sp1 != std::string::npos) {
+                            try { up_status = std::stoi(hdrs.substr(sp1 + 1)); } catch (...) { up_status = 200; }
+                        }
+                        up_body = raw_resp.substr(sep + 4);
+                        std::string low_h = to_lower_copy(hdrs);
+                        if (low_h.find("transfer-encoding:") != std::string::npos && low_h.find("chunked") != std::string::npos) {
+                            // Decode chunked non-streaming body
+                            std::string dec;
+                            size_t p = 0;
+                            while (p < up_body.size()) {
+                                size_t crlf = up_body.find("\r\n", p);
+                                if (crlf == std::string::npos) break;
+                                size_t csz = 0;
+                                try { csz = std::stoull(up_body.substr(p, crlf - p), nullptr, 16); } catch (...) { break; }
+                                if (csz == 0) break;
+                                p = crlf + 2;
+                                if (p + csz > up_body.size()) break;
+                                dec.append(up_body, p, csz);
+                                p += csz + 2;
+                            }
+                            up_body = std::move(dec);
+                        }
+                    }
+                    std::string anth_out, c_txt, r_txt;
+                    int64_t pt = 0, ct = 0, cached = 0;
+                    if (up_status == 200 &&
+                        openai_response_to_anthropic_json(up_body, req_model, anth_out, pt, ct, cached, c_txt, r_txt)) {
+                        send_api_json(fd, 200, anth_out, req_id_hdr);
+                        audit_entry.status = 200;
+                        audit_entry.prompt_tokens = pt;
+                        audit_entry.completion_tokens = ct;
+                        audit_entry.total_tokens = pt + ct;
+                        audit_entry.cached_tokens = cached;
+                        audit_entry.response_content = truncate_utf8_safe(c_txt, size_t(auth_st.log_max_body_chars));
+                        audit_entry.response_reasoning = truncate_utf8_safe(r_txt, size_t(auth_st.log_max_body_chars));
+                    } else {
+                        int err_code = (up_status >= 400) ? up_status : 502;
+                        audit_entry.status = err_code;
+                        audit_entry.error_message = up_body.empty() ? "Upstream worker error" : truncate_utf8_safe(up_body, 512);
+                        send_api_json(fd, err_code,
+                                      anth_out.empty() ? anthropic_error_json("api_error", audit_entry.error_message) : anth_out,
+                                      req_id_hdr);
+                    }
+                }
+            }
+            auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+            if (auth_st.log_prompts) audit.append(std::move(audit_entry));
+            return true;
+        }
 
         // Apply optional request rewrites (use_model_name / strip_params / override_params)
         std::string fwd_body = body;
@@ -1025,27 +1272,14 @@ public:
             }
         }
 
-        // Acquire upstream (auto-loads + smart eviction + coalescing)
-        auto auth_res = auth.authenticate_v1(headers_lower);
-        auto auth_st  = auth.get_settings();
-        AuditLogEntry audit_entry;
-        audit_entry.ts_ms        = now_epoch_ms();
-        audit_entry.user_id      = auth_res.identity.user_id;
-        audit_entry.username     = auth_res.identity.username.empty() ? "anonymous" : auth_res.identity.username;
-        audit_entry.token_id     = auth_res.identity.token_id;
-        audit_entry.token_name   = auth_res.identity.token_name;
-        audit_entry.token_prefix = auth_res.identity.token_prefix;
-        audit_entry.model        = resolved;
-        auto cip_it = headers_lower.find("x-helios-client-ip");
-        if (cip_it != headers_lower.end()) audit_entry.client_ip = cip_it->second;
-        extract_request_audit_fields(path, body, auth_st.log_max_body_chars, audit_entry);
-
         auto lease = orchestrator->acquire(resolved);
         if (!lease.ok) {
             audit_entry.status = 503;
             audit_entry.error_message = lease.error;
             if (auth_st.log_prompts) audit.append(std::move(audit_entry));
-            send_api_json(fd, 503, "{\"error\":{\"type\":\"model_load_failed\",\"message\":\"" + json_escape(lease.error) + "\"}}");
+            send_api_json(fd, 503, is_anthropic_msg
+                ? anthropic_error_json("overloaded_error", lease.error)
+                : ("{\"error\":{\"type\":\"model_load_failed\",\"message\":\"" + json_escape(lease.error) + "\"}}"));
             return true;
         }
 
@@ -1062,9 +1296,11 @@ public:
             if (audit_entry.error_message.empty()) {
                 audit_entry.error_message = "Failed to proxy request to worker for '" + lease.model_id + "'";
             }
-            send_api_json(fd, 502, "{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}");
+            send_api_json(fd, 502, is_anthropic_msg
+                ? anthropic_error_json("api_error", audit_entry.error_message)
+                : ("{\"error\":{\"type\":\"upstream_error\",\"message\":\"Failed to proxy request to worker for '" + json_escape(lease.model_id) + "'\"}}"));
         }
-        auth.record_usage(auth_res.identity, audit_entry.prompt_tokens, audit_entry.completion_tokens);
+        auth.record_usage(caller_id, audit_entry.prompt_tokens, audit_entry.completion_tokens);
         if (auth_st.log_prompts) {
             audit.append(std::move(audit_entry));
         }
@@ -1174,7 +1410,8 @@ private:
           << "Content-Type: application/json\r\n"
           << "Access-Control-Allow-Origin: *\r\n"
           << "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
-          << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\n"
+          << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, anthropic-version, anthropic-beta, X-Request-Id\r\n"
+          << "Access-Control-Expose-Headers: X-Request-Id, Retry-After, X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, X-RateLimit-Limit-Tokens, X-RateLimit-Remaining-Tokens\r\n"
           << "Cache-Control: no-store\r\n"
           << extra_headers
           << "Content-Length: " << body.size() << "\r\n"

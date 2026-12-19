@@ -110,6 +110,15 @@ function pickLoadedChatModel(chatModels: ManagedModel[]): ManagedModel | undefin
   );
 }
 
+function getDefaultOpenUIMode(): boolean {
+  try {
+    const saved = localStorage.getItem('helios_openui_mode');
+    return saved === null ? true : saved === '1';
+  } catch {
+    return true;
+  }
+}
+
 export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, onModelSelected }) => {
   const chatModels = useMemo(() => models.filter(isChatModel), [models]);
   const loadedChatModel = useMemo(() => pickLoadedChatModel(chatModels), [chatModels]);
@@ -146,13 +155,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [showParams, setShowParams] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
-  const [openuiMode, setOpenuiMode] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('helios_openui_mode') === '1';
-    } catch {
-      return false;
-    }
-  });
+  const [openuiMode, setOpenuiMode] = useState<boolean>(getDefaultOpenUIMode);
   const [showOpenUISource, setShowOpenUISource] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -191,7 +194,11 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         setActiveId(list[0].id);
         setMessages(list[0].messages);
         setSystemPrompt(list[0].systemPrompt || '');
-        if (list[0].openuiMode !== undefined) setOpenuiMode(list[0].openuiMode);
+        if (list[0].messages.length > 0 && list[0].openuiMode !== undefined) {
+          setOpenuiMode(list[0].openuiMode);
+        } else {
+          setOpenuiMode(getDefaultOpenUIMode());
+        }
       } else {
         createNewSession();
       }
@@ -219,14 +226,16 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const createNewSession = () => {
     const id = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const defaultModel = loadedChatModel?.id || selectedModel || chatModels[0]?.id || 'qwen3.8-flash-next';
+    const nextOpenUI = getDefaultOpenUIMode();
     userPickedModelRef.current = false;
     setSelectedModel(defaultModel);
+    setOpenuiMode(nextOpenUI);
     const s: ChatSession = {
       id,
       title: 'New conversation',
       model: defaultModel,
       systemPrompt: '',
-      openuiMode,
+      openuiMode: nextOpenUI,
       messages: [],
       updatedAt: Date.now(),
     };

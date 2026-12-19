@@ -77,6 +77,9 @@ export const AccountPage: React.FC<AccountPageProps> = ({
   // Token creation & one-time secret display
   const [tokenName, setTokenName] = useState('');
   const [tokenDays, setTokenDays] = useState('');
+  const [tokenRpm, setTokenRpm] = useState('');
+  const [tokenTpm, setTokenTpm] = useState('');
+  const [tokenModels, setTokenModels] = useState('');
   const [creatingToken, setCreatingToken] = useState(false);
   const [createdSecret, setCreatedSecret] = useState<{
     username: string;
@@ -187,11 +190,24 @@ export const AccountPage: React.FC<AccountPageProps> = ({
     if (!activeUser) return;
     const label = tokenName.trim() || `Token ${(activeUser.tokens?.length || 0) + 1}`;
     const expires_in_days = Number(tokenDays) > 0 ? Number(tokenDays) : undefined;
+    const rpm_limit = Number(tokenRpm) > 0 ? Number(tokenRpm) : undefined;
+    const tpm_limit = Number(tokenTpm) > 0 ? Number(tokenTpm) : undefined;
+    const allowed_models = tokenModels
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const payload = {
+      name: label,
+      expires_in_days,
+      rpm_limit,
+      tpm_limit,
+      allowed_models: allowed_models.length > 0 ? allowed_models : undefined,
+    };
     setCreatingToken(true);
     try {
       const res = isSignedIn
-        ? await heliosApi.createMyToken({ name: label, expires_in_days })
-        : await heliosApi.createUserToken(activeUser.id, { name: label, expires_in_days });
+        ? await heliosApi.createMyToken(payload)
+        : await heliosApi.createUserToken(activeUser.id, payload);
       setCreatedSecret({
         username: activeUser.username,
         tokenName: res.token.name,
@@ -200,6 +216,9 @@ export const AccountPage: React.FC<AccountPageProps> = ({
       setCopiedSecret(false);
       setTokenName('');
       setTokenDays('');
+      setTokenRpm('');
+      setTokenTpm('');
+      setTokenModels('');
       await loadAccount();
     } catch (err) {
       notify('err', err instanceof Error ? err.message : String(err));
@@ -638,17 +657,43 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   type="text"
                   value={tokenName}
                   onChange={(e) => setTokenName(e.target.value)}
-                  placeholder="Token label (e.g. Cursor, CLI)"
-                  className="h-input px-2.5 py-1.5 text-[12.5px] w-48"
+                  placeholder="Token label (e.g. Claude Code)"
+                  className="h-input px-2.5 py-1.5 text-[12.5px] w-44"
+                />
+                <input
+                  type="text"
+                  value={tokenModels}
+                  onChange={(e) => setTokenModels(e.target.value)}
+                  placeholder="Models (blank = all)"
+                  title="Optional comma-separated model allowlist (supports * wildcard)"
+                  className="h-input px-2.5 py-1.5 text-[12.5px] font-mono w-40"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  value={tokenRpm}
+                  onChange={(e) => setTokenRpm(e.target.value)}
+                  placeholder="RPM"
+                  title="Optional requests/min limit (blank = inherit user)"
+                  className="h-input px-2.5 py-1.5 text-[12.5px] font-mono w-20"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  value={tokenTpm}
+                  onChange={(e) => setTokenTpm(e.target.value)}
+                  placeholder="TPM"
+                  title="Optional tokens/min limit (blank = inherit user)"
+                  className="h-input px-2.5 py-1.5 text-[12.5px] font-mono w-24"
                 />
                 <input
                   type="number"
                   min="0"
                   value={tokenDays}
                   onChange={(e) => setTokenDays(e.target.value)}
-                  placeholder="Expiry days"
+                  placeholder="Days"
                   title="Optional expiry in days (blank = never)"
-                  className="h-input px-2.5 py-1.5 text-[12.5px] font-mono w-28"
+                  className="h-input px-2.5 py-1.5 text-[12.5px] font-mono w-20"
                 />
                 <button disabled={creatingToken} type="submit" className="h-btn h-btn-primary px-3 py-1.5 text-[12.5px]">
                   {creatingToken ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
@@ -659,7 +704,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
 
             {activeUser.tokens.length === 0 ? (
               <div className="text-[13px] py-4" style={{ color: 'var(--ink-muted)' }}>
-                No API tokens issued yet. Generate a token above to authenticate OpenAI-compatible clients via <code>Authorization: Bearer hls_...</code>.
+                No API tokens issued yet. Generate a token above to authenticate OpenAI (<code>Authorization: Bearer hls_...</code>) or Anthropic (<code>x-api-key: hls_...</code>) clients.
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -671,6 +716,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                     >
                       <th className="py-2 pr-3">Name</th>
                       <th className="py-2 pr-3">Prefix</th>
+                      <th className="py-2 pr-3">Scope / Limits</th>
                       <th className="py-2 pr-3">Status</th>
                       <th className="py-2 pr-3 text-right">Requests</th>
                       <th className="py-2 pr-3 text-right">Tokens (in / out)</th>
@@ -681,11 +727,19 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                     {activeUser.tokens.map((t) => {
                       const expired = t.expires_at_ms > 0 && Date.now() > t.expires_at_ms;
+                      const scopeParts = [
+                        t.allowed_models && t.allowed_models.length > 0 ? t.allowed_models.join(', ') : 'All models',
+                        t.rpm_limit ? `${t.rpm_limit} RPM` : '',
+                        t.tpm_limit ? `${fmtNum(t.tpm_limit)} TPM` : '',
+                      ].filter(Boolean);
                       return (
                         <tr key={t.id}>
                           <td className="py-2.5 pr-3 font-medium">{t.name}</td>
                           <td className="py-2.5 pr-3 font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
                             {t.prefix}
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-[11.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                            {scopeParts.join(' · ')}
                           </td>
                           <td className="py-2.5 pr-3 font-mono text-[11.5px]">
                             {expired ? (

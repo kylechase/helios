@@ -265,4 +265,75 @@ inline bool http_proxy_stream(int client_fd,
     return any_sent;
 }
 
+// Streaming upstream consumer for protocol translation (e.g., Anthropic /v1/messages <-> OpenAI /v1/chat/completions).
+// Monitors client_fd for disconnect while feeding raw upstream HTTP/1.1 bytes to `on_chunk`.
+inline bool http_proxy_consume(int client_fd,
+                               const std::string& upstream_host,
+                               int upstream_port,
+                               const std::string& method,
+                               const std::string& target_path,
+                               const std::map<std::string, std::string>& req_headers,
+                               const std::string& req_body,
+                               std::function<bool(const char*, size_t)> on_chunk,
+                               int connect_timeout_ms = 5000,
+                               int idle_timeout_ms = 600000) {
+    int ufd = tcp_connect_timeout(upstream_host, upstream_port, connect_timeout_ms);
+    if (ufd < 0) return false;
+
+    std::ostringstream req;
+    req << method << " " << target_path << " HTTP/1.1\r\n"
+        << "Host: " << upstream_host << ":" << upstream_port << "\r\n"
+        << "Connection: close\r\n"
+        << "Content-Type: application/json\r\n";
+    for (const auto& kv : req_headers) {
+        std::string lk = kv.first;
+        for (char& c : lk) c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (lk == "host" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" ||
+            lk == "content-type" || lk == "cookie" || lk == "x-helios-client-ip" ||
+            lk == "anthropic-version" || lk == "anthropic-beta") continue;
+        if (lk == "authorization" &&
+            (kv.second.find("hls_") != std::string::npos || kv.second.find("hlss_") != std::string::npos)) continue;
+        if (lk == "x-api-key") continue;
+        req << kv.first << ": " << kv.second << "\r\n";
+    }
+    req << "Content-Length: " << req_body.size() << "\r\n\r\n";
+    std::string hdr = req.str();
+    if (!tcp_send_all(ufd, hdr.data(), hdr.size()) ||
+        (!req_body.empty() && !tcp_send_all(ufd, req_body.data(), req_body.size()))) {
+        ::close(ufd);
+        return false;
+    }
+
+    char buf[16384];
+    bool any_recv = false;
+    while (true) {
+        pollfd pfds[2];
+        pfds[0].fd = ufd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = client_fd;
+        pfds[1].events = POLLRDHUP | POLLERR | POLLHUP;
+        pfds[1].revents = 0;
+
+        int pr = ::poll(pfds, 2, idle_timeout_ms);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents & (POLLERR | POLLHUP | POLLRDHUP)) break;
+        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = ::recv(ufd, buf, sizeof(buf), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            any_recv = true;
+            if (on_chunk && !on_chunk(buf, size_t(n))) break;
+        }
+    }
+    ::close(ufd);
+    return any_recv;
+}
+
 } // namespace halo

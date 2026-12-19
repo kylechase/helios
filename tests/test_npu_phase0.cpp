@@ -2852,6 +2852,397 @@ static void test_auth_users_tokens_and_audit_review() {
     fprintf(stderr, "[PASS] test_auth_users_tokens_and_audit_review (SHA-256 + passwords + multi-tokens + quotas + SSE tap + JSONL audit)\n");
 }
 
+static void test_streaming_tool_call_deltas() {
+    // Build a tool schema where "content" is string-only and "lines" is integer
+    std::string tools_json =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"lines\":{\"type\":\"integer\"}}}}}]";
+    halo::JsonParser jp{tools_json, 0};
+    halo::JsonVal tools_arr = jp.parse();
+
+    // 1. Qwen4 XML streamed in 2-byte chunks across every tag boundary
+    std::string xml_stream =
+        "Writing file now.\n"
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=path>\n/tmp/demo.txt\n</parameter>\n"
+        "<parameter=content>\nHello \"world\"\nLine 2\n</parameter>\n"
+        "<parameter=lines>\n2\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>";
+
+    halo::StreamingToolCallParser p(tools_arr.arr, "call_");
+    std::string got_text;
+    std::vector<std::string> started_names;
+    std::vector<std::string> arg_deltas;
+    int ended_count = 0;
+    p.on_text = [&](const std::string& t) { got_text += t; };
+    p.on_tool_start = [&](size_t, const std::string& id, const std::string& name) {
+        assert(id.rfind("call_", 0) == 0);
+        started_names.push_back(name);
+    };
+    p.on_tool_args_delta = [&](size_t, const std::string& d) { arg_deltas.push_back(d); };
+    p.on_tool_end = [&](size_t) { ended_count++; };
+
+    for (size_t i = 0; i < xml_stream.size(); i += 2) {
+        p.feed(xml_stream.substr(i, 2));
+    }
+    p.finish();
+
+    assert(got_text == "Writing file now.\n");
+    assert(started_names.size() == 1 && started_names[0] == "write_file");
+    assert(ended_count == 1);
+    assert(arg_deltas.size() > 8); // truly streamed incrementally!
+    std::string full_args;
+    for (const auto& d : arg_deltas) full_args += d;
+    halo::JsonParser ap{full_args, 0};
+    halo::JsonVal aobj = ap.parse();
+    assert(aobj.type == halo::JsonVal::J_OBJ);
+    assert(aobj.at("path").str == "/tmp/demo.txt");
+    assert(aobj.at("content").str == "Hello \"world\"\nLine 2");
+    assert(aobj.at("lines").type == halo::JsonVal::J_NUM && int(aobj.at("lines").num) == 2);
+
+    // 2. Qwen3 JSON fallback streamed in 3-byte chunks
+    std::string json_stream =
+        "Checking weather."
+        "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"San Francisco\",\"unit\":\"c\"}}</tool_call>";
+    halo::StreamingToolCallParser p2(tools_arr.arr, "toolu_");
+    std::string got_text2, full_args2;
+    std::vector<std::string> ids2, names2;
+    int deltas2 = 0;
+    p2.on_text = [&](const std::string& t) { got_text2 += t; };
+    p2.on_tool_start = [&](size_t, const std::string& id, const std::string& name) {
+        ids2.push_back(id);
+        names2.push_back(name);
+    };
+    p2.on_tool_args_delta = [&](size_t, const std::string& d) { deltas2++; full_args2 += d; };
+    for (size_t i = 0; i < json_stream.size(); i += 3) {
+        p2.feed(json_stream.substr(i, 3));
+    }
+    p2.finish();
+    assert(got_text2 == "Checking weather.");
+    assert(ids2.size() == 1 && ids2[0].rfind("toolu_", 0) == 0);
+    assert(names2.size() == 1 && names2[0] == "get_weather");
+    assert(deltas2 >= 5);
+    halo::JsonParser ap2{full_args2, 0};
+    halo::JsonVal aobj2 = ap2.parse();
+    assert(aobj2.type == halo::JsonVal::J_OBJ && aobj2.at("city").str == "San Francisco");
+
+    fprintf(stderr, "[PASS] test_streaming_tool_call_deltas (Qwen4 XML %zu deltas + Qwen3 JSON %d deltas)\n",
+            arg_deltas.size(), deltas2);
+}
+
+static void test_anthropic_messages_api_and_sse() {
+    halo::OpenAIServer srv;
+    srv.model_name = "qwen3.8-flash-next";
+    srv.count_tokens_fn = [](const std::string& s) { return int(s.size() / 4) + 1; };
+    srv.handler = [](const halo::GenRequest& req,
+                     std::function<void(const std::string&, const std::string&)> cb) -> halo::GenStats {
+        halo::GenStats st;
+        st.prompt_n = 42;
+        st.cached_n = 10;
+        st.pred_n = 18;
+        st.prompt_ms = 5.0;
+        st.pred_ms = 20.0;
+        st.finish_reason = "stop";
+        st.reasoning = "Need to call search.";
+        if (!req.tools.empty()) {
+            st.content = "Let me check.<tool_call><function=search><parameter=q>\nhelios\n</parameter></function></tool_call>";
+        } else {
+            st.content = "Hello from Helios!";
+        }
+        if (cb) {
+            cb("", "Need to ");
+            cb("", "call search.");
+            for (size_t i = 0; i < st.content.size(); i += 4) {
+                cb(st.content.substr(i, 4), "");
+            }
+        }
+        return st;
+    };
+
+    const int port = 18994;
+    std::thread th([&]() { srv.serve("127.0.0.1", port); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    // 1. POST /v1/messages/count_tokens
+    {
+        auto r = halo::http_request_simple(
+            "POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/messages/count_tokens",
+            "{\"model\":\"qwen3.8-flash-next\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello world\"}]}");
+        assert(r.ok && r.status == 200);
+        assert(r.body.find("\"input_tokens\":") != std::string::npos);
+    }
+
+    // 2. Non-streaming POST /v1/messages with thinking + tool_use
+    {
+        std::string req_body =
+            "{\"model\":\"qwen3.8-flash-next\",\"max_tokens\":256,"
+            "\"system\":[{\"type\":\"text\",\"text\":\"You are helpful.\"}],"
+            "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048},"
+            "\"tools\":[{\"name\":\"search\",\"description\":\"Search\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Find helios\"}]}]}";
+        auto r = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/messages", req_body);
+        assert(r.ok && r.status == 200);
+        halo::JsonParser jp{r.body, 0};
+        halo::JsonVal j = jp.parse();
+        assert(j.type == halo::JsonVal::J_OBJ);
+        assert(j.at("type").str == "message");
+        assert(j.at("stop_reason").str == "tool_use");
+        assert(j.at("content").arr.size() == 3); // thinking, text, tool_use
+        assert(j.at("content").arr[0].at("type").str == "thinking");
+        assert(j.at("content").arr[1].at("type").str == "text");
+        assert(j.at("content").arr[2].at("type").str == "tool_use");
+        assert(j.at("content").arr[2].at("name").str == "search");
+        assert(j.at("content").arr[2].at("input").at("q").str == "helios");
+        assert(int(j.at("usage").at("input_tokens").num) == 42);
+        assert(int(j.at("usage").at("cache_read_input_tokens").num) == 10);
+    }
+
+    // 3. Streaming POST /v1/messages with incremental thinking_delta, text_delta, input_json_delta
+    {
+        std::string req_body =
+            "{\"model\":\"qwen3.8-flash-next\",\"max_tokens\":256,\"stream\":true,"
+            "\"tools\":[{\"name\":\"search\",\"description\":\"Search\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"Find helios\"}]}";
+        auto r = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/messages", req_body);
+        assert(r.ok && r.status == 200);
+        assert(r.body.find("event: message_start") != std::string::npos);
+        assert(r.body.find("\"type\":\"thinking_delta\"") != std::string::npos);
+        assert(r.body.find("\"type\":\"text_delta\"") != std::string::npos);
+        assert(r.body.find("\"type\":\"tool_use\"") != std::string::npos);
+        assert(r.body.find("\"type\":\"input_json_delta\"") != std::string::npos);
+        assert(r.body.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+        assert(r.body.find("event: message_stop") != std::string::npos);
+    }
+
+    // 4. OpenAIToAnthropicSseTranslator (Hub proxy translation for llama-server)
+    {
+        std::string out_sse;
+        halo::OpenAIToAnthropicSseTranslator tr(
+            "msg_hub1", "gpt-oss",
+            [&](const std::string& frame) { out_sse += frame; return true; });
+        std::string fake_oai =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi!\"}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"/\\\"}\"}}]}}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9}}\n\n"
+            "data: [DONE]\n\n";
+        tr.feed(fake_oai.data(), fake_oai.size());
+        tr.finish();
+        assert(out_sse.find("event: message_start") != std::string::npos);
+        assert(out_sse.find("\"type\":\"thinking_delta\",\"thinking\":\"think\"") != std::string::npos);
+        assert(out_sse.find("\"type\":\"text_delta\",\"text\":\"Hi!\"") != std::string::npos);
+        assert(out_sse.find("\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ls\"") != std::string::npos);
+        assert(out_sse.find("\"type\":\"input_json_delta\"") != std::string::npos);
+        assert(out_sse.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+        assert(tr.prompt_tokens == 12 && tr.completion_tokens == 9);
+    }
+
+    srv.stop_flag.store(true);
+    th.join();
+    fprintf(stderr, "[PASS] test_anthropic_messages_api_and_sse (/v1/messages JSON + SSE + count_tokens + Hub OpenAI->Anthropic translator)\n");
+}
+
+static void test_http_hardening_and_keep_alive() {
+    halo::OpenAIServer srv;
+    srv.model_name = "test-model";
+    srv.max_header_bytes = 512;
+    srv.max_body_bytes = 256;
+    srv.header_read_timeout_ms = 250;
+    srv.keep_alive_timeout_ms = 800;
+
+    const int port = 18993;
+    std::thread th([&]() { srv.serve("127.0.0.1", port); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    // 1. HTTP/1.1 Keep-Alive: 2 sequential requests on a single TCP connection + X-Request-Id
+    {
+        int fd = halo::tcp_connect_timeout("127.0.0.1", port, 2000);
+        assert(fd >= 0);
+        std::string r1 = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: custom-req-42\r\nConnection: keep-alive\r\n\r\n";
+        assert(halo::tcp_send_all(fd, r1.data(), r1.size()));
+        char buf[4096];
+        std::string resp1;
+        while (resp1.find("{\"status\":\"ok\"}") == std::string::npos) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            assert(n > 0);
+            resp1.append(buf, size_t(n));
+        }
+        assert(resp1.find("200 OK") != std::string::npos);
+        assert(resp1.find("Connection: keep-alive") != std::string::npos);
+        assert(resp1.find("X-Request-Id: custom-req-42") != std::string::npos);
+
+        // Second request on the SAME socket!
+        std::string r2 = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        assert(halo::tcp_send_all(fd, r2.data(), r2.size()));
+        std::string resp2;
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp2.append(buf, size_t(n));
+        }
+        ::close(fd);
+        assert(resp2.find("200 OK") != std::string::npos);
+        assert(resp2.find("test-model") != std::string::npos);
+        assert(resp2.find("X-Request-Id: req_") != std::string::npos);
+    }
+
+    // 2. 413 Content Too Large when Content-Length > max_body_bytes
+    {
+        std::string big_body(300, 'a');
+        auto r = halo::http_request_simple("POST", "http://127.0.0.1:" + std::to_string(port) + "/v1/chat/completions", big_body);
+        assert(r.status == 413);
+    }
+
+    // 3. 431 Request Header Fields Too Large
+    {
+        int fd = halo::tcp_connect_timeout("127.0.0.1", port, 2000);
+        assert(fd >= 0);
+        std::string huge_hdr = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: " + std::string(600, 'x') + "\r\n\r\n";
+        (void)halo::tcp_send_all(fd, huge_hdr.data(), huge_hdr.size());
+        std::string resp;
+        char buf[1024];
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, size_t(n));
+        }
+        ::close(fd);
+        assert(resp.find("431 Request Header Fields Too Large") != std::string::npos);
+    }
+
+    // 4. 408 Request Timeout on stalled client
+    {
+        int fd = halo::tcp_connect_timeout("127.0.0.1", port, 2000);
+        assert(fd >= 0);
+        std::string partial = "GET /health HTTP/1.1\r\nHost: loc";
+        assert(halo::tcp_send_all(fd, partial.data(), partial.size()));
+        std::string resp;
+        char buf[1024];
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, size_t(n));
+        }
+        ::close(fd);
+        assert(resp.find("408 Request Timeout") != std::string::npos);
+    }
+
+    srv.stop_flag.store(true);
+    th.join();
+    fprintf(stderr, "[PASS] test_http_hardening_and_keep_alive (Keep-Alive + X-Request-Id + 413 + 431 + 408)\n");
+}
+
+static void test_rate_limits_model_allowlists_and_audit_rotation() {
+    std::string dir = "/tmp/helios_test_ratelimit_" + std::to_string(::getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    {
+        halo::AuthStore auth;
+        assert(auth.init(dir + "/users.json"));
+        std::string err;
+
+        // Create user with RPM=3, TPM=100, allowed_models=["qwen*", "cactus-mirage-51m"]
+        halo::UserRecord u;
+        {
+            halo::JsonParser jp{
+                "{\"username\":\"alice\",\"role\":\"user\",\"allowed_models\":[\"qwen*\",\"cactus-mirage-51m\"],"
+                "\"quota\":{\"rpm_limit\":3,\"tpm_limit\":100}}", 0};
+            assert(auth.create_user(jp.parse(), u, err));
+        }
+        assert(u.allowed_models.size() == 2);
+        assert(u.quota.rpm_limit == 3 && u.quota.tpm_limit == 100);
+
+        // Create token with narrower scope: only qwen3*, RPM=2
+        halo::ApiTokenRecord tok;
+        std::string secret;
+        {
+            halo::JsonParser jp{"{\"name\":\"scoped\",\"rpm_limit\":2,\"allowed_models\":[\"qwen3*\"]}", 0};
+            assert(auth.create_token(u.id, jp.parse(), tok, secret, err));
+        }
+
+        std::map<std::string, std::string> hdrs{{"x-api-key", secret}};
+
+        // Disallowed by user allowlist -> 403
+        auto r_deny_user = auth.authenticate_v1(hdrs, "llama-3-70b");
+        assert(!r_deny_user.allowed && r_deny_user.http_status == 403 && r_deny_user.error_type == "model_not_allowed");
+
+        // Allowed by user (qwen*), disallowed by token (qwen3*) -> 403
+        auto r_deny_tok = auth.authenticate_v1(hdrs, "qwen2.5-coder");
+        assert(!r_deny_tok.allowed && r_deny_tok.http_status == 403 && r_deny_tok.error_type == "model_not_allowed");
+
+        // Allowed by both -> 1st RPM hit OK
+        auto r1 = auth.authenticate_v1(hdrs, "qwen3.8-flash-next");
+        assert(r1.allowed && r1.remaining_rpm == 1);
+
+        // 2nd RPM hit OK (reaches token limit 2)
+        auto r2 = auth.authenticate_v1(hdrs, "qwen3.8-flash-next");
+        assert(r2.allowed && r2.remaining_rpm == 0);
+
+        // 3rd burst request -> 429 RPM exceeded with Retry-After >= 1
+        auto r3 = auth.authenticate_v1(hdrs, "qwen3.8-flash-next");
+        assert(!r3.allowed && r3.http_status == 429 && r3.retry_after_sec >= 1);
+
+        // Create a second token without token RPM limit to test user TPM limit
+        halo::ApiTokenRecord tok2;
+        std::string secret2;
+        {
+            halo::JsonParser jp{"{\"name\":\"unrestricted_rpm\"}", 0};
+            assert(auth.create_token(u.id, jp.parse(), tok2, secret2, err));
+        }
+        std::map<std::string, std::string> hdrs2{{"authorization", "Bearer " + secret2}};
+        // Record 120 tokens (> 100 TPM limit)
+        auth.record_usage(r1.identity, 60, 60);
+        auto r_tpm = auth.authenticate_v1(hdrs2, "qwen3.8-flash-next");
+        assert(!r_tpm.allowed && r_tpm.http_status == 429 && r_tpm.error_message.find("TPM") != std::string::npos);
+
+        // Reload from disk and confirm persistence of RPM/TPM + allowed_models
+        halo::AuthStore auth2;
+        assert(auth2.init(dir + "/users.json"));
+        halo::UserRecord u2;
+        assert(auth2.get_user_by_id(u.id, u2));
+        assert(u2.quota.rpm_limit == 3 && u2.quota.tpm_limit == 100);
+        assert(u2.allowed_models.size() == 2);
+        assert(u2.tokens.size() == 2 && u2.tokens[0].rpm_limit == 2 && u2.tokens[0].allowed_models.size() == 1);
+    }
+
+    // Test AuditLogStore size-based rotation & backup archive cap
+    {
+        std::string log_path = dir + "/audit_logs.jsonl";
+        halo::AuditLogStore logs;
+        assert(logs.init(log_path, 500, 1, 2, 30));
+        logs.set_max_file_bytes(400); // trigger rotation every ~400 bytes
+
+        for (int i = 0; i < 6; ++i) {
+            halo::AuditLogEntry e;
+            e.endpoint = "/v1/messages";
+            e.model = "qwen3.8-flash-next";
+            e.username = "alice";
+            e.prompt_preview = "rotation test entry " + std::to_string(i);
+            e.response_content = std::string(220, 'R');
+            logs.append(std::move(e));
+        }
+
+        assert(std::filesystem::exists(log_path + ".1"));
+        assert(std::filesystem::exists(log_path + ".2"));
+        assert(!std::filesystem::exists(log_path + ".3")); // max_backups = 2
+
+        std::string qj = logs.query_json({});
+        assert(qj.find("\"backup_count\":2") != std::string::npos);
+
+        std::string rj = logs.rotate_now_json();
+        assert(rj.find("\"ok\":true") != std::string::npos);
+        assert(!std::filesystem::exists(log_path + ".3"));
+    }
+
+    std::filesystem::remove_all(dir);
+    fprintf(stderr, "[PASS] test_rate_limits_model_allowlists_and_audit_rotation (RPM/TPM sliding window + glob allowlists + log rotation)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -2911,6 +3302,10 @@ int main(int argc, char** argv) {
     test_orchestrator_eviction_planner_and_command_proxy(argv[0]);
     test_admin_api_telemetry_sse_and_hub_routing(argv[0]);
     test_auth_users_tokens_and_audit_review();
-    fprintf(stderr, "ALL 35 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT UNIT TESTS PASSED!\n");
+    test_streaming_tool_call_deltas();
+    test_anthropic_messages_api_and_sse();
+    test_http_hardening_and_keep_alive();
+    test_rate_limits_model_allowlists_and_audit_rotation();
+    fprintf(stderr, "ALL 39 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC UNIT TESTS PASSED!\n");
     return 0;
 }

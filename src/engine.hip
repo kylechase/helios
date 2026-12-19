@@ -6663,8 +6663,8 @@ int main(int argc, char** argv) {
             return admin.maybe_proxy_v1(cfd, m, p, hdrs, b);
         };
         srv.v1_auth_gate = [&](int cfd, const std::string& m, const std::string& p,
-                               const std::map<std::string, std::string>& hdrs) {
-            return admin.check_v1_auth(cfd, m, p, hdrs);
+                               const std::map<std::string, std::string>& hdrs, const std::string& b) {
+            return admin.check_v1_auth(cfd, m, p, hdrs, b);
         };
         srv.v1_local_audit = [&](const std::map<std::string, std::string>& hdrs,
                                  const halo::OpenAIServer::LocalAuditRecord& rec) {
@@ -6826,13 +6826,16 @@ int main(int argc, char** argv) {
             return npu_mgr.model_ids();
         };
         standalone_admin.local_logs.push("helios", "Standalone Helios (HIP) serving model='" + model_alias + "' ctx=" + std::to_string(max_ctx_len));
+        srv.count_tokens_fn = [&](const std::string& text) {
+            return int(eng.tokenizer.encode(text, true).size());
+        };
         const bool is_hub_worker = (std::getenv("HELIOS_HUB_WORKER") != nullptr);
         if (!is_hub_worker) {
             std::string auth_dir = std::getenv("HELIOS_DATA_DIR") ? std::string(std::getenv("HELIOS_DATA_DIR")) : "./.helios";
             standalone_admin.init_auth_audit(auth_dir);
             srv.v1_auth_gate = [&](int cfd, const std::string& m, const std::string& p,
-                                   const std::map<std::string, std::string>& hdrs) {
-                return standalone_admin.check_v1_auth(cfd, m, p, hdrs);
+                                   const std::map<std::string, std::string>& hdrs, const std::string& b) {
+                return standalone_admin.check_v1_auth(cfd, m, p, hdrs, b);
             };
             srv.v1_local_audit = [&](const std::map<std::string, std::string>& hdrs,
                                      const halo::OpenAIServer::LocalAuditRecord& rec) {

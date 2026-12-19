@@ -227,6 +227,9 @@ export const heliosApi = {
     log_prompts?: boolean;
     log_max_entries?: number;
     log_max_body_chars?: number;
+    log_max_file_mb?: number;
+    log_max_backups?: number;
+    log_retention_days?: number;
   }) =>
     jsonReq<{ ok: boolean; status: AuthStatus }>('/api/auth/settings', {
       method: 'PUT',
@@ -246,7 +249,13 @@ export const heliosApi = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  createMyToken: (payload: { name: string; expires_in_days?: number }) =>
+  createMyToken: (payload: {
+    name: string;
+    expires_in_days?: number;
+    rpm_limit?: number;
+    tpm_limit?: number;
+    allowed_models?: string[];
+  }) =>
     jsonReq<{ ok: boolean; plaintext_token: string; token: ApiTokenRecord }>('/api/me/tokens', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -268,6 +277,7 @@ export const heliosApi = {
     role?: 'admin' | 'user';
     password?: string;
     notes?: string;
+    allowed_models?: string[];
     quota?: Partial<UserQuota>;
   }) =>
     jsonReq<{ ok: boolean; user: UserRecord }>('/api/users', {
@@ -283,6 +293,7 @@ export const heliosApi = {
       enabled?: boolean;
       password?: string;
       notes?: string;
+      allowed_models?: string[];
       quota?: Partial<UserQuota>;
     }
   ) =>
@@ -298,7 +309,16 @@ export const heliosApi = {
       body: '{}',
     }),
 
-  createUserToken: (userId: string, payload: { name: string; expires_in_days?: number }) =>
+  createUserToken: (
+    userId: string,
+    payload: {
+      name: string;
+      expires_in_days?: number;
+      rpm_limit?: number;
+      tpm_limit?: number;
+      allowed_models?: string[];
+    }
+  ) =>
     jsonReq<{ ok: boolean; plaintext_token: string; token: ApiTokenRecord }>(
       `/api/users/${encodeURIComponent(userId)}/tokens`,
       { method: 'POST', body: JSON.stringify(payload) }
@@ -343,6 +363,12 @@ export const heliosApi = {
     }),
   deleteAuditLog: (id: number) => jsonReq<{ ok: boolean }>(`/api/audit/logs/${id}`, { method: 'DELETE' }),
   clearAuditLogs: () => jsonReq<{ ok: boolean; cleared: number }>('/api/audit/logs/clear', { method: 'POST', body: '{}' }),
+  rotateAuditLogs: () =>
+    jsonReq<{
+      ok: boolean;
+      rotated: boolean;
+      storage: NonNullable<AuditLogsResponse['storage']>;
+    }>('/api/audit/rotate', { method: 'POST', body: '{}' }),
   exportAuditLogs: async (
     format: 'json' | 'csv',
     params: { user_id?: string; model?: string; review_status?: string; status?: string; q?: string }
