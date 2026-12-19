@@ -4591,6 +4591,75 @@ static void test_ops_persistence_backup_restore_and_openapi_docs() {
     fprintf(stderr, "[PASS] test_ops_persistence_backup_restore_and_openapi_docs (batch reload + backup/restore + /openapi.json + /docs)\n");
 }
 
+static void test_muse_glimmer_and_mistral5_nano_scanner_and_puller() {
+    std::string dir = "/tmp/helios_test_glimmer_m5_" + std::to_string(::getpid());
+    fs::remove_all(dir);
+
+    // 1. Muse Glimmer 1.5 bundle: main GGUF + mmproj + dflash drafter GGUF
+    std::string gdir = dir + "/unsloth/Muse-Glimmer-1.5-30B-GGUF";
+    write_text(gdir + "/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf", "main-glimmer");
+    write_text(gdir + "/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "mmproj-glimmer");
+    write_text(gdir + "/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "dflash-glimmer");
+
+    // 2. Mistral 5 Nano (NemoChonk) bundle: 2-part split GGUF under UD-Q4_K_XL/ + mmproj + mtp drafter
+    std::string ndir = dir + "/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF";
+    write_text(ndir + "/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf", "nemo-1");
+    write_text(ndir + "/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf", "nemo-2");
+    write_text(ndir + "/mmproj-BF16.gguf", "mmproj-nemo");
+    write_text(ndir + "/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", "mtp-nemo");
+
+    auto found = halo::scan_models_directory(dir);
+    assert(found.size() == 2); // sidecars & shard-00002 must NOT appear as standalone models!
+    bool saw_glimmer = false, saw_nemo = false;
+    for (const auto& b : found) {
+        if (b.arch_hint == "muse-glimmer") {
+            saw_glimmer = true;
+            assert(!b.mmproj_path.empty() && !b.dflash_gguf_path.empty());
+            std::string cmd = halo::build_llama_server_command(b.model_path, b.arch_hint, b.mmproj_path, b.dflash_gguf_path, b.mtp_path, 131072);
+            assert(cmd.find("--mmproj") != std::string::npos);
+            assert(cmd.find("--spec-draft-model") != std::string::npos);
+            assert(cmd.find("--spec-draft-n-max 8") != std::string::npos);
+            assert(cmd.find("-fa on") != std::string::npos);
+        } else if (b.arch_hint == "nemochonk") {
+            saw_nemo = true;
+            assert(!b.mmproj_path.empty() && !b.mtp_path.empty());
+            std::string cmd = halo::build_llama_server_command(b.model_path, b.arch_hint, b.mmproj_path, b.dflash_gguf_path, b.mtp_path, 131072);
+            assert(cmd.find("--mmproj") != std::string::npos);
+            assert(cmd.find("--spec-type draft-mtp") != std::string::npos);
+            assert(cmd.find("--spec-draft-model") != std::string::npos);
+        }
+    }
+    assert(saw_glimmer && saw_nemo);
+
+    // 3. ModelPullManager sidecar filter + auto-profile generation
+    assert(halo::ModelPullManager::is_sidecar_gguf("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"));
+    assert(halo::ModelPullManager::is_sidecar_gguf("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"));
+    assert(halo::ModelPullManager::is_sidecar_gguf("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"));
+    assert(halo::ModelPullManager::is_sidecar_gguf("NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"));
+    assert(!halo::ModelPullManager::is_sidecar_gguf("NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"));
+
+    halo::PullJob gj;
+    gj.repo_id = "unsloth/Muse-Glimmer-1.5-30B-GGUF";
+    gj.filename = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    gj.dest_path = gdir + "/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf";
+    gj.total_bytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    auto gp = halo::ModelPullManager::build_profile_for_pull(gj);
+    assert(gp.runner == "command" && gp.cap_vision && gp.context_length == 131072);
+    assert(gp.command.find("--spec-draft-model") != std::string::npos && gp.command.find("--mmproj") != std::string::npos);
+
+    halo::PullJob nj;
+    nj.repo_id = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF";
+    nj.filename = "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
+    nj.dest_path = ndir + "/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
+    nj.total_bytes = 53ULL * 1024ULL * 1024ULL * 1024ULL;
+    auto np = halo::ModelPullManager::build_profile_for_pull(nj);
+    assert(np.runner == "command" && np.cap_vision && np.compact_before_load && np.tier == "heavy");
+    assert(np.command.find("--spec-type draft-mtp") != std::string::npos && np.command.find("--mmproj") != std::string::npos);
+
+    fs::remove_all(dir);
+    fprintf(stderr, "[PASS] test_muse_glimmer_and_mistral5_nano_scanner_and_puller (Muse Glimmer 1.5 + Mistral 5 Nano/NemoChonk mmproj/dflash/mtp auto-pairing)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -4670,6 +4739,7 @@ int main(int argc, char** argv) {
     test_benchmark_suite_and_persistence();
     test_response_cache_and_pin_eviction();
     test_ops_persistence_backup_restore_and_openapi_docs();
-    fprintf(stderr, "ALL 55 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS UNIT TESTS PASSED!\n");
+    test_muse_glimmer_and_mistral5_nano_scanner_and_puller();
+    fprintf(stderr, "ALL 56 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
     return 0;
 }

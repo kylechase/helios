@@ -137,16 +137,18 @@ public:
         resp_cache.init(data_dir);
         puller.on_completed = [this](const PullJob& j) {
             if (!orchestrator || !j.auto_register) return;
-            auto cfg = orchestrator->get_config();
-            auto prof = ModelPullManager::build_profile_for_pull(j);
-            bool exists = false;
-            for (const auto& m : cfg.models) {
-                if (m.id == prof.id || m.model_path == prof.model_path) { exists = true; break; }
-            }
-            if (!exists) {
-                cfg.models.push_back(std::move(prof));
-                std::string err;
-                orchestrator->reload_config(cfg, true, err);
+            if (!ModelPullManager::is_sidecar_gguf(j.filename)) {
+                auto cfg = orchestrator->get_config();
+                auto prof = ModelPullManager::build_profile_for_pull(j);
+                bool exists = false;
+                for (const auto& m : cfg.models) {
+                    if (m.id == prof.id || m.model_path == prof.model_path) { exists = true; break; }
+                }
+                if (!exists) {
+                    cfg.models.push_back(std::move(prof));
+                    std::string err;
+                    orchestrator->reload_config(cfg, true, err);
+                }
             }
             obs.trigger_alert("pull_completed", "info", "Helios Model Pull Complete",
                               "Downloaded " + j.repo_id + "/" + j.filename);
@@ -925,7 +927,7 @@ public:
                 suggested.tier = tier;
                 suggested.exclusive_group = "chat-llm";
                 suggested.estimated_ram_gb = std::max(4.0, std::round((b.total_size_gb + 6.0) * 10.0) / 10.0);
-                suggested.context_length = 262144;
+                suggested.context_length = (b.arch_hint == "qwen4exp") ? 262144 : ((b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk") ? 131072 : 65536);
                 suggested.model_path = b.model_path;
                 suggested.ple_path = b.ple_path;
                 suggested.mtp_path = b.mtp_path;
@@ -934,6 +936,19 @@ public:
                 suggested.cap_vision = !b.mmproj_path.empty();
                 suggested.cap_tools = true;
                 suggested.cap_reasoning = true;
+                if (b.arch_hint == "muse-glimmer") {
+                    suggested.estimated_ram_gb = std::max(24.0, std::round((b.total_size_gb + 8.0) * 10.0) / 10.0);
+                    suggested.startup_timeout_s = 240;
+                } else if (b.arch_hint == "nemochonk") {
+                    suggested.tier = "heavy";
+                    suggested.estimated_ram_gb = std::max(58.0, std::round((b.total_size_gb + 12.0) * 10.0) / 10.0);
+                    suggested.compact_before_load = true;
+                    suggested.startup_timeout_s = 300;
+                }
+                if (suggested.runner == "command") {
+                    suggested.command = build_llama_server_command(
+                        b.model_path, b.arch_hint, b.mmproj_path, b.dflash_gguf_path, b.mtp_path, suggested.context_length);
+                }
                 o << "{\"suggested_id\":\"" << json_escape(b.suggested_id) << "\""
                   << ",\"arch_hint\":\"" << json_escape(b.arch_hint) << "\""
                   << ",\"model_path\":\"" << json_escape(b.model_path) << "\""
@@ -941,6 +956,7 @@ public:
                   << ",\"mtp_path\":\"" << json_escape(b.mtp_path) << "\""
                   << ",\"mmproj_path\":\"" << json_escape(b.mmproj_path) << "\""
                   << ",\"dflash_dir\":\"" << json_escape(b.dflash_dir) << "\""
+                  << ",\"dflash_gguf_path\":\"" << json_escape(b.dflash_gguf_path) << "\""
                   << ",\"total_size_gb\":" << b.total_size_gb
                   << ",\"suggested_tier\":\"" << tier << "\""
                   << ",\"profile\":" << json_stringify(model_profile_to_json(suggested))

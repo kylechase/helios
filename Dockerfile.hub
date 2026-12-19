@@ -10,7 +10,7 @@
 
 ARG HELIOS_BASE=helios:main
 ARG RUNNERS_IMAGE=llama-swap-llama-swap:latest
-ARG LLAMA_REF=b12977
+ARG LLAMA_REF=f863e43135
 ARG MARCH=znver4
 
 FROM ubuntu:24.04 AS llama-builder
@@ -22,7 +22,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libvulkan-dev glslc spirv-headers spirv-tools libshaderc-dev glslang-tools \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src-llama
-RUN git clone --depth 1 --branch "${LLAMA_REF}" https://github.com/ggml-org/llama.cpp .
+RUN git init \
+    && git remote add origin https://github.com/ggml-org/llama.cpp.git \
+    && git fetch --depth 1 origin "${LLAMA_REF}" \
+    && git checkout FETCH_HEAD
 RUN cmake -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_FLAGS="-march=${MARCH} -mtune=${MARCH}" \

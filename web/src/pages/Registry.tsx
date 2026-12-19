@@ -1221,6 +1221,24 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
 
             <div className="flex flex-wrap items-center justify-between gap-3 text-[12px]">
               <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    ['Muse Glimmer 1.5', 'unsloth/Muse-Glimmer-1.5-30B-GGUF'],
+                    ['Mistral 5 Nano', 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'],
+                  ] as const
+                ).map(([label, repo]) => (
+                  <button
+                    key={repo}
+                    onClick={() => {
+                      setHfQuery(repo);
+                      void handleSelectHfRepo(repo);
+                    }}
+                    className="h-btn h-btn-secondary px-2 py-0.5 text-[11.5px] font-mono"
+                    title={`Open ${repo}`}
+                  >
+                    ★ {label}
+                  </button>
+                ))}
                 {(['unsloth Qwen', 'bartowski', 'ggml-org', 'Qwen3-Embedding'] as const).map((q) => (
                   <button
                     key={q}
@@ -1313,6 +1331,16 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                         {f.is_mmproj && (
                           <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
                             vision mmproj
+                          </span>
+                        )}
+                        {f.path.toLowerCase().includes('dflash') && (
+                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
+                            dflash drafter
+                          </span>
+                        )}
+                        {f.path.toLowerCase().includes('mtp') && (
+                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
+                            mtp drafter
                           </span>
                         )}
                       </div>
