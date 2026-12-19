@@ -21,12 +21,13 @@ import type { ManagedModel } from '../types/helios';
 
 interface DiagnosticsOpsPanelsProps {
   models: ManagedModel[];
+  section?: 'all' | 'bench-cache' | 'api-backup';
 }
 
 type BenchRun = Awaited<ReturnType<typeof heliosApi.getBenchRuns>>['runs'][number];
 type CacheState = Awaited<ReturnType<typeof heliosApi.getCacheEntries>>;
 
-export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ models }) => {
+export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ models, section = 'all' }) => {
   const benchModels = useMemo(
     () =>
       models.filter(
@@ -186,7 +187,8 @@ export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ mode
       )}
 
       {/* 1. BENCHMARK & MODEL COMPARISON SUITE */}
-      <section className="h-panel p-4 space-y-3">
+      {(section === 'all' || section === 'bench-cache') && (
+      <section className="h-panel p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Gauge className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
@@ -312,15 +314,16 @@ export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ mode
           </div>
         )}
       </section>
+      )}
 
       {/* 2. EXACT RESPONSE CACHE & INSPECTOR */}
-      {cacheState && (
-        <section className="h-panel p-4 space-y-3">
+      {(section === 'all' || section === 'bench-cache') && cacheState && (
+        <section className="h-panel p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Database className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
               <h2 className="text-[14px] font-semibold">Exact Deterministic Response Cache</h2>
-              <span className="font-mono text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
+              <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                 {cacheState.stats.entries} entries · {(cacheState.stats.bytes / 1024).toFixed(1)} KiB ·{' '}
                 {(cacheState.stats.hit_rate * 100).toFixed(0)}% hit ({cacheState.stats.hits}/{cacheState.stats.hits + cacheState.stats.misses})
               </span>
@@ -461,7 +464,8 @@ export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ mode
       )}
 
       {/* 3. OPS BACKUP/RESTORE & API DOCS / SDK SNIPPETS */}
-      <section className="h-panel p-4 space-y-3">
+      {(section === 'all' || section === 'api-backup') && (
+      <section className="h-panel p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BookOpen className="h-4 w-4" style={{ color: 'var(--accent-text)' }} />
@@ -547,12 +551,13 @@ export const DiagnosticsOpsPanels: React.FC<DiagnosticsOpsPanelsProps> = ({ mode
         </div>
 
         <pre
-          className="rounded-lg border p-3 font-mono text-[12px] overflow-x-auto"
+          className="rounded-lg border p-3.5 font-mono text-[12px] overflow-x-auto"
           style={{ backgroundColor: 'var(--code-bg)', borderColor: 'var(--border-subtle)', color: 'var(--ink-secondary)' }}
         >
           {snippets[snippetTab]}
         </pre>
       </section>
+      )}
     </div>
   );
 };

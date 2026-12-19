@@ -29,14 +29,24 @@ interface AppShellProps {
   children: React.ReactNode;
 }
 
-const NAV_ITEMS: { id: WorkspaceTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }> }[] = [
-  { id: 'models', label: 'Models', shortLabel: 'Models', icon: Layers },
-  { id: 'playground', label: 'Chat', shortLabel: 'Chat', icon: MessageSquare },
-  { id: 'studio', label: 'Studio', shortLabel: 'Studio', icon: Sparkles },
-  { id: 'access', label: 'Access & Logs', shortLabel: 'Access', icon: ShieldCheck },
-  { id: 'registry', label: 'Registry', shortLabel: 'Config', icon: Sliders },
-  { id: 'diagnostics', label: 'Diagnostics', shortLabel: 'Logs', icon: Terminal },
+interface NavItem {
+  id: WorkspaceTab;
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+  group: 'Workspace' | 'Fleet' | 'Operations';
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { id: 'playground', label: 'Chat', shortLabel: 'Chat', icon: MessageSquare, group: 'Workspace' },
+  { id: 'studio', label: 'Studio', shortLabel: 'Studio', icon: Sparkles, group: 'Workspace' },
+  { id: 'models', label: 'Models', shortLabel: 'Models', icon: Layers, group: 'Fleet' },
+  { id: 'registry', label: 'Registry', shortLabel: 'Config', icon: Sliders, group: 'Fleet' },
+  { id: 'diagnostics', label: 'Diagnostics', shortLabel: 'Ops', icon: Terminal, group: 'Operations' },
+  { id: 'access', label: 'Access & Logs', shortLabel: 'Access', icon: ShieldCheck, group: 'Operations' },
 ];
+
+const NAV_GROUPS: ('Workspace' | 'Fleet' | 'Operations')[] = ['Workspace', 'Fleet', 'Operations'];
 
 export const AppShell: React.FC<AppShellProps> = ({
   activeTab,
@@ -124,7 +134,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               <div className="flex items-center gap-1.5">
                 <span className="text-[14px] font-semibold tracking-tight">Helios</span>
                 <span
-                  className="rounded px-1.5 py-0.5 font-mono text-[11px] font-medium"
+                  className="rounded px-1.5 py-0.5 font-mono text-[12px] font-medium"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     color: 'var(--ink-secondary)',
@@ -162,7 +172,7 @@ export const AppShell: React.FC<AppShellProps> = ({
               <span>Search</span>
             </span>
             <kbd
-              className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+              className="rounded px-1.5 py-0.5 font-mono text-[12px]"
               style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-muted)' }}
             >
               ⌘K
@@ -170,53 +180,63 @@ export const AppShell: React.FC<AppShellProps> = ({
           </button>
         </div>
 
-        {/* Nav Links */}
-        <nav className="flex-1 space-y-0.5 px-3 py-2 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                onClick={() => onSelectTab(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className="relative flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13.5px] transition-colors cursor-pointer"
-                style={{
-                  backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
-                  color: active ? 'var(--ink)' : 'var(--ink-secondary)',
-                  fontWeight: active ? 600 : 500,
-                }}
+        {/* Grouped Nav Links */}
+        <nav className="flex-1 px-3 py-3 overflow-y-auto space-y-4">
+          {NAV_GROUPS.map((group) => (
+            <div key={group} className="space-y-0.5">
+              <div
+                className="px-2.5 pb-1 text-[12px] font-medium"
+                style={{ color: 'var(--ink-muted)' }}
               >
-                {active && (
-                  <span
-                    className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-full"
-                    style={{ backgroundColor: 'var(--accent)' }}
-                    aria-hidden="true"
-                  />
-                )}
-                <Icon
-                  className="h-4 w-4 shrink-0"
-                  style={{ color: active ? 'var(--accent-text)' : 'var(--ink-muted)' }}
-                />
-                <span className="flex-1 truncate">{item.label}</span>
-                {item.id === 'models' && loadingCount > 0 && (
-                  <span
-                    className="h-2 w-2 rounded-full"
-                    style={{ backgroundColor: 'var(--accent)' }}
-                    title="Model transitioning"
-                  />
-                )}
-                {item.id === 'models' && loadingCount === 0 && gpuReadyCount > 0 && (
-                  <span
-                    className="font-mono text-[12px] tabular-nums"
-                    style={{ color: 'var(--ink-muted)' }}
+                {group}
+              </div>
+              {NAV_ITEMS.filter((i) => i.group === group).map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => onSelectTab(item.id)}
+                    aria-current={active ? 'page' : undefined}
+                    className="relative flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[13.5px] transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                      color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+                      fontWeight: active ? 600 : 500,
+                    }}
                   >
-                    {gpuReadyCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+                    {active && (
+                      <span
+                        className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-full"
+                        style={{ backgroundColor: 'var(--accent)' }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <Icon
+                      className="h-4 w-4 shrink-0"
+                      style={{ color: active ? 'var(--accent-text)' : 'var(--ink-muted)' }}
+                    />
+                    <span className="flex-1 truncate">{item.label}</span>
+                    {item.id === 'models' && loadingCount > 0 && (
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: 'var(--accent)' }}
+                        title="Model transitioning"
+                      />
+                    )}
+                    {item.id === 'models' && loadingCount === 0 && gpuReadyCount > 0 && (
+                      <span
+                        className="font-mono text-[12px] tabular-nums"
+                        style={{ color: 'var(--ink-muted)' }}
+                      >
+                        {gpuReadyCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         {/* Hardware Status Footer */}
@@ -246,7 +266,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                   <div className="truncate font-medium">
                     {authStatus.user.display_name || authStatus.user.username}
                   </div>
-                  <div className="font-mono text-[10.5px]" style={{ color: 'var(--accent-text)' }}>
+                  <div className="font-mono text-[12px]" style={{ color: 'var(--accent-text)' }}>
                     Account &amp; Keys
                   </div>
                 </div>

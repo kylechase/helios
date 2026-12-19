@@ -2,9 +2,12 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
+  BookOpen,
   Check,
   Code2,
   Copy,
+  FileSpreadsheet,
+  Gauge,
   Loader2,
   RefreshCw,
   Save,
@@ -14,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
+import { BatchesPanel } from '../components/BatchesPanel';
 import { DiagnosticsOpsPanels } from '../components/DiagnosticsOpsPanels';
 import type { TelemetryPoint } from '../hooks/useHeliosEvents';
 import type { LogEntry, ManagedModel, SystemTelemetry } from '../types/helios';
@@ -77,6 +81,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   onRefresh,
   onClearLogs,
 }) => {
+  const [diagTab, setDiagTab] = useState<'live' | 'alerts' | 'bench' | 'batches' | 'ops'>('live');
   const [logSource, setLogSource] = useState<string>('all');
   const [logLevel, setLogLevel] = useState<'all' | 'info' | 'warn' | 'error'>('all');
   const [logQuery, setLogQuery] = useState('');
@@ -213,7 +218,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   const dcGb = activeHelios?.disk_cache_gb ?? 0;
 
   return (
-    <div className="mx-auto max-w-[1320px] px-4 sm:px-6 py-6 space-y-5">
+    <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-7 space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -226,22 +231,24 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => setShowRawTelemetry((v) => !v)}
-            className="h-btn h-btn-secondary px-3 py-1.5"
-            style={
-              showRawTelemetry
-                ? {
-                    backgroundColor: 'var(--accent-soft)',
-                    borderColor: 'var(--accent-border)',
-                    color: 'var(--accent-text)',
-                  }
-                : undefined
-            }
-          >
-            <Code2 className="h-3.5 w-3.5" />
-            Raw JSON
-          </button>
+          {diagTab === 'live' && (
+            <button
+              onClick={() => setShowRawTelemetry((v) => !v)}
+              className="h-btn h-btn-secondary px-3 py-1.5"
+              style={
+                showRawTelemetry
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent-text)',
+                    }
+                  : undefined
+              }
+            >
+              <Code2 className="h-3.5 w-3.5" />
+              Raw JSON
+            </button>
+          )}
           {hubMode && (
             <button
               onClick={() => runAction('compact', onCompact, 'Host memory compaction triggered.')}
@@ -266,6 +273,42 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
         </div>
       </div>
 
+      {/* Focused Operations Sub-Tabs */}
+      <div
+        className="inline-flex flex-wrap rounded-md border p-0.5"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+        role="tablist"
+        aria-label="Diagnostics views"
+      >
+        {(
+          [
+            ['live', 'Live Ops', Terminal],
+            ['alerts', 'Alerts & Traces', Bell],
+            ['bench', 'Bench & Cache', Gauge],
+            ['batches', 'Batches', FileSpreadsheet],
+            ['ops', 'API & Backup', BookOpen],
+          ] as const
+        ).map(([id, label, Icon]) => {
+          const active = diagTab === id;
+          return (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={active}
+              onClick={() => setDiagTab(id)}
+              className="inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+              style={{
+                backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                color: active ? 'var(--ink)' : 'var(--ink-secondary)',
+              }}
+            >
+              <Icon className="h-3.5 w-3.5" style={{ color: active ? 'var(--accent-text)' : undefined }} />
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
       {banner && (
         <div
           role="status"
@@ -283,6 +326,9 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
         </div>
       )}
 
+      {/* TAB 1: LIVE OPS (Hardware, Latency Histograms, Console) */}
+      {diagTab === 'live' && (
+      <>
       {/* Unified Hairline-Divided Instrumentation Panel */}
       <section className="h-panel overflow-hidden">
         {/* Row 1: Hardware */}
@@ -488,9 +534,11 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
           </pre>
         </section>
       )}
+      </>
+      )}
 
-      {/* Alerting (ntfy / Webhook) & OTLP Tracing */}
-      {alertCfg && (
+      {/* TAB 2: ALERTS & TRACES */}
+      {diagTab === 'alerts' && alertCfg && (
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-6 h-panel p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -675,10 +723,17 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
         </section>
       )}
 
-      {/* Benchmarks, Response Cache Inspector, Ops Backup/Restore & API Docs */}
-      <DiagnosticsOpsPanels models={models} />
+      {/* TAB 3: BENCHMARKS & RESPONSE CACHE */}
+      {diagTab === 'bench' && <DiagnosticsOpsPanels models={models} section="bench-cache" />}
 
-      {/* Live Engine Console */}
+      {/* TAB 4: OPENAI BATCHES (/v1/files + /v1/batches) */}
+      {diagTab === 'batches' && <BatchesPanel />}
+
+      {/* TAB 5: API DOCS, SDK SNIPPETS & CONFIG BACKUP */}
+      {diagTab === 'ops' && <DiagnosticsOpsPanels models={models} section="api-backup" />}
+
+      {/* Live Engine Console (shown in Live Ops tab) */}
+      {diagTab === 'live' && (
       <section className="h-panel overflow-hidden flex flex-col">
         <div
           className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
@@ -824,6 +879,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
           <div ref={logEndRef} />
         </div>
       </section>
+      )}
     </div>
   );
 };

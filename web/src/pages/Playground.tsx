@@ -715,143 +715,97 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               <PanelLeft className="h-4 w-4" />
             </button>
 
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <select
-                value={selectedModel}
-                aria-label="Select chat model"
-                onChange={(e) => {
-                  userPickedModelRef.current = true;
-                  setSelectedModel(e.target.value);
-                  onModelSelected?.(e.target.value);
-                }}
-                className="h-input min-w-0 max-w-[210px] sm:max-w-xs truncate px-2.5 py-1.5 font-medium"
-              >
-                {chatModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.display_name || m.id}
-                  </option>
-                ))}
-                {chatModels.length === 0 && <option value="qwen3.8-flash-next">qwen3.8-flash-next</option>}
-              </select>
-
-              {activeModelObj && (
-                <span
-                  className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[12px] shrink-0"
-                  style={{
-                    color:
-                      activeModelObj.state === 'ready'
-                        ? 'var(--status-ok-text)'
-                        : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
-                          ? 'var(--accent-text)'
-                          : 'var(--ink-muted)',
+            {!arenaMode ? (
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <select
+                  value={selectedModel}
+                  aria-label="Select chat model"
+                  onChange={(e) => {
+                    userPickedModelRef.current = true;
+                    setSelectedModel(e.target.value);
+                    onModelSelected?.(e.target.value);
                   }}
+                  className="h-input min-w-0 max-w-[230px] sm:max-w-sm truncate px-2.5 py-1.5 font-medium"
                 >
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.display_name || m.id}
+                    </option>
+                  ))}
+                  {chatModels.length === 0 && <option value="qwen3.8-flash-next">qwen3.8-flash-next</option>}
+                </select>
+
+                {activeModelObj && (
                   <span
-                    className="h-2 w-2 rounded-full"
+                    className="hidden sm:inline-flex items-center gap-1.5 font-mono text-[12px] shrink-0"
                     style={{
-                      backgroundColor:
+                      color:
                         activeModelObj.state === 'ready'
-                          ? 'var(--status-ok)'
+                          ? 'var(--status-ok-text)'
                           : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
-                            ? 'var(--accent)'
+                            ? 'var(--accent-text)'
                             : 'var(--ink-muted)',
                     }}
-                  />
-                  {activeModelObj.state === 'loading'
-                    ? `${activeModelObj.load_pct}%`
-                    : activeModelObj.state === 'unloaded'
-                      ? 'Auto-swap'
-                      : 'Ready'}
-                </span>
-              )}
-            </div>
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{
+                        backgroundColor:
+                          activeModelObj.state === 'ready'
+                            ? 'var(--status-ok)'
+                            : activeModelObj.state === 'loading' || activeModelObj.state === 'evicting'
+                              ? 'var(--accent)'
+                              : 'var(--ink-muted)',
+                      }}
+                    />
+                    {activeModelObj.state === 'loading'
+                      ? `${activeModelObj.load_pct}%`
+                      : activeModelObj.state === 'unloaded'
+                        ? 'Auto-swap'
+                        : 'Ready'}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span className="text-[14px] font-semibold tracking-tight">Model Arena</span>
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Compact Effort select on mobile, segmented control on sm+ */}
-            <select
-              value={effort}
-              aria-label="Reasoning effort"
-              onChange={(e) => setEffort(e.target.value as (typeof EFFORTS)[number])}
-              className="sm:hidden h-input px-2 py-1.5 text-[12px] font-mono capitalize"
-            >
-              {EFFORTS.map((ef) => (
-                <option key={ef} value={ef}>
-                  Think: {ef}
-                </option>
-              ))}
-            </select>
-
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Clean Chat | Arena segmented switch */}
             <div
-              className="hidden sm:inline-flex items-center gap-0.5 rounded-md border p-0.5 text-[12px]"
+              className="inline-flex items-center rounded-md border p-0.5 text-[12.5px]"
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-canvas)' }}
               role="group"
-              aria-label="Reasoning effort"
+              aria-label="Workspace mode"
             >
-              <Brain className="mx-1.5 h-3.5 w-3.5" style={{ color: 'var(--ink-muted)' }} />
-              {EFFORTS.map((ef) => {
-                const active = effort === ef;
-                return (
-                  <button
-                    key={ef}
-                    onClick={() => setEffort(ef)}
-                    className="rounded px-2 py-1 capitalize transition-colors cursor-pointer"
-                    style={{
-                      backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
-                      color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
-                      fontWeight: active ? 600 : 400,
-                    }}
-                  >
-                    {ef}
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                onClick={() => setArenaMode(false)}
+                className="rounded px-2.5 py-1 transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: !arenaMode ? 'var(--bg-elevated)' : 'transparent',
+                  color: !arenaMode ? 'var(--ink)' : 'var(--ink-muted)',
+                  fontWeight: !arenaMode ? 600 : 400,
+                }}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                onClick={() => setArenaMode(true)}
+                className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: arenaMode ? 'var(--bg-elevated)' : 'transparent',
+                  color: arenaMode ? 'var(--accent-text)' : 'var(--ink-muted)',
+                  fontWeight: arenaMode ? 600 : 400,
+                }}
+                title="Side-by-side Model Arena (Sequential VRAM-safe or Parallel A/B compare)"
+              >
+                <Columns2 className="h-3.5 w-3.5" />
+                Arena
+              </button>
             </div>
-
-            <button
-              type="button"
-              onClick={() => setArenaMode((v) => !v)}
-              aria-pressed={arenaMode}
-              title="Side-by-side Model Arena (Sequential VRAM-safe or Parallel A/B compare)"
-              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
-              style={
-                arenaMode
-                  ? {
-                      backgroundColor: 'var(--accent-soft)',
-                      borderColor: 'var(--accent-border)',
-                      color: 'var(--accent-text)',
-                    }
-                  : undefined
-              }
-            >
-              <Columns2 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Arena</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleOpenUIMode}
-              aria-pressed={openuiMode}
-              aria-label="Toggle OpenUI generative UI mode"
-              title={
-                openuiMode
-                  ? 'OpenUI generative UI active — click to switch back to Markdown'
-                  : 'Enable OpenUI generative UI (interactive cards, charts, tables & forms)'
-              }
-              className="h-btn h-btn-secondary px-2.5 py-1.5 text-[12.5px]"
-              style={
-                openuiMode
-                  ? {
-                      backgroundColor: 'var(--accent-soft)',
-                      borderColor: 'var(--accent-border)',
-                      color: 'var(--accent-text)',
-                    }
-                  : undefined
-              }
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">OpenUI</span>
-            </button>
 
             <button
               onClick={() => setShowParams((v) => !v)}
@@ -1224,7 +1178,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
             )}
 
             <div
-              className="flex items-end gap-2 rounded-[10px] border p-2 transition-colors focus-within:border-[var(--accent)]"
+              className="rounded-[10px] border p-2.5 space-y-2 transition-colors focus-within:border-[var(--accent)]"
               style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-strong)' }}
             >
               <input
@@ -1235,14 +1189,6 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 className="hidden"
                 onChange={(e) => e.target.files && addImageFiles(e.target.files)}
               />
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                aria-label="Attach image"
-                title="Attach image (or paste / drag-drop)"
-                className="h-btn h-btn-ghost p-2 shrink-0"
-              >
-                <ImagePlus className="h-4 w-4" />
-              </button>
 
               <textarea
                 ref={composerRef}
@@ -1265,23 +1211,77 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                     ? 'Ask for charts, tables, forms, or interactive cards... (Shift+Enter for newline)'
                     : 'Message... (Shift+Enter for newline, paste or drop images)'
                 }
-                className="max-h-40 flex-1 resize-none bg-transparent py-1.5 text-[14px] outline-none"
+                className="w-full max-h-40 resize-none bg-transparent px-1 py-1 text-[14px] outline-none"
                 style={{ color: 'var(--ink)' }}
               />
 
-              {streaming ? (
-                <button onClick={stopStreaming} className="h-btn h-btn-danger px-3 py-2 shrink-0">
-                  <Square className="h-3.5 w-3.5 fill-current" /> Stop
-                </button>
-              ) : (
-                <button
-                  onClick={sendMessage}
-                  disabled={!input.trim() && attachments.length === 0}
-                  className="h-btn h-btn-primary px-3.5 py-2 shrink-0"
-                >
-                  <Send className="h-3.5 w-3.5" /> Send
-                </button>
-              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    aria-label="Attach image"
+                    title="Attach image (or paste / drag-drop)"
+                    className="h-btn h-btn-ghost p-1.5 shrink-0"
+                  >
+                    <ImagePlus className="h-4 w-4" />
+                  </button>
+
+                  <label className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[12px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)', color: 'var(--ink-secondary)' }}>
+                    <Brain className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
+                    <select
+                      value={effort}
+                      aria-label="Reasoning effort"
+                      onChange={(e) => setEffort(e.target.value as (typeof EFFORTS)[number])}
+                      className="bg-transparent font-mono text-[12px] capitalize outline-none cursor-pointer"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      {EFFORTS.map((ef) => (
+                        <option key={ef} value={ef} style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ink)' }}>
+                          Think: {ef}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={toggleOpenUIMode}
+                    aria-pressed={openuiMode}
+                    aria-label="Toggle OpenUI generative UI mode"
+                    title={
+                      openuiMode
+                        ? 'OpenUI generative UI active — click to switch back to Markdown'
+                        : 'Enable OpenUI generative UI (interactive cards, charts, tables & forms)'
+                    }
+                    className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
+                    style={
+                      openuiMode
+                        ? {
+                            backgroundColor: 'var(--accent-soft)',
+                            color: 'var(--accent-text)',
+                          }
+                        : { color: 'var(--ink-muted)' }
+                    }
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" />
+                    OpenUI
+                  </button>
+                </div>
+
+                {streaming ? (
+                  <button onClick={stopStreaming} className="h-btn h-btn-danger px-3 py-1.5 shrink-0">
+                    <Square className="h-3.5 w-3.5 fill-current" /> Stop
+                  </button>
+                ) : (
+                  <button
+                    onClick={sendMessage}
+                    disabled={!input.trim() && attachments.length === 0}
+                    className="h-btn h-btn-primary px-3.5 py-1.5 shrink-0"
+                  >
+                    <Send className="h-3.5 w-3.5" /> Send
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

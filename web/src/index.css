@@ -9,6 +9,7 @@
     /* 3 cohesive neutral surfaces (zinc/obsidian, zero pure #000) */
     --bg-canvas: #09090b;
     --bg-surface: #111114;
+    --bg-subtle: #141418;
     --bg-elevated: #18181c;
     --bg-hover: rgba(255, 255, 255, 0.045);
     --bg-input: #0d0d10;
@@ -17,10 +18,10 @@
     --border-subtle: rgba(255, 255, 255, 0.08);
     --border-strong: rgba(255, 255, 255, 0.16);
 
-    /* WCAG AA+ neutral ink scale */
+    /* WCAG AA+ neutral ink scale (4.5:1+ even on #18181c elevated surfaces) */
     --ink: #f4f4f5;
-    --ink-secondary: #a1a1aa;
-    --ink-muted: #82828d;
+    --ink-secondary: #b0b0ba;
+    --ink-muted: #9494a0;
 
     /* Single signature Helios Solar Amber accent (saturation < 80%) */
     --accent: #e5a00d;
@@ -33,13 +34,18 @@
     /* Semantic status only (never decorative) */
     --status-ok: #22c55e;
     --status-ok-soft: rgba(34, 197, 94, 0.12);
+    --status-ok-bg: rgba(34, 197, 94, 0.12);
     --status-ok-border: rgba(34, 197, 94, 0.30);
     --status-ok-text: #4ade80;
+    --ok: #4ade80;
+    --warn: #f5b942;
 
     --status-err: #ef4444;
     --status-err-soft: rgba(239, 68, 68, 0.12);
+    --status-err-bg: rgba(239, 68, 68, 0.12);
     --status-err-border: rgba(239, 68, 68, 0.32);
     --status-err-text: #f87171;
+    --danger: #f87171;
 
     /* Code block & syntax */
     --code-bg: #0c0c0f;
@@ -52,6 +58,7 @@
 
     --bg-canvas: #fafafa;
     --bg-surface: #ffffff;
+    --bg-subtle: #f7f7f8;
     --bg-elevated: #f4f4f5;
     --bg-hover: rgba(9, 9, 11, 0.045);
     --bg-input: #ffffff;
@@ -61,7 +68,7 @@
 
     --ink: #09090b;
     --ink-secondary: #3f3f46;
-    --ink-muted: #63636e;
+    --ink-muted: #5c5c66;
 
     --accent: #b45309;
     --accent-hover: #92400e;
@@ -72,13 +79,18 @@
 
     --status-ok: #15803d;
     --status-ok-soft: rgba(21, 128, 61, 0.10);
+    --status-ok-bg: rgba(21, 128, 61, 0.10);
     --status-ok-border: rgba(21, 128, 61, 0.26);
     --status-ok-text: #166534;
+    --ok: #166534;
+    --warn: #b45309;
 
     --status-err: #b91c1c;
     --status-err-soft: rgba(185, 28, 28, 0.09);
+    --status-err-bg: rgba(185, 28, 28, 0.09);
     --status-err-border: rgba(185, 28, 28, 0.28);
     --status-err-text: #991b1b;
+    --danger: #991b1b;
 
     --code-bg: #f4f4f5;
     --code-inline-bg: #ececef;
