@@ -142,6 +142,16 @@ export const heliosApi = {
     return jsonReq<{ dir: string; discovered: DiscoveredBundle[] }>(`/api/files/scan${q}`);
   },
   getLoras: () => jsonReq<{ object: string; data: { id: string; scale?: number }[] }>('/v1/loras'),
+  getMetricsSummary: () =>
+    jsonReq<{
+      requests_total: number;
+      requests_completed: number;
+      requests_cancelled: number;
+      ttft: { count: number; avg_ms: number; p50_ms: number; p95_ms: number; p99_ms: number };
+      tpot: { count: number; avg_ms: number; p50_ms: number; p95_ms: number; p99_ms: number };
+      e2e: { count: number; avg_ms: number; p50_ms: number; p95_ms: number; p99_ms: number };
+      by_model: { model: string; requests: number; prompt_tokens: number; completion_tokens: number }[];
+    }>('/api/metrics/summary'),
   getVoices: () => jsonReq<{ voices?: string[]; data?: { id: string; name?: string }[] }>('/v1/audio/voices'),
   embeddings: (model: string, input: string[]) =>
     jsonReq<{ data: { index: number; embedding: number[] }[]; usage?: Record<string, number> }>('/v1/embeddings', {

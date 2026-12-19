@@ -1556,6 +1556,7 @@ static void test_json_schema_constraint_and_masking() {
     // 3. TokenConstraintSampler top-32 filter + full-vocab fallback
     struct MockTok {
         int32_t id_im_end = 10, id_eos = 11, id_eot = 11;
+        int32_t id_tool_call_s = -1, id_tool_call_e = -1;
         std::vector<std::string> v = {
             "Here", " is", "{", "\"city\"", ":", "\"Paris\"", ",", "\"temp\"", "21", "}", "<|im_end|>", "<|endoftext|>", "\"status\"", "\"ok\""
         };
@@ -3243,6 +3244,539 @@ static void test_rate_limits_model_allowlists_and_audit_rotation() {
     fprintf(stderr, "[PASS] test_rate_limits_model_allowlists_and_audit_rotation (RPM/TPM sliding window + glob allowlists + log rotation)\n");
 }
 
+static void test_virtual_routes_fallbacks_and_multinode_proxy() {
+    // 1. Config round-trip for routes, fallback_models, and proxy_urls
+    std::string cfg_json = R"({
+        "hub": { "port": 8080 },
+        "routes": [
+            { "name": "coding", "strategy": "fallback", "targets": ["qwen-coder", "qwen-general"] },
+            { "name": "fast", "strategy": "round_robin", "targets": ["qwen-fast-a", "qwen-fast-b"] }
+        ],
+        "models": [
+            { "id": "qwen-coder", "runner": "helios", "model_path": "/models/coder.gguf", "fallback_models": ["qwen-general"] },
+            { "id": "qwen-general", "runner": "proxy", "proxy_urls": ["http://127.0.0.1:19991", "http://127.0.0.1:19992"] },
+            { "id": "qwen-fast-a", "runner": "helios", "model_path": "/models/fast-a.gguf" },
+            { "id": "qwen-fast-b", "runner": "helios", "model_path": "/models/fast-b.gguf" }
+        ]
+    })";
+    halo::HubConfig cfg;
+    std::string err;
+    assert(halo::hub_config_from_json_str(cfg_json, cfg, err));
+    assert(cfg.routes.size() == 2);
+    assert(cfg.find_route("coding") != nullptr && cfg.find_route("coding")->targets.size() == 2);
+    const auto* gen_prof = cfg.find_by_id_or_alias("qwen-general");
+    assert(gen_prof != nullptr && gen_prof->effective_proxy_urls().size() == 2);
+
+    // Serialize and re-parse
+    std::string ser = halo::json_stringify(halo::hub_config_to_json(cfg));
+    halo::HubConfig cfg2;
+    assert(halo::hub_config_from_json_str(ser, cfg2, err));
+    assert(cfg2.routes.size() == 2);
+    assert(cfg2.find_by_id_or_alias("qwen-coder")->fallback_models.size() == 1);
+    assert(cfg2.find_by_id_or_alias("qwen-general")->effective_proxy_urls().size() == 2);
+
+    // Candidate chain resolution (route + model fallback + built-in default)
+    std::string strat;
+    auto c_code = cfg2.resolve_candidate_chain("coding", &strat);
+    assert(strat == "fallback" && c_code.size() == 2 && c_code[0] == "qwen-coder" && c_code[1] == "qwen-general");
+    auto c_def = cfg2.resolve_candidate_chain("default");
+    assert(!c_def.empty() && c_def[0] == "qwen-coder");
+
+    // 2. Orchestrator advertised names include virtual routes & multi-node proxy failover
+    halo::ModelOrchestrator orch;
+    orch.init("/bin/true", "", cfg2);
+    std::string rr_strat;
+    auto c_rr = orch.resolve_candidates("fast", &rr_strat);
+    assert(rr_strat == "round_robin" && c_rr.size() == 2 && c_rr[0] == "qwen-fast-a" && c_rr[1] == "qwen-fast-b");
+    auto adv = orch.list_advertised_names();
+    auto has_name = [&](const std::string& n) {
+        return std::find(adv.begin(), adv.end(), n) != adv.end();
+    };
+    assert(has_name("coding") && has_name("fast") && has_name("qwen-coder") && has_name("qwen-general"));
+
+    // Spin up a tiny mock healthy backend on node 2 while node 1 is closed (unreachable)
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int live_port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 8) == 0);
+
+    std::atomic<bool> stop_mock{false};
+    std::thread mock_th([&]() {
+        while (!stop_mock.load()) {
+            struct pollfd pfd{lfd, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            char buf[512];
+            (void)::recv(cfd, buf, sizeof(buf), 0);
+            std::string ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+            (void)::send(cfd, ok.data(), ok.size(), 0);
+            ::close(cfd);
+        }
+    });
+
+    // Configure proxy_urls: [closed_port, live_port] -> acquire() should skip closed_port and select live_port!
+    halo::HubConfig pcfg;
+    halo::ModelProfile mp;
+    mp.id = "multi-node";
+    mp.runner = "proxy";
+    mp.proxy_urls = {"http://127.0.0.1:19999", "http://127.0.0.1:" + std::to_string(live_port)};
+    pcfg.models.push_back(mp);
+    halo::ModelOrchestrator orch2;
+    orch2.init("/bin/true", "", pcfg);
+    auto lease = orch2.acquire("multi-node");
+    assert(lease.ok && lease.port == live_port);
+    orch2.release(lease.model_id);
+
+    // Mark live_port unhealthy -> verify cooldown helper works cleanly
+    orch2.mark_remote_node_unhealthy("127.0.0.1", live_port, 15000);
+    orch2.shutdown();
+    orch.shutdown();
+    stop_mock.store(true);
+    mock_th.join();
+    ::close(lfd);
+
+    fprintf(stderr, "[PASS] test_virtual_routes_fallbacks_and_multinode_proxy (routes + round-robin + fallback + multi-node failover)\n");
+}
+
+static void test_latency_histograms_and_metrics_summary() {
+    halo::ServerMetrics m;
+    for (int i = 1; i <= 20; ++i) {
+        m.record_http_request("qwen4", "/v1/chat/completions", 200, "alice",
+                              double(i * 50), double(i * 10), 100, 20);
+    }
+    m.requests_overloaded.fetch_add(2);
+
+    std::string prom = m.render_prometheus();
+    assert(prom.find("helios_ttft_seconds_bucket{le=\"0.1\"}") != std::string::npos);
+    assert(prom.find("helios_tpot_seconds_bucket{le=\"+Inf\"} 20\n") != std::string::npos);
+    assert(prom.find("helios_request_duration_seconds_count 20\n") != std::string::npos);
+    assert(prom.find("helios_http_requests_total{model=\"qwen4\",endpoint=\"/v1/chat/completions\",status=\"200\",user=\"alice\"} 20\n") != std::string::npos);
+    assert(prom.find("helios_requests_overloaded_total 2\n") != std::string::npos);
+
+    std::string sum = m.summary_json();
+    halo::JsonParser jp{sum, 0};
+    halo::JsonVal j = jp.parse();
+    assert(j.type == halo::JsonVal::J_OBJ);
+    assert(j.at("ttft").at("count").num == 20.0);
+    assert(j.at("ttft").at("p50_ms").num > 50.0 && j.at("ttft").at("p99_ms").num >= j.at("ttft").at("p50_ms").num);
+    assert(j.at("e2e").at("count").num == 20.0);
+    assert(j.at("by_model").arr.size() == 1 && j.at("by_model").arr[0].at("model").str == "qwen4");
+
+    fprintf(stderr, "[PASS] test_latency_histograms_and_metrics_summary (TTFT/TPOT/E2E histograms + quantiles + labeled counters)\n");
+}
+
+static void test_ollama_compat_tokenize_and_model_lookup() {
+    // 1. GgufTokenizerCache::extract_gguf_path helper
+    assert(halo::GgufTokenizerCache::extract_gguf_path("/models/foo.gguf", "") == "/models/foo.gguf");
+    assert(halo::GgufTokenizerCache::extract_gguf_path("", "llama-server -m /models/bar.gguf --port 8099") == "/models/bar.gguf");
+    assert(halo::GgufTokenizerCache::extract_gguf_path("", "llama-server --model '/models/with space.gguf' -ngl 99") == "/models/with space.gguf");
+
+    // 2. Live loopback HTTP tests for /v1/models/{id}, /v1/tokenize, /v1/detokenize, and Ollama /api/*
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 16) == 0);
+
+    halo::OpenAIServer srv;
+    srv.model_name = "qwen4-test";
+    srv.tokenize_fn = [](const std::string& text, bool add_sp) -> std::vector<int32_t> {
+        std::vector<int32_t> out;
+        if (add_sp) out.push_back(151644);
+        for (unsigned char c : text) out.push_back(int32_t(c));
+        return out;
+    };
+    srv.detokenize_fn = [](const std::vector<int32_t>& ids) -> std::string {
+        std::string out;
+        for (int32_t id : ids) if (id >= 32 && id < 127) out.push_back(char(id));
+        return out;
+    };
+    srv.handler = [](const halo::GenRequest&, std::function<void(const std::string&, const std::string&)> cb) {
+        halo::GenStats st;
+        st.prompt_n = 8; st.pred_n = 2; st.finish_reason = "stop";
+        st.content = "Hello Ollama!";
+        if (cb) { cb("Hello ", ""); cb("Ollama!", ""); }
+        return st;
+    };
+
+    std::thread th([&]() {
+        for (int i = 0; i < 9; ++i) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            srv.handle_client(cfd);
+        }
+    });
+
+    auto http_call = [port](const std::string& raw_req) -> std::string {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        assert(::send(c, raw_req.data(), raw_req.size(), 0) == ssize_t(raw_req.size()));
+        std::string resp;
+        char buf[4096];
+        ssize_t n;
+        while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) resp.append(buf, size_t(n));
+        ::close(c);
+        return resp;
+    };
+
+    // GET /v1/models/qwen4-test (200) and /v1/models/nope (404)
+    auto r1 = http_call("GET /v1/models/qwen4-test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r1.find("200 OK") != std::string::npos && r1.find("\"id\":\"qwen4-test\"") != std::string::npos);
+    auto r2 = http_call("GET /v1/models/does-not-exist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r2.find("404 Not Found") != std::string::npos);
+
+    // POST /v1/tokenize & /v1/detokenize
+    std::string b_tok = "{\"prompt\":\"Hi!\",\"add_special\":true}";
+    auto r3 = http_call("POST /v1/tokenize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b_tok.size()) + "\r\n\r\n" + b_tok);
+    assert(r3.find("200 OK") != std::string::npos && r3.find("\"exact\":true") != std::string::npos && r3.find("\"count\":4") != std::string::npos);
+    std::string b_dtok = "{\"tokens\":[72,105,33]}";
+    auto r4 = http_call("POST /v1/detokenize HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b_dtok.size()) + "\r\n\r\n" + b_dtok);
+    assert(r4.find("200 OK") != std::string::npos && r4.find("\"text\":\"Hi!\"") != std::string::npos);
+
+    // Ollama GET /api/version, /api/tags, POST /api/show
+    auto r5 = http_call("GET /api/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r5.find("200 OK") != std::string::npos && r5.find("\"version\"") != std::string::npos);
+    auto r6 = http_call("GET /api/tags HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r6.find("200 OK") != std::string::npos && r6.find("qwen4-test") != std::string::npos);
+    std::string b_show = "{\"model\":\"qwen4-test\"}";
+    auto r7 = http_call("POST /api/show HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b_show.size()) + "\r\n\r\n" + b_show);
+    assert(r7.find("200 OK") != std::string::npos && r7.find("\"details\"") != std::string::npos);
+
+    // Ollama POST /api/chat (streaming NDJSON) and POST /api/generate (non-streaming JSON)
+    std::string b_oc = "{\"model\":\"qwen4-test\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    auto r8 = http_call("POST /api/chat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b_oc.size()) + "\r\n\r\n" + b_oc);
+    assert(r8.find("application/x-ndjson") != std::string::npos && r8.find("Hello ") != std::string::npos && r8.find("\"done\":true") != std::string::npos);
+
+    std::string b_og = "{\"model\":\"qwen4-test\",\"stream\":false,\"prompt\":\"hi\"}";
+    auto r9 = http_call("POST /api/generate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b_og.size()) + "\r\n\r\n" + b_og);
+    assert(r9.find("200 OK") != std::string::npos && r9.find("\"response\":\"Hello Ollama!\"") != std::string::npos && r9.find("\"done\":true") != std::string::npos);
+
+    th.join();
+    ::close(lfd);
+    fprintf(stderr, "[PASS] test_ollama_compat_tokenize_and_model_lookup (/v1/models/{id} + /v1/tokenize + /v1/detokenize + Ollama API)\n");
+}
+
+static void test_stateful_responses_background_and_cancel() {
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 16) == 0);
+
+    std::atomic<size_t> seen_msgs_turn2{0};
+    halo::OpenAIServer srv;
+    srv.model_name = "qwen4-test";
+    srv.handler = [&](const halo::GenRequest& req, std::function<void(const std::string&, const std::string&)>) {
+        halo::GenStats st;
+        st.prompt_n = 5; st.pred_n = 3; st.finish_reason = "stop";
+        if (req.priority <= 0 && !req.messages.empty() && req.messages.back().content == "bg-slow") {
+            for (int k = 0; k < 40; ++k) {
+                if (req.is_cancelled && req.is_cancelled()) { st.cancelled = true; st.finish_reason = "cancelled"; return st; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        if (req.messages.size() >= 3) seen_msgs_turn2.store(req.messages.size());
+        st.content = "Reply#" + std::to_string(req.messages.size());
+        return st;
+    };
+
+    std::thread th([&]() {
+        for (int i = 0; i < 7; ++i) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            srv.handle_client(cfd);
+        }
+    });
+
+    auto http_call = [port](const std::string& raw_req) -> std::string {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        assert(::send(c, raw_req.data(), raw_req.size(), 0) == ssize_t(raw_req.size()));
+        std::string resp;
+        char buf[4096];
+        ssize_t n;
+        while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) resp.append(buf, size_t(n));
+        ::close(c);
+        return resp;
+    };
+    auto extract_body = [](const std::string& r) {
+        size_t s = r.find("\r\n\r\n");
+        return (s == std::string::npos) ? r : r.substr(s + 4);
+    };
+
+    // 1. Create response #1 (store=true by default)
+    std::string b1 = "{\"model\":\"qwen4-test\",\"input\":\"Hello turn 1\"}";
+    auto r1 = http_call("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b1.size()) + "\r\n\r\n" + b1);
+    assert(r1.find("200 OK") != std::string::npos);
+    halo::JsonParser jp1{extract_body(r1), 0};
+    halo::JsonVal j1 = jp1.parse();
+    std::string id1 = j1.at("id").str;
+    assert(id1.rfind("resp-", 0) == 0 && j1.at("status").str == "completed");
+
+    // 2. GET /v1/responses/{id1}
+    auto r2 = http_call("GET /v1/responses/" + id1 + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r2.find("200 OK") != std::string::npos && r2.find(id1) != std::string::npos);
+
+    // 3. Chain turn 2 via previous_response_id -> handler must receive [user1, assistant1, user2] (3 messages!)
+    std::string b3 = "{\"model\":\"qwen4-test\",\"previous_response_id\":\"" + id1 + "\",\"input\":\"Follow-up turn 2\"}";
+    auto r3 = http_call("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b3.size()) + "\r\n\r\n" + b3);
+    assert(r3.find("200 OK") != std::string::npos);
+    assert(seen_msgs_turn2.load() == 3);
+
+    // 4. Async background response + cancel
+    std::string b4 = "{\"model\":\"qwen4-test\",\"background\":true,\"input\":\"bg-slow\"}";
+    auto r4 = http_call("POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                        std::to_string(b4.size()) + "\r\n\r\n" + b4);
+    assert(r4.find("200 OK") != std::string::npos);
+    halo::JsonParser jp4{extract_body(r4), 0};
+    halo::JsonVal j4 = jp4.parse();
+    std::string bg_id = j4.at("id").str;
+    assert(j4.at("status").str == "in_progress");
+
+    auto r5 = http_call("POST /v1/responses/" + bg_id + "/cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    assert(r5.find("200 OK") != std::string::npos && r5.find("\"status\":\"cancelled\"") != std::string::npos);
+
+    // 5. DELETE /v1/responses/{id1} -> subsequent GET returns 404
+    auto r6 = http_call("DELETE /v1/responses/" + id1 + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r6.find("200 OK") != std::string::npos && r6.find("\"deleted\":true") != std::string::npos);
+    auto r7 = http_call("GET /v1/responses/" + id1 + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(r7.find("404 Not Found") != std::string::npos);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60)); // let cancelled bg thread exit cleanly
+    th.join();
+    ::close(lfd);
+    fprintf(stderr, "[PASS] test_stateful_responses_background_and_cancel (previous_response_id + GET/DELETE + background/cancel)\n");
+}
+
+static void test_regex_nfa_and_tool_choice_grammar_constraints() {
+    // 1. RegexNfa date pattern YYYY-MM-DD
+    auto st_date = halo::JsonSchemaState::from_regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+    assert(st_date.active());
+    assert(st_date.can_accept("2026"));
+    assert(!st_date.can_accept("abcd"));
+    assert(st_date.advance("2026-12-"));
+    assert(!st_date.can_stop());
+    assert(st_date.can_accept("18"));
+    assert(!st_date.can_accept("189"));
+    assert(st_date.advance("18"));
+    assert(st_date.can_stop());
+
+    // 2. RegexNfa alternation
+    auto st_yn = halo::JsonSchemaState::from_regex("^(yes|no)$");
+    assert(st_yn.can_accept("ye") && st_yn.can_accept("no") && !st_yn.can_accept("maybe"));
+    assert(st_yn.advance("yes") && st_yn.can_stop());
+
+    // 3. Grammar-enforced tool_choice: "function"
+    std::string tools_json = R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])";
+    halo::JsonParser jp{tools_json, 0};
+    halo::JsonVal tools_arr = jp.parse();
+    auto st_tc = halo::JsonSchemaState::for_tool_choice(tools_arr.arr, "function", "get_weather");
+    assert(st_tc.active() && st_tc.allow_tool_tokens());
+    assert(!st_tc.can_accept("Sure, let me check!"));
+    assert(st_tc.can_accept("<tool_call>\n<function=get_weather>\n"));
+    assert(!st_tc.can_accept("<tool_call>\n<function=other_tool>\n"));
+    assert(st_tc.advance("<tool_call>\n<function=get_weather>\n<parameter=city>\nSeattle\n</parameter>\n</function>\n</tool_call>"));
+    assert(st_tc.can_stop());
+
+    fprintf(stderr, "[PASS] test_regex_nfa_and_tool_choice_grammar_constraints (Thompson NFA regex + forced tool_choice grammar)\n");
+}
+
+static void test_priority_queue_backpressure_and_realtime_ws() {
+    // 1. Bounded PriorityRequestQueue ordering + FIFO ties + backpressure rejection
+    halo::PriorityRequestQueue<std::string> pq;
+    pq.max_size = 3;
+    assert(pq.try_push(0, "low1"));
+    assert(pq.try_push(2, "high1"));
+    assert(pq.try_push(2, "high2"));
+    assert(!pq.try_push(1, "rejected_overflow")); // backpressure!
+    std::string out;
+    assert(pq.pop_highest(out) && out == "high1");
+    assert(pq.pop_highest(out) && out == "high2");
+    assert(pq.pop_highest(out) && out == "low1");
+    assert(!pq.pop_highest(out));
+
+    // 2. RFC 6455 Sec-WebSocket-Accept exact spec vector (RFC 6455 Section 4.2.2)
+    assert(halo::ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // 3. PCM16 <-> WAV round-trip
+    std::string pcm(320, '\x11');
+    std::string wav = halo::pcm16_to_wav(pcm, 16000);
+    int sr_out = 0;
+    std::string pcm_back = halo::wav_extract_pcm16(wav, sr_out);
+    assert(sr_out == 16000 && pcm_back == pcm);
+
+    // 4. Live loopback WebSocket /v1/realtime handshake + audio commit + response stream + overload 503 check
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    int port = ntohs(addr.sin_port);
+    assert(::listen(lfd, 8) == 0);
+
+    halo::OpenAIServer srv;
+    srv.model_name = "qwen4-test";
+    srv.handler = [](const halo::GenRequest&, std::function<void(const std::string&, const std::string&)>) {
+        halo::GenStats ov{};
+        ov.cancelled = true;
+        ov.overloaded = true;
+        ov.finish_reason = "overloaded";
+        return ov;
+    };
+    srv.realtime_ws_handler = [](int cfd, const std::string& q, const std::map<std::string, std::string>& hdrs) {
+        halo::RealtimeCallbacks cb;
+        cb.default_model = "qwen4-test";
+        cb.transcribe_wav = [](const std::string& w, const std::string&) -> std::string {
+            return w.size() > 44 ? "hello helios" : "";
+        };
+        cb.stream_chat = [](const std::string&, const std::vector<halo::ChatMessage>& msgs,
+                            std::function<void(const std::string&)> on_delta) -> std::string {
+            std::string reply = "Heard: " + (msgs.empty() ? "" : msgs.back().content) + ".";
+            if (on_delta) on_delta(reply);
+            return reply;
+        };
+        cb.synthesize_wav = [](const std::string&, const std::string&) -> std::string {
+            return halo::pcm16_to_wav(std::string(64, '\x22'), 24000);
+        };
+        return halo::run_realtime_ws_session(cfd, q, hdrs, cb);
+    };
+
+    std::thread th([&]() {
+        for (int i = 0; i < 2; ++i) {
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) break;
+            srv.handle_client(cfd);
+        }
+    });
+
+    // (a) Verify 503 + Retry-After on overloaded handler
+    {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        std::string body = "{\"model\":\"qwen4-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                          std::to_string(body.size()) + "\r\n\r\n" + body;
+        assert(::send(c, req.data(), req.size(), 0) == ssize_t(req.size()));
+        std::string resp; char buf[1024]; ssize_t n;
+        while ((n = ::recv(c, buf, sizeof(buf), 0)) > 0) resp.append(buf, size_t(n));
+        ::close(c);
+        assert(resp.find("503 Service Unavailable") != std::string::npos);
+        assert(resp.find("Retry-After: 2") != std::string::npos);
+    }
+
+    // (b) Full RFC 6455 WebSocket client session to /v1/realtime
+    {
+        int c = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(uint16_t(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        assert(::connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        std::string hs =
+            "GET /v1/realtime?model=qwen4-test HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        assert(::send(c, hs.data(), hs.size(), 0) == ssize_t(hs.size()));
+
+        // Read HTTP 101 response headers
+        std::string hresp;
+        char ch;
+        while (hresp.find("\r\n\r\n") == std::string::npos && ::recv(c, &ch, 1, 0) == 1) hresp.push_back(ch);
+        assert(hresp.find("101 Switching Protocols") != std::string::npos);
+        assert(hresp.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+
+        auto send_masked = [&](uint8_t op, const std::string& pl) {
+            uint8_t mask[4] = {0x12, 0x34, 0x56, 0x78};
+            std::string fr;
+            fr.push_back(char(0x80u | op));
+            if (pl.size() < 126) {
+                fr.push_back(char(0x80u | pl.size()));
+            } else {
+                fr.push_back(char(0x80u | 126));
+                fr.push_back(char((pl.size() >> 8) & 0xFF));
+                fr.push_back(char(pl.size() & 0xFF));
+            }
+            fr.append(reinterpret_cast<const char*>(mask), 4);
+            for (size_t i = 0; i < pl.size(); ++i) fr.push_back(char(uint8_t(pl[i]) ^ mask[i & 3u]));
+            assert(halo::OpenAIServer::send_all(c, fr.data(), fr.size()));
+        };
+
+        uint8_t rop = 0;
+        std::string rpl;
+        // 1. Expect session.created
+        assert(halo::ws_read_message(c, rop, rpl) && rop == 0x1u && rpl.find("session.created") != std::string::npos);
+
+        // 2. Append audio + commit + response.create
+        std::string b64_pcm = halo::ws_base64_encode(reinterpret_cast<const uint8_t*>(pcm.data()), pcm.size());
+        send_masked(0x1u, "{\"type\":\"input_audio_buffer.append\",\"audio\":\"" + b64_pcm + "\"}");
+        send_masked(0x1u, "{\"type\":\"input_audio_buffer.commit\"}");
+        send_masked(0x1u, "{\"type\":\"response.create\"}");
+
+        bool got_asr = false, got_text = false, got_audio = false, got_done = false;
+        for (int k = 0; k < 16 && !got_done; ++k) {
+            assert(halo::ws_read_message(c, rop, rpl) && rop == 0x1u);
+            if (rpl.find("input_audio_transcription.completed") != std::string::npos && rpl.find("hello helios") != std::string::npos) got_asr = true;
+            if (rpl.find("response.audio_transcript.delta") != std::string::npos && rpl.find("Heard: hello helios.") != std::string::npos) got_text = true;
+            if (rpl.find("response.audio.delta") != std::string::npos && rpl.find("\"sample_rate\":24000") != std::string::npos) got_audio = true;
+            if (rpl.find("response.done") != std::string::npos) got_done = true;
+        }
+        assert(got_asr && got_text && got_audio && got_done);
+
+        // 3. Ping -> Pong & Close
+        send_masked(0x9u, "ping!");
+        assert(halo::ws_read_message(c, rop, rpl) && rop == 0xAu && rpl == "ping!");
+        send_masked(0x8u, "");
+        assert(halo::ws_read_message(c, rop, rpl) && rop == 0x8u);
+        ::close(c);
+    }
+
+    th.join();
+    ::close(lfd);
+    fprintf(stderr, "[PASS] test_priority_queue_backpressure_and_realtime_ws (PriorityRequestQueue + 503 + RFC6455 /v1/realtime)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -3306,6 +3840,12 @@ int main(int argc, char** argv) {
     test_anthropic_messages_api_and_sse();
     test_http_hardening_and_keep_alive();
     test_rate_limits_model_allowlists_and_audit_rotation();
-    fprintf(stderr, "ALL 39 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC UNIT TESTS PASSED!\n");
+    test_virtual_routes_fallbacks_and_multinode_proxy();
+    test_latency_histograms_and_metrics_summary();
+    test_ollama_compat_tokenize_and_model_lookup();
+    test_stateful_responses_background_and_cancel();
+    test_regex_nfa_and_tool_choice_grammar_constraints();
+    test_priority_queue_backpressure_and_realtime_ws();
+    fprintf(stderr, "ALL 45 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME UNIT TESTS PASSED!\n");
     return 0;
 }
