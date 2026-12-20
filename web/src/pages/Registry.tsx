@@ -972,7 +972,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       </div>
 
                       <div className="space-y-1.5">
-                        <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                        <div className="text-[12px] font-medium" style={{ color: 'var(--ink-muted)' }}>
                           Target chain (tried in order)
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -1139,7 +1139,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                             />
                             <span className="font-mono truncate">{node.url}</span>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0 font-mono text-[11.5px]">
+                          <div className="flex items-center gap-2 shrink-0 font-mono text-[12px]">
                             {node.latency_ms >= 0 && (
                               <span style={{ color: 'var(--ink-muted)' }}>{node.latency_ms.toFixed(0)}ms</span>
                             )}
@@ -1391,7 +1391,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       <span className="font-mono font-medium truncate">
                         {j.repo_id}/{j.filename}
                       </span>
-                      <div className="flex items-center gap-2 font-mono text-[11.5px]">
+                      <div className="flex items-center gap-2 font-mono text-[12px]">
                         <span style={{ color: 'var(--ink-secondary)' }}>
                           {(j.bytes_downloaded / 1073741824).toFixed(2)}
                           {j.total_bytes > 0 ? ` / ${(j.total_bytes / 1073741824).toFixed(2)} GiB` : ' GiB'}
@@ -1421,7 +1421,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                         {j.status === 'downloading' && (
                           <button
                             onClick={() => void heliosApi.cancelPull(j.id).then(loadPulls)}
-                            className="h-btn h-btn-danger px-2 py-0.5 text-[11.5px]"
+                            className="h-btn h-btn-danger px-2 py-0.5 text-[12px]"
                           >
                             Cancel
                           </button>
@@ -1438,7 +1438,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       />
                     </div>
                     {j.error && (
-                      <div className="text-[11.5px] font-mono" style={{ color: 'var(--status-err-text)' }}>
+                      <div className="text-[12px] font-mono" style={{ color: 'var(--status-err-text)' }}>
                         {j.error}
                       </div>
                     )}

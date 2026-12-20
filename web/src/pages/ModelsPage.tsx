@@ -138,9 +138,12 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   const osOtherGb = Math.max(0, usedRam - gpuSumGb);
 
   const activeGpuCount = models.filter((m) => m.runner !== 'npu' && m.state === 'ready').length;
-  const loadedNpuCount = models.filter(
-    (m) => m.runner === 'npu' && (m.id.includes('mirage') || (npuStates[m.id]?.loaded ?? false))
-  ).length;
+  const loadedNpuCount = models.filter((m) => {
+    if (m.runner !== 'npu') return false;
+    if (m.id.includes('mirage')) return true;
+    const st = npuStates[m.id];
+    return st ? st.loaded : m.state === 'ready';
+  }).length;
 
   return (
     <div className="mx-auto max-w-[1200px] px-4 sm:px-6 py-7 space-y-7">
@@ -242,20 +245,22 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12px] font-mono tabular-nums">
           {gpuSegments.map((seg) => (
-            <span key={seg.id} className="inline-flex items-center gap-1.5">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--accent)' }} />
-              <span>{seg.label}</span>
-              <span style={{ color: 'var(--ink-muted)' }}>{seg.gb.toFixed(1)} GiB</span>
+            <span key={seg.id} className="inline-flex items-center gap-1.5 min-w-0">
+              <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: 'var(--accent)' }} />
+              <span className="truncate">{seg.label}</span>
+              <span className="whitespace-nowrap shrink-0" style={{ color: 'var(--ink-muted)' }}>
+                {seg.gb.toFixed(1)} GiB
+              </span>
             </span>
           ))}
-          <span className="inline-flex items-center gap-1.5" style={{ color: 'var(--ink-secondary)' }}>
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap" style={{ color: 'var(--ink-secondary)' }}>
             <span
-              className="h-2 w-2 rounded-full"
+              className="h-2 w-2 rounded-full shrink-0"
               style={{ backgroundColor: 'var(--ink-muted)', opacity: 0.6 }}
             />
-            OS, NPU & cache {osOtherGb.toFixed(1)} GiB
+            OS, NPU &amp; cache {osOtherGb.toFixed(1)} GiB
           </span>
         </div>
       </section>
@@ -332,7 +337,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                   className="px-4 py-3.5 transition-colors hover:bg-[var(--bg-hover)] space-y-2.5"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 md:gap-4">
                     {/* Model identity + single clean spec line */}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2.5">
@@ -353,7 +358,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                           {m.display_name || m.id}
                         </span>
                         {m.pinned && (
-                          <span className="text-[12px] font-mono" style={{ color: 'var(--accent-text)' }}>
+                          <span className="text-[12px] font-mono shrink-0" style={{ color: 'var(--accent-text)' }}>
                             Pinned
                           </span>
                         )}
@@ -379,8 +384,8 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                         )}
                         {m.aliases.length > 0 && (
                           <>
-                            <span>·</span>
-                            <span className="truncate max-w-[260px]" title={m.aliases.join(', ')}>
+                            <span className="hidden sm:inline">·</span>
+                            <span className="hidden sm:inline truncate max-w-[260px]" title={m.aliases.join(', ')}>
                               aliases: {m.aliases.slice(0, 3).join(', ')}
                               {m.aliases.length > 3 ? ` +${m.aliases.length - 3}` : ''}
                             </span>
@@ -389,22 +394,22 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                       </div>
                     </div>
 
-                    {/* Right-aligned quiet metrics + single primary action */}
-                    <div className="flex items-center gap-5 shrink-0">
-                      <div className="hidden md:flex items-center gap-5 font-mono text-[12.5px] tabular-nums">
-                        <div className="text-right min-w-[74px]">
-                          <div className="font-medium">
+                    {/* Metrics + primary action (stacked cleanly on mobile so RAM & speed stay visible) */}
+                    <div className="flex items-center justify-between md:justify-end gap-3 md:gap-5 pl-4.5 md:pl-0 shrink-0">
+                      <div className="flex items-center gap-4 md:gap-5 font-mono text-[12px] md:text-[12.5px] tabular-nums">
+                        <div className="text-left md:text-right md:min-w-[74px]">
+                          <div className="font-medium whitespace-nowrap">
                             {isReady && m.rss_gb > 0.05
                               ? `${m.rss_gb.toFixed(1)} GiB`
                               : `~${m.estimated_ram_gb.toFixed(0)} GiB`}
                           </div>
-                          <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                          <div className="text-[12px] whitespace-nowrap" style={{ color: 'var(--ink-muted)' }}>
                             {isReady ? 'resident' : 'est. RAM'}
                           </div>
                         </div>
-                        <div className="text-right min-w-[84px]">
+                        <div className="text-left md:text-right md:min-w-[84px]">
                           <div
-                            className="font-medium"
+                            className="font-medium whitespace-nowrap"
                             style={{
                               color:
                                 m.decode_tps && m.decode_tps > 0
@@ -426,7 +431,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                                     ? 'Error'
                                     : 'Standby'}
                           </div>
-                          <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                          <div className="text-[12px] whitespace-nowrap" style={{ color: 'var(--ink-muted)' }}>
                             {m.total_requests > 0 ? `${m.total_requests} req` : m.ttl_seconds > 0 ? `${m.ttl_seconds}s TTL` : 'sticky'}
                           </div>
                         </div>

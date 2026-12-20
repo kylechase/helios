@@ -657,12 +657,12 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                     <div className="min-w-0">
                       <div className="truncate text-[13px] font-medium">{s.title}</div>
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="truncate font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="truncate font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                           {s.model}
                         </span>
                         {s.openuiMode && (
                           <span
-                            className="shrink-0 rounded px-1 py-0.5 font-mono text-[9.5px] font-medium"
+                            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[12px] font-medium"
                             style={{
                               backgroundColor: 'var(--accent-soft)',
                               color: 'var(--accent-text)',
@@ -868,18 +868,18 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         ) : (
           <>
         {/* Messages */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-          <div className={`mx-auto ${wideLayout ? 'max-w-[920px]' : 'max-w-[720px]'} space-y-5 transition-[max-width] duration-200`}>
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 flex flex-col">
+          <div className={`mx-auto w-full ${wideLayout ? 'max-w-[920px]' : 'max-w-[720px]'} ${messages.length === 0 ? 'my-auto' : ''} space-y-5 transition-[max-width] duration-200`}>
             {messages.length === 0 && (
-              <div className="py-12 space-y-5">
+              <div className="py-6 sm:py-8 space-y-5">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[18px] font-semibold tracking-tight">
                       {activeModelObj?.display_name || selectedModel || 'Start a conversation'}
                     </h2>
                     {openuiMode && (
                       <span
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-medium border"
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[12px] font-medium border shrink-0"
                         style={{
                           backgroundColor: 'var(--accent-soft)',
                           borderColor: 'var(--accent-border)',
@@ -1215,8 +1215,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 style={{ color: 'var(--ink)' }}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
                   <button
                     onClick={() => fileInputRef.current?.click()}
                     aria-label="Attach image"
@@ -1226,7 +1226,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                     <ImagePlus className="h-4 w-4" />
                   </button>
 
-                  <label className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[12px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)', color: 'var(--ink-secondary)' }}>
+                  <label className="inline-flex items-center gap-1 rounded-md border px-1.5 sm:px-2 py-1 text-[12px] shrink-0" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)', color: 'var(--ink-secondary)' }}>
                     <Brain className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--ink-muted)' }} />
                     <select
                       value={effort}
@@ -1253,7 +1253,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                         ? 'OpenUI generative UI active — click to switch back to Markdown'
                         : 'Enable OpenUI generative UI (interactive cards, charts, tables & forms)'
                     }
-                    className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
+                    className="h-btn h-btn-ghost px-1.5 sm:px-2 py-1 text-[12px] shrink-0"
                     style={
                       openuiMode
                         ? {
@@ -1269,14 +1269,14 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 </div>
 
                 {streaming ? (
-                  <button onClick={stopStreaming} className="h-btn h-btn-danger px-3 py-1.5 shrink-0">
+                  <button onClick={stopStreaming} className="h-btn h-btn-danger px-2.5 sm:px-3 py-1.5 shrink-0">
                     <Square className="h-3.5 w-3.5 fill-current" /> Stop
                   </button>
                 ) : (
                   <button
                     onClick={sendMessage}
                     disabled={!input.trim() && attachments.length === 0}
-                    className="h-btn h-btn-primary px-3.5 py-1.5 shrink-0"
+                    className="h-btn h-btn-primary px-3 sm:px-3.5 py-1.5 shrink-0"
                   >
                     <Send className="h-3.5 w-3.5" /> Send
                   </button>
@@ -1331,7 +1331,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                   type="button"
                   onClick={toggleOpenUIMode}
                   aria-pressed={openuiMode}
-                  className="h-btn px-2 py-1 text-[11.5px]"
+                  className="h-btn px-2 py-1 text-[12px]"
                   style={
                     openuiMode
                       ? {
@@ -1349,7 +1349,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                   {openuiMode ? 'On' : 'Off'}
                 </button>
               </div>
-              <p className="text-[11.5px] leading-snug" style={{ color: 'var(--ink-secondary)' }}>
+              <p className="text-[12px] leading-snug" style={{ color: 'var(--ink-secondary)' }}>
                 {openuiMode
                   ? 'Injects the openuiChatLibrary prompt so the model streams interactive cards, charts, tables, and forms. JSON response_format is bypassed while active.'
                   : 'Switch on to let the model respond with live interactive OpenUI components instead of plain Markdown.'}

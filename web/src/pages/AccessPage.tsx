@@ -502,7 +502,9 @@ export const AccessPage: React.FC<AccessPageProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {visibleSubTabs.length > 1 && (
             <div
-              className="inline-flex items-center gap-1 rounded-md border p-1"
+              role="tablist"
+              aria-label="Access and logging sections"
+              className="flex max-w-full overflow-x-auto flex-nowrap items-center gap-1 rounded-md border p-1"
               style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
             >
               {visibleSubTabs.map((t) => {
@@ -512,8 +514,10 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   <button
                     key={t.id}
                     type="button"
+                    role="tab"
+                    aria-selected={active}
                     onClick={() => setSubTab(t.id)}
-                    className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
                     style={{
                       backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
                       color: active ? 'var(--accent-text)' : 'var(--ink-secondary)',
@@ -560,34 +564,39 @@ export const AccessPage: React.FC<AccessPageProps> = ({
       {/* ================================================================== */}
       {subTab === 'review' && (
         <div className="space-y-4">
-          {/* KPI Summary Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            {[
-              { label: 'Requests', value: fmtNum(summary?.total_requests ?? 0) },
-              { label: 'Prompt Tokens', value: fmtNum(summary?.prompt_tokens ?? 0) },
-              { label: 'Completion Tokens', value: fmtNum(summary?.completion_tokens ?? 0) },
-              { label: 'Total Tokens', value: fmtNum(summary?.total_tokens ?? 0), accent: true },
-              { label: 'Avg Decode', value: summary?.avg_tg_tps ? `${summary.avg_tg_tps.toFixed(1)} tok/s` : '—' },
-              {
-                label: 'Flagged / Errors',
-                value: `${summary?.flagged_count ?? 0} / ${summary?.error_count ?? 0}`,
-                warn: (summary?.flagged_count ?? 0) > 0 || (summary?.error_count ?? 0) > 0,
-              },
-            ].map((k) => (
-              <div key={k.label} className="h-panel px-3.5 py-2.5">
-                <div className="text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
-                  {k.label}
+          {/* Unified Hairline Telemetry Summary Strip */}
+          <div className="h-panel overflow-hidden">
+            <div
+              className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              {[
+                { label: 'Requests', value: fmtNum(summary?.total_requests ?? 0) },
+                { label: 'Prompt Tokens', value: fmtNum(summary?.prompt_tokens ?? 0) },
+                { label: 'Completion', value: fmtNum(summary?.completion_tokens ?? 0) },
+                { label: 'Total Tokens', value: fmtNum(summary?.total_tokens ?? 0), accent: true },
+                { label: 'Avg Decode', value: summary?.avg_tg_tps ? `${summary.avg_tg_tps.toFixed(1)} tok/s` : '—' },
+                {
+                  label: 'Flagged / Errors',
+                  value: `${summary?.flagged_count ?? 0} / ${summary?.error_count ?? 0}`,
+                  warn: (summary?.flagged_count ?? 0) > 0 || (summary?.error_count ?? 0) > 0,
+                },
+              ].map((k) => (
+                <div key={k.label} className="px-3.5 py-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                    {k.label}
+                  </div>
+                  <div
+                    className="mt-0.5 font-mono text-[16px] font-semibold tabular-nums"
+                    style={{
+                      color: k.warn ? 'var(--status-err-text)' : k.accent ? 'var(--accent-text)' : 'var(--ink)',
+                    }}
+                  >
+                    {k.value}
+                  </div>
                 </div>
-                <div
-                  className="mt-0.5 font-mono text-[17px] font-semibold tabular-nums"
-                  style={{
-                    color: k.warn ? 'var(--status-err-text)' : k.accent ? 'var(--accent-text)' : 'var(--ink)',
-                  }}
-                >
-                  {k.value}
-                </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
 
           {/* Filter & Action Bar */}
@@ -727,7 +736,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                     <button
                       disabled={pageOffset === 0}
                       onClick={() => setPageOffset(Math.max(0, pageOffset - PAGE_LIMIT))}
-                      className="h-btn h-btn-ghost px-1.5 py-0.5 text-[11.5px]"
+                      className="h-btn h-btn-ghost px-1.5 py-0.5 text-[12px]"
                     >
                       Prev
                     </button>
@@ -737,7 +746,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                     <button
                       disabled={pageOffset + PAGE_LIMIT >= auditData.total}
                       onClick={() => setPageOffset(pageOffset + PAGE_LIMIT)}
-                      className="h-btn h-btn-ghost px-1.5 py-0.5 text-[11.5px]"
+                      className="h-btn h-btn-ghost px-1.5 py-0.5 text-[12px]"
                     >
                       Next
                     </button>
@@ -772,7 +781,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                         borderColor: 'var(--border-subtle)',
                       }}
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11.5px] font-mono">
+                      <div className="flex items-center justify-between gap-2 text-[12px] font-mono">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span
                             className="rounded px-1.5 py-0.5 font-semibold"
@@ -783,7 +792,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           >
                             {entry.status}
                           </span>
-                          <span className="truncate font-semibold" style={{ color: 'var(--ink)' }}>
+                          <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
                             {entry.username}
                           </span>
                           {entry.token_name && (
@@ -802,23 +811,26 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       </div>
 
                       {entry.response_preview && (
-                        <div className="mt-0.5 truncate text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
-                          → {entry.response_preview}
+                        <div
+                          className="mt-1 pl-2 border-l-2 truncate text-[12px]"
+                          style={{ color: 'var(--ink-secondary)', borderColor: 'var(--border-strong)' }}
+                        >
+                          {entry.response_preview}
                         </div>
                       )}
 
-                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono">
+                      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[12px] font-mono">
                         <div className="flex items-center gap-2 min-w-0" style={{ color: 'var(--ink-muted)' }}>
                           <span className="truncate max-w-[160px]" style={{ color: 'var(--accent-text)' }}>
                             {entry.model || entry.endpoint}
                           </span>
                           <span className="tabular-nums">
-                            {entry.prompt_tokens}→{entry.completion_tokens} tok
+                            {entry.prompt_tokens} in / {entry.completion_tokens} out
                           </span>
                           {entry.tg_tps > 0 && <span className="tabular-nums">{entry.tg_tps.toFixed(1)} t/s</span>}
                         </div>
                         <span
-                          className="rounded border px-1.5 py-0.5 capitalize text-[10.5px]"
+                          className="rounded border px-1.5 py-0.5 capitalize text-[12px]"
                           style={reviewBadgeStyle(entry.review_status)}
                         >
                           {entry.review_status}
@@ -856,7 +868,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-[13px] font-semibold">#{selectedDetail.id}</span>
                         <span
-                          className="rounded px-1.5 py-0.5 font-mono text-[11.5px] font-semibold"
+                          className="rounded px-1.5 py-0.5 font-mono text-[12px] font-semibold"
                           style={{
                             backgroundColor: selectedDetail.status >= 400 ? 'var(--status-err-soft)' : 'var(--status-ok-soft)',
                             color: selectedDetail.status >= 400 ? 'var(--status-err-text)' : 'var(--status-ok-text)',
@@ -867,7 +879,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                         <span className="font-mono text-[12.5px]" style={{ color: 'var(--accent-text)' }}>
                           {selectedDetail.model || '(no model)'}
                         </span>
-                        <span className="font-mono text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
+                        <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                           {selectedDetail.endpoint}
                         </span>
                       </div>
@@ -907,7 +919,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       },
                     ].map((m) => (
                       <div key={m.k} className="h-elevated px-2.5 py-1.5">
-                        <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>
+                        <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                           {m.k}
                         </div>
                         <div className="font-semibold tabular-nums">{m.v}</div>
@@ -996,7 +1008,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             JSON.stringify(selectedDetail.request_messages, null, 2)
                           )
                         }
-                        className="h-btn h-btn-ghost px-2 py-1 text-[11.5px]"
+                        className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
                       >
                         {copiedField === 'req' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         {copiedField === 'req' ? 'Copied' : 'Copy'}
@@ -1010,7 +1022,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       ) : (
                         selectedDetail.request_messages.map((m, i) => (
                           <div key={i} className="h-elevated p-2.5 space-y-1">
-                            <div className="font-mono text-[11px] uppercase font-semibold" style={{ color: 'var(--accent-text)' }}>
+                            <div className="font-mono text-[12px] uppercase font-semibold" style={{ color: 'var(--accent-text)' }}>
                               {m.role}
                             </div>
                             <pre className="whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed m-0">
@@ -1055,7 +1067,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                       {selectedDetail.response_content && (
                         <button
                           onClick={() => copyText('resp', selectedDetail.response_content)}
-                          className="h-btn h-btn-ghost px-2 py-1 text-[11.5px]"
+                          className="h-btn h-btn-ghost px-2 py-1 text-[12px]"
                         >
                           {copiedField === 'resp' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                           {copiedField === 'resp' ? 'Copied' : 'Copy'}
@@ -1073,11 +1085,11 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   {/* Generation Parameters */}
                   {selectedDetail.request_params && Object.keys(selectedDetail.request_params).length > 0 && (
                     <div className="space-y-1">
-                      <div className="text-[11.5px] font-medium" style={{ color: 'var(--ink-muted)' }}>
+                      <div className="text-[12px] font-medium" style={{ color: 'var(--ink-muted)' }}>
                         Request Parameters
                       </div>
                       <pre
-                        className="rounded-md border p-2.5 font-mono text-[11.5px] overflow-x-auto m-0"
+                        className="rounded-md border p-2.5 font-mono text-[12px] overflow-x-auto m-0"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor: 'var(--border-subtle)',
@@ -1304,7 +1316,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                             @{u.username}
                           </span>
                           <span
-                            className="rounded px-1.5 py-0.5 font-mono text-[11px] uppercase font-medium"
+                            className="rounded px-1.5 py-0.5 font-mono text-[12px] uppercase font-medium"
                             style={
                               u.role === 'admin'
                                 ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
@@ -1315,7 +1327,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           </span>
                           {!u.enabled && (
                             <span
-                              className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+                              className="rounded px-1.5 py-0.5 font-mono text-[12px]"
                               style={{ backgroundColor: 'var(--status-err-soft)', color: 'var(--status-err-text)' }}
                             >
                               Disabled
@@ -1323,23 +1335,23 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           )}
                           {u.has_password && (
                             <span
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[12px]"
                               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
                               title="Web UI login password configured"
                             >
-                              <Lock className="h-2.5 w-2.5" /> Password
+                              <Lock className="h-3 w-3" /> Password
                             </span>
                           )}
                           <span
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[12px]"
                             style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
                             title="Active personal API tokens (managed in user Account)"
                           >
-                            <KeyRound className="h-2.5 w-2.5" /> {activeTokens} active key{activeTokens === 1 ? '' : 's'}
+                            <KeyRound className="h-3 w-3" /> {activeTokens} active key{activeTokens === 1 ? '' : 's'}
                           </span>
                           {(u.quota.rpm_limit > 0 || u.quota.tpm_limit > 0) && (
                             <span
-                              className="rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              className="rounded px-1.5 py-0.5 font-mono text-[12px]"
                               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--accent-text)' }}
                             >
                               {[
@@ -1352,7 +1364,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                           )}
                           {u.allowed_models && u.allowed_models.length > 0 && (
                             <span
-                              className="rounded px-1.5 py-0.5 font-mono text-[10.5px]"
+                              className="rounded px-1.5 py-0.5 font-mono text-[12px]"
                               style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-secondary)' }}
                               title={`Allowed models: ${u.allowed_models.join(', ')}`}
                             >
@@ -1417,7 +1429,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
 
                     {/* Quota Bars (when configured) */}
                     {(u.quota.daily_token_limit > 0 || u.quota.monthly_token_limit > 0 || u.quota.total_token_limit > 0) && (
-                      <div className="px-4 pb-3 flex flex-wrap gap-4 text-[11.5px] font-mono">
+                      <div className="px-4 pb-3 flex flex-wrap gap-4 text-[12px] font-mono">
                         {u.quota.daily_token_limit > 0 && (
                           <div className="min-w-[180px] flex-1 max-w-xs space-y-1">
                             <div className="flex justify-between">
@@ -1635,7 +1647,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   Protects <code>/api/*</code> and the dashboard behind username/password login. Non-admin users only see their own prompt logs and manage their own credentials &amp; API tokens under Account.
                 </p>
                 {!authStatus?.has_admin_with_password && (
-                  <div className="mt-1 flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--accent-text)' }}>
+                  <div className="mt-1 flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--accent-text)' }}>
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                     Create an enabled Admin user with a password first to avoid locking yourself out.
                   </div>
@@ -1740,7 +1752,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
                   type="button"
                   disabled={rotatingLogs}
                   onClick={() => void handleRotateLogs()}
-                  className="h-btn h-btn-secondary px-2.5 py-1 text-[11.5px]"
+                  className="h-btn h-btn-secondary px-2.5 py-1 text-[12px]"
                 >
                   {rotatingLogs ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
                   Rotate now

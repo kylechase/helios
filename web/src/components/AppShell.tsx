@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Layers,
@@ -95,6 +95,13 @@ export const AppShell: React.FC<AppShellProps> = ({
     : 0;
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab);
+  const mainRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
+  }, [activeTab]);
 
   return (
     <div
@@ -424,6 +431,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         </header>
 
         <main
+          ref={mainRef}
           id="main-content"
           className={`flex-1 min-h-0 ${
             activeTab === 'playground' ? 'overflow-hidden flex flex-col' : 'overflow-y-auto'
@@ -447,9 +455,16 @@ export const AppShell: React.FC<AppShellProps> = ({
                 onClick={() => onSelectTab(item.id)}
                 aria-current={active ? 'page' : undefined}
                 aria-label={item.label}
-                className="flex flex-1 flex-col items-center gap-0.5 rounded-md py-1 text-[11px] font-medium transition-colors"
+                className="relative flex flex-1 flex-col items-center gap-0.5 rounded-md py-1 text-[12px] font-medium whitespace-nowrap transition-colors"
                 style={{ color: active ? 'var(--accent-text)' : 'var(--ink-muted)' }}
               >
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 left-1/2 -translate-x-1/2 h-[2px] w-6 rounded-full"
+                    style={{ backgroundColor: 'var(--accent)' }}
+                  />
+                )}
                 <Icon className="h-4 w-4" />
                 <span>{item.shortLabel}</span>
               </button>
