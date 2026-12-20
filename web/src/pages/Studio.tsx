@@ -930,21 +930,31 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
           <div className="lg:col-span-8 h-panel p-4 flex flex-col">
             {gallery.length === 0 ? (
               <div
-                className="flex flex-1 min-h-80 flex-col items-center justify-center gap-3 rounded-md border border-dashed p-6 text-center"
+                className="h-stage-grid flex flex-1 min-h-[340px] flex-col items-center justify-center rounded-md border p-6"
                 style={{
                   borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-canvas)',
                   color: 'var(--ink-muted)',
                 }}
               >
-                <ImageIcon className="h-7 w-7 opacity-50" />
-                <div className="space-y-1">
-                  <div className="text-[13.5px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
-                    Ready to render
+                <div
+                  className="flex aspect-square w-full max-w-[232px] flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed p-5 text-center"
+                  style={{
+                    borderColor: 'var(--border-strong)',
+                    backgroundColor: 'var(--bg-surface)',
+                  }}
+                >
+                  <ImageIcon className="h-6 w-6 opacity-60" style={{ color: 'var(--accent-text)' }} />
+                  <div className="space-y-1">
+                    <div className="text-[13.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                      Ready to render
+                    </div>
+                    <div className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                      {imgSize.replace('x', ' × ')} · 1:1
+                    </div>
                   </div>
-                  <div className="font-mono text-[12px] tabular-nums">
-                    {imgModel || 'flux2-klein-4b'} · {imgSize.replace('x', ' × ')} · {imgSteps} steps
-                  </div>
+                </div>
+                <div className="mt-4 font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
+                  {imgModel || 'flux2-klein-4b'} · {imgSteps} steps · NPU diffusion
                 </div>
               </div>
             ) : (

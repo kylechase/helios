@@ -12,6 +12,7 @@ import sql from 'highlight.js/lib/languages/sql';
 import xml from 'highlight.js/lib/languages/xml';
 import yaml from 'highlight.js/lib/languages/yaml';
 import {
+  BarChart3,
   Brain,
   Check,
   ChevronDown,
@@ -19,6 +20,9 @@ import {
   Code2,
   Columns2,
   Copy,
+  Cpu,
+  Database,
+  FormInput,
   ImagePlus,
   LayoutGrid,
   Loader2,
@@ -29,10 +33,12 @@ import {
   Send,
   SlidersHorizontal,
   Square,
+  Table2,
   Trash2,
   X,
 } from 'lucide-react';
 import { getInferenceAuthHeaders, heliosApi } from '../lib/api';
+import { splitModelDisplayName } from '../lib/modelFormat';
 import {
   type ChatAttachment,
   type ChatMessageItem,
@@ -151,10 +157,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   const [selectedLora, setSelectedLora] = useState('');
   const [arenaMode, setArenaMode] = useState(false);
 
-  // Drawers
-  const [showHistory, setShowHistory] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
-  );
+  // Drawers (auto-collapse history until there are saved messages or multiple sessions)
+  const [showHistory, setShowHistory] = useState(false);
   const [showParams, setShowParams] = useState(false);
   const [streaming, setStreaming] = useState(false);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
@@ -197,6 +201,11 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
         setActiveId(list[0].id);
         setMessages(list[0].messages);
         setSystemPrompt(list[0].systemPrompt || '');
+        if (list.length > 1 || list[0].messages.length > 0) {
+          if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
+            setShowHistory(true);
+          }
+        }
         if (list[0].messages.length > 0 && list[0].openuiMode !== undefined) {
           setOpenuiMode(list[0].openuiMode);
         } else {
@@ -591,12 +600,20 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
   );
 
   const wideLayout = openuiMode || messages.some((m) => m.format === 'openui');
-  const starterPrompts = openuiMode
-    ? OPENUI_STARTER_PROMPTS
+  const activeModelParts = useMemo(
+    () => splitModelDisplayName(activeModelObj?.display_name, selectedModel || 'Start a conversation', { omitCtx: true }),
+    [activeModelObj?.display_name, selectedModel]
+  );
+  const starterCards = openuiMode
+    ? [
+        { label: 'Table', icon: Table2, prompt: OPENUI_STARTER_PROMPTS[0] },
+        { label: 'Dashboard', icon: BarChart3, prompt: OPENUI_STARTER_PROMPTS[1] },
+        { label: 'Form', icon: FormInput, prompt: OPENUI_STARTER_PROMPTS[2] },
+      ]
     : [
-        'Write a lock-free ring buffer in C++20 with unit tests',
-        'Explain Gated DeltaNet vs full attention memory scaling at 262K ctx',
-        'Review a SQL query for index usage and locking bottlenecks',
+        { label: 'Systems', icon: Code2, prompt: 'Write a lock-free ring buffer in C++20 with unit tests' },
+        { label: 'Architecture', icon: Cpu, prompt: 'Explain Gated DeltaNet vs full attention memory scaling at 262K ctx' },
+        { label: 'Database', icon: Database, prompt: 'Review a SQL query for index usage and locking bottlenecks' },
       ];
 
   return (
@@ -729,7 +746,7 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 >
                   {chatModels.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.display_name || m.id}
+                      {splitModelDisplayName(m.display_name, m.id).title}
                     </option>
                   ))}
                   {chatModels.length === 0 && <option value="qwen3.8-flash-next">qwen3.8-flash-next</option>}
@@ -874,8 +891,8 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
               <div className="py-6 sm:py-8 space-y-5">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[18px] font-semibold tracking-tight">
-                      {activeModelObj?.display_name || selectedModel || 'Start a conversation'}
+                    <h2 className="text-[20px] font-semibold tracking-tight">
+                      {activeModelParts.title}
                     </h2>
                     {openuiMode && (
                       <span
@@ -893,7 +910,15 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                   </div>
                   <p className="mt-1 text-[13px] font-mono" style={{ color: 'var(--ink-muted)' }}>
                     {activeModelObj
-                      ? `${activeModelObj.id} · ${Math.round(activeModelObj.context_length / 1024)}K ctx · reasoning ${effort}${openuiMode ? ' · generative UI' : ''}`
+                      ? [
+                          activeModelObj.id,
+                          ...activeModelParts.specs,
+                          `${Math.round(activeModelObj.context_length / 1024)}K ctx`,
+                          `reasoning ${effort}`,
+                          openuiMode ? 'generative UI' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
                       : openuiMode
                         ? 'OpenUI streaming generative UI chat'
                         : 'Local OpenAI-compatible streaming chat'}
@@ -901,14 +926,22 @@ export const Playground: React.FC<PlaygroundProps> = ({ models, initialModel, on
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {starterPrompts.map((prompt) => (
+                  {starterCards.map(({ label, icon: Icon, prompt }) => (
                     <button
                       key={prompt}
                       onClick={() => setInput(prompt)}
-                      className="h-panel p-3 text-left text-[13px] leading-snug transition-colors hover:border-[var(--border-strong)] cursor-pointer"
-                      style={{ color: 'var(--ink-secondary)' }}
+                      className="h-panel p-3.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] cursor-pointer space-y-2"
                     >
-                      {prompt}
+                      <div
+                        className="inline-flex items-center gap-1.5 font-mono text-[12px] font-medium"
+                        style={{ color: 'var(--accent-text)' }}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
+                        {label}
+                      </div>
+                      <div className="text-[13px] leading-snug" style={{ color: 'var(--ink-secondary)' }}>
+                        {prompt}
+                      </div>
                     </button>
                   ))}
                 </div>
