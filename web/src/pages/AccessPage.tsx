@@ -225,7 +225,7 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     }
   }, [subTab, loadAudit]);
 
-  const openDetail = async (id: number) => {
+  const openDetail = useCallback(async (id: number) => {
     setSelectedId(id);
     setDetailLoading(true);
     setShowReasoning(false);
@@ -238,7 +238,21 @@ export const AccessPage: React.FC<AccessPageProps> = ({
     } finally {
       setDetailLoading(false);
     }
-  };
+  }, []);
+
+  // Auto-select the newest logged request on desktop so the split inspector is immediately populated
+  useEffect(() => {
+    if (
+      subTab === 'review' &&
+      selectedId === null &&
+      auditData &&
+      auditData.entries.length > 0 &&
+      typeof window !== 'undefined' &&
+      window.innerWidth >= 1024
+    ) {
+      void openDetail(auditData.entries[0].id);
+    }
+  }, [subTab, selectedId, auditData, openDetail]);
 
   const handleSaveReview = async (status: ReviewStatus) => {
     if (!selectedDetail) return;

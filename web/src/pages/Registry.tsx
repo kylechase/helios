@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Download,
   FolderSearch,
@@ -19,6 +21,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
+import { splitModelDisplayName } from '../lib/modelFormat';
 import type { DiscoveredBundle, HubConfig, ModelProfile, ModelRoute, RemotePoolStatus } from '../types/helios';
 
 interface RegistryProps {
@@ -58,6 +61,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
   const [subTab, setSubTab] = useState<'profiles' | 'routes' | 'pull' | 'scanner' | 'import'>('profiles');
   const [config, setConfig] = useState<HubConfig | null>(null);
   const [configPath, setConfigPath] = useState('');
+  const [showAdvancedPaths, setShowAdvancedPaths] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [rawJson, setRawJson] = useState('');
   const [rawMode, setRawMode] = useState(false);
@@ -511,10 +515,16 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                 <div className="space-y-1 max-h-[540px] overflow-y-auto">
                   {config.models.map((m) => {
                     const active = selectedId === m.id;
+                    const { title: shortTitle } = splitModelDisplayName(m.display_name, m.id);
                     return (
                       <button
                         key={m.id}
-                        onClick={() => setSelectedId(m.id)}
+                        onClick={() => {
+                          setSelectedId(m.id);
+                          setShowAdvancedPaths(
+                            Boolean(m.ple_path || m.mtp_path || m.mmproj_path || m.dflash_dir)
+                          );
+                        }}
                         className="w-full rounded-md px-3 py-2 text-left transition-colors flex items-center justify-between border cursor-pointer"
                         style={{
                           backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
@@ -523,7 +533,9 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                         }}
                       >
                         <div className="min-w-0">
-                          <div className="truncate text-[13.5px] font-medium">{m.display_name || m.id}</div>
+                          <div className="truncate text-[13.5px] font-medium" title={m.display_name || m.id}>
+                            {shortTitle}
+                          </div>
                           <div className="font-mono text-[12px] truncate" style={{ color: 'var(--ink-muted)' }}>
                             {m.id} · {m.runner}
                           </div>
@@ -681,7 +693,15 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                       </label>
                     </div>
 
-                    {activeProfile.runner === 'helios' && (
+                    {activeProfile.runner === 'helios' && (() => {
+                      const sidecarCount = [
+                        activeProfile.ple_path,
+                        activeProfile.mtp_path,
+                        activeProfile.mmproj_path,
+                        activeProfile.dflash_dir,
+                      ].filter((v) => Boolean(v && v.trim())).length;
+                      const expanded = showAdvancedPaths || sidecarCount > 0;
+                      return (
                       <div
                         className="space-y-3 rounded-md border p-3.5"
                         style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
@@ -693,43 +713,6 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                             <input
                               value={activeProfile.model_path || ''}
                               onChange={(e) => updateProfile({ model_path: e.target.value })}
-                              className="h-input w-full px-2.5 py-1.5 font-mono"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>PLE / Engram GGUF</span>
-                            <input
-                              value={activeProfile.ple_path || ''}
-                              onChange={(e) => updateProfile({ ple_path: e.target.value })}
-                              className="h-input w-full px-2.5 py-1.5 font-mono"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>MTP sidecar GGUF</span>
-                            <input
-                              value={activeProfile.mtp_path || ''}
-                              onChange={(e) => updateProfile({ mtp_path: e.target.value })}
-                              className="h-input w-full px-2.5 py-1.5 font-mono"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Vision mmproj GGUF</span>
-                            <input
-                              value={activeProfile.mmproj_path || ''}
-                              onChange={(e) =>
-                                updateProfile({
-                                  mmproj_path: e.target.value,
-                                  capabilities: { ...activeProfile.capabilities, vision: !!e.target.value.trim() },
-                                })
-                              }
-                              className="h-input w-full px-2.5 py-1.5 font-mono"
-                            />
-                          </label>
-                          <label className="space-y-1">
-                            <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>DFlash2 directory</span>
-                            <input
-                              value={activeProfile.dflash_dir || ''}
-                              onChange={(e) => updateProfile({ dflash_dir: e.target.value })}
                               className="h-input w-full px-2.5 py-1.5 font-mono"
                             />
                           </label>
@@ -769,8 +752,73 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                             </div>
                           </label>
                         </div>
+
+                        <div className="border-t pt-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <button
+                            type="button"
+                            onClick={() => setShowAdvancedPaths((v) => !v)}
+                            aria-expanded={expanded}
+                            className="flex w-full items-center justify-between text-[12.5px] font-medium cursor-pointer"
+                            style={{ color: 'var(--ink-secondary)' }}
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                              Advanced &amp; Sidecar Paths
+                            </span>
+                            <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                              {sidecarCount > 0 ? `${sidecarCount} configured` : 'Optional'}
+                            </span>
+                          </button>
+
+                          {expanded && (
+                            <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <label className="space-y-1">
+                                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>PLE / Engram GGUF</span>
+                                <input
+                                  value={activeProfile.ple_path || ''}
+                                  onChange={(e) => updateProfile({ ple_path: e.target.value })}
+                                  placeholder="Optional path..."
+                                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>MTP sidecar GGUF</span>
+                                <input
+                                  value={activeProfile.mtp_path || ''}
+                                  onChange={(e) => updateProfile({ mtp_path: e.target.value })}
+                                  placeholder="Optional path..."
+                                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>Vision mmproj GGUF</span>
+                                <input
+                                  value={activeProfile.mmproj_path || ''}
+                                  onChange={(e) =>
+                                    updateProfile({
+                                      mmproj_path: e.target.value,
+                                      capabilities: { ...activeProfile.capabilities, vision: !!e.target.value.trim() },
+                                    })
+                                  }
+                                  placeholder="Optional path..."
+                                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                                />
+                              </label>
+                              <label className="space-y-1">
+                                <span className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>DFlash2 directory</span>
+                                <input
+                                  value={activeProfile.dflash_dir || ''}
+                                  onChange={(e) => updateProfile({ dflash_dir: e.target.value })}
+                                  placeholder="Optional directory..."
+                                  className="h-input w-full px-2.5 py-1.5 font-mono"
+                                />
+                              </label>
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    )}
+                      );
+                    })()}
 
                     {activeProfile.runner === 'command' && (
                       <label className="block space-y-1">

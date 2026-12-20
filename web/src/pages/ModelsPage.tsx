@@ -14,6 +14,7 @@ import {
   Search,
 } from 'lucide-react';
 import { heliosApi } from '../lib/api';
+import { splitModelDisplayName } from '../lib/modelFormat';
 import type { ManagedModel, ModelRoute, RemotePoolStatus, SystemTelemetry } from '../types/helios';
 
 interface ModelsPageProps {
@@ -131,7 +132,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
   );
   const gpuSegments = residentGpu.map((m) => ({
     id: m.id,
-    label: m.display_name || m.id,
+    label: splitModelDisplayName(m.display_name, m.id).title,
     gb: Math.max(0.5, m.rss_gb > 0.05 ? m.rss_gb : m.estimated_ram_gb),
   }));
   const gpuSumGb = gpuSegments.reduce((acc, s) => acc + s.gb, 0);
@@ -330,6 +331,9 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                 m.state === 'unloading';
               const isReady = m.state === 'ready';
               const isErr = m.state === 'error';
+              const { title: cleanTitle, specs: titleSpecs } = splitModelDisplayName(m.display_name, m.id, {
+                omitCtx: true,
+              });
 
               return (
                 <div
@@ -340,7 +344,7 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                   <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 md:gap-4">
                     {/* Model identity + single clean spec line */}
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <span
                           className="h-2 w-2 rounded-full shrink-0"
                           style={{
@@ -354,9 +358,17 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                           }}
                           title={isReady ? 'Ready' : isBusy ? m.load_stage : isErr ? 'Error' : 'Standby'}
                         />
-                        <span className="truncate text-[14.5px] font-semibold">
-                          {m.display_name || m.id}
+                        <span className="truncate text-[14.5px] font-semibold" title={m.display_name || m.id}>
+                          {cleanTitle}
                         </span>
+                        {titleSpecs.length > 0 && (
+                          <span
+                            className="hidden sm:inline truncate font-mono text-[12px]"
+                            style={{ color: 'var(--ink-muted)' }}
+                          >
+                            {titleSpecs.join(' · ')}
+                          </span>
+                        )}
                         {m.pinned && (
                           <span className="text-[12px] font-mono shrink-0" style={{ color: 'var(--accent-text)' }}>
                             Pinned
@@ -449,9 +461,9 @@ export const ModelsPage: React.FC<ModelsPageProps> = ({
                         ) : hubMode && !isReady && !isBusy ? (
                           <button
                             onClick={() => runAction(`load-${m.id}`, () => onLoadModel(m.id))}
-                            className="h-btn h-btn-primary px-3 py-1.5"
+                            className="h-btn h-btn-secondary px-3 py-1.5"
                           >
-                            <Play className="h-3.5 w-3.5" />
+                            <Play className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
                             Load
                           </button>
                         ) : null}
