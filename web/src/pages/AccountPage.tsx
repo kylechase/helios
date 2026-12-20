@@ -388,7 +388,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
               Use in Playground
             </button>
           </div>
-          <div className="font-mono text-[11.5px] break-all" style={{ color: 'var(--ink-muted)' }}>
+          <div className="font-mono text-[12px] break-all" style={{ color: 'var(--ink-muted)' }}>
             curl {window.location.origin}/v1/chat/completions -H &quot;Authorization: Bearer {createdSecret.plaintext}&quot; ...
           </div>
         </div>
@@ -420,25 +420,30 @@ export const AccountPage: React.FC<AccountPageProps> = ({
       ) : (
         <div className="space-y-5">
           {/* Usage & Quotas Overview */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            {[
-              { label: 'Total Requests', value: fmtNum(activeUser.usage.total_requests) },
-              { label: 'Prompt Tokens', value: fmtNum(activeUser.usage.prompt_tokens) },
-              { label: 'Completion Tokens', value: fmtNum(activeUser.usage.completion_tokens) },
-              { label: 'Total Tokens', value: fmtNum(activeUser.usage.total_tokens), accent: true },
-            ].map((k) => (
-              <div key={k.label} className="h-panel px-3.5 py-2.5">
-                <div className="text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
-                  {k.label}
+          <div className="h-panel overflow-hidden">
+            <div
+              className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              {[
+                { label: 'Total Requests', value: fmtNum(activeUser.usage.total_requests) },
+                { label: 'Prompt Tokens', value: fmtNum(activeUser.usage.prompt_tokens) },
+                { label: 'Completion Tokens', value: fmtNum(activeUser.usage.completion_tokens) },
+                { label: 'Total Tokens', value: fmtNum(activeUser.usage.total_tokens), accent: true },
+              ].map((k) => (
+                <div key={k.label} className="px-3.5 py-2.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>
+                    {k.label}
+                  </div>
+                  <div
+                    className="mt-0.5 font-mono text-[16px] font-semibold tabular-nums"
+                    style={{ color: k.accent ? 'var(--accent-text)' : 'var(--ink)' }}
+                  >
+                    {k.value}
+                  </div>
                 </div>
-                <div
-                  className="mt-0.5 font-mono text-[17px] font-semibold tabular-nums"
-                  style={{ color: k.accent ? 'var(--accent-text)' : 'var(--ink)' }}
-                >
-                  {k.value}
-                </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
 
           {(activeUser.quota.daily_token_limit > 0 ||
@@ -505,7 +510,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                   <h2 className="text-[15px] font-semibold">Profile &amp; Credentials</h2>
                 </div>
                 <span
-                  className="rounded px-1.5 py-0.5 font-mono text-[11px] uppercase font-medium"
+                  className="rounded px-1.5 py-0.5 font-mono text-[12px] uppercase font-medium"
                   style={
                     activeUser.role === 'admin'
                       ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
@@ -711,7 +716,7 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                 <table className="w-full text-left border-collapse text-[12.5px]">
                   <thead>
                     <tr
-                      className="border-b text-[11px] font-mono uppercase"
+                      className="border-b text-[12px] font-mono uppercase"
                       style={{ borderColor: 'var(--border-subtle)', color: 'var(--ink-muted)' }}
                     >
                       <th className="py-2 pr-3">Name</th>
@@ -738,10 +743,10 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                           <td className="py-2.5 pr-3 font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
                             {t.prefix}
                           </td>
-                          <td className="py-2.5 pr-3 font-mono text-[11.5px]" style={{ color: 'var(--ink-secondary)' }}>
+                          <td className="py-2.5 pr-3 font-mono text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
                             {scopeParts.join(' · ')}
                           </td>
-                          <td className="py-2.5 pr-3 font-mono text-[11.5px]">
+                          <td className="py-2.5 pr-3 font-mono text-[12px]">
                             {expired ? (
                               <span style={{ color: 'var(--status-err-text)' }}>Expired</span>
                             ) : t.enabled ? (
@@ -756,21 +761,21 @@ export const AccountPage: React.FC<AccountPageProps> = ({
                           <td className="py-2.5 pr-3 text-right font-mono tabular-nums" style={{ color: 'var(--ink-secondary)' }}>
                             {fmtNum(t.prompt_tokens)} / {fmtNum(t.completion_tokens)}
                           </td>
-                          <td className="py-2.5 pr-3 font-mono text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>
+                          <td className="py-2.5 pr-3 font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                             {fmtTime(t.last_used_ms)}
                           </td>
                           <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                             <button
                               type="button"
                               onClick={() => void handleToggleToken(t)}
-                              className="h-btn h-btn-secondary px-2 py-1 text-[11.5px]"
+                              className="h-btn h-btn-secondary px-2 py-1 text-[12px]"
                             >
                               {t.enabled ? 'Revoke' : 'Enable'}
                             </button>
                             <button
                               type="button"
                               onClick={() => void handleDeleteToken(t)}
-                              className="h-btn h-btn-danger px-2 py-1 text-[11.5px]"
+                              className="h-btn h-btn-danger px-2 py-1 text-[12px]"
                               aria-label={`Delete token ${t.name}`}
                             >
                               <Trash2 className="h-3 w-3" />

@@ -187,7 +187,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             style={{ color: 'var(--ink)' }}
           />
           <kbd
-            className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+            className="rounded px-1.5 py-0.5 font-mono text-[12px]"
             style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}
           >
             Esc
@@ -231,7 +231,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       </span>
                     )}
                     <span
-                      className="rounded px-1.5 py-0.5 text-[11px]"
+                      className="rounded px-1.5 py-0.5 text-[12px]"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--ink-muted)' }}
                     >
                       {item.group}

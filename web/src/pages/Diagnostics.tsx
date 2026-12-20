@@ -96,6 +96,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   const [traces, setTraces] = useState<Awaited<ReturnType<typeof heliosApi.getTraces>>['spans']>([]);
   const [savingAlerts, setSavingAlerts] = useState(false);
   const [testingAlert, setTestingAlert] = useState(false);
+  const consoleRef = useRef<HTMLDivElement | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -181,8 +182,8 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
   }, [logs, logSource, logLevel, logQuery]);
 
   useEffect(() => {
-    if (autoScroll) {
-      logEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    if (autoScroll && consoleRef.current) {
+      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
     }
   }, [filteredLogs.length, autoScroll]);
 
@@ -275,7 +276,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
 
       {/* Focused Operations Sub-Tabs */}
       <div
-        className="inline-flex flex-wrap rounded-md border p-0.5"
+        className="flex max-w-full overflow-x-auto flex-nowrap rounded-md border p-0.5 sm:inline-flex"
         style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         role="tablist"
         aria-label="Diagnostics views"
@@ -296,7 +297,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
               role="tab"
               aria-selected={active}
               onClick={() => setDiagTab(id)}
-              className="inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+              className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
               style={{
                 backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
                 color: active ? 'var(--ink)' : 'var(--ink-secondary)',
@@ -455,15 +456,15 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
       </section>
 
       {/* Latency Histograms (TTFT / TPOT / E2E p50·p95·p99) & Per-Model Breakdown */}
-      {metricsSummary && (
+      {metricsSummary && metricsSummary.ttft && metricsSummary.tpot && metricsSummary.e2e && (
         <section className="h-panel overflow-hidden">
           <div
-            className="flex items-center justify-between px-4 py-2.5 border-b text-[12.5px]"
+            className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b text-[12.5px]"
             style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
           >
             <span className="font-semibold">Inference Latency Histograms</span>
-            <span className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
-              {metricsSummary.requests_completed.toLocaleString()} completed · {metricsSummary.requests_cancelled.toLocaleString()} cancelled · /metrics
+            <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+              {(metricsSummary.requests_completed ?? 0).toLocaleString()} completed · {(metricsSummary.requests_cancelled ?? 0).toLocaleString()} cancelled · /metrics
             </span>
           </div>
           <div
@@ -480,38 +481,38 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
               <div key={label} className="p-3.5 space-y-1.5">
                 <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
                   <span>{label}</span>
-                  <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
-                    n={h.count}
+                  <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                    n={h.count ?? 0}
                   </span>
                 </div>
                 <div className="grid grid-cols-3 gap-2 font-mono text-[12px] tabular-nums">
                   <div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p50</div>
+                    <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>p50</div>
                     <div className="font-semibold">{h.count ? `${h.p50_ms.toFixed(1)} ms` : '—'}</div>
                   </div>
                   <div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p95</div>
+                    <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>p95</div>
                     <div className="font-semibold" style={{ color: 'var(--accent-text)' }}>
                       {h.count ? `${h.p95_ms.toFixed(1)} ms` : '—'}
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--ink-muted)' }}>p99</div>
+                    <div className="text-[12px]" style={{ color: 'var(--ink-muted)' }}>p99</div>
                     <div className="font-semibold">{h.count ? `${h.p99_ms.toFixed(1)} ms` : '—'}</div>
                   </div>
                 </div>
               </div>
             ))}
           </div>
-          {metricsSummary.by_model.length > 0 && (
+          {Array.isArray(metricsSummary.by_model) && metricsSummary.by_model.length > 0 && (
             <div
-              className="border-t px-4 py-2 flex flex-wrap gap-3 font-mono text-[11.5px] tabular-nums"
+              className="border-t px-4 py-2 flex flex-wrap gap-3 font-mono text-[12px] tabular-nums"
               style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
             >
               {metricsSummary.by_model.map((m) => (
                 <span key={m.model} style={{ color: 'var(--ink-secondary)' }}>
-                  <strong style={{ color: 'var(--ink-primary)' }}>{m.model}</strong>: {m.requests} req ·{' '}
-                  {(m.prompt_tokens + m.completion_tokens).toLocaleString()} tok
+                  <strong style={{ color: 'var(--ink)' }}>{m.model}</strong>: {m.requests} req ·{' '}
+                  {((m.prompt_tokens ?? 0) + (m.completion_tokens ?? 0)).toLocaleString()} tok
                 </span>
               ))}
             </div>
@@ -647,7 +648,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
             {alertHistory.length > 0 && (
               <div className="border-t pt-2.5 space-y-1.5 max-h-36 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)' }}>
                 {alertHistory.slice(0, 8).map((a) => (
-                  <div key={a.id} className="flex items-center justify-between gap-2 text-[11.5px] font-mono">
+                  <div key={a.id} className="flex items-center justify-between gap-2 text-[12px] font-mono">
                     <span className="truncate">
                       <span style={{ color: a.delivered ? 'var(--status-ok-text)' : 'var(--status-err-text)' }}>
                         {a.delivered ? '✓' : '✗'}
@@ -672,7 +673,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
                 <Activity className="h-3.5 w-3.5" style={{ color: 'var(--accent-text)' }} />
                 Recent Request Traces (W3C / OTLP)
               </span>
-              <span className="font-mono text-[11px]" style={{ color: 'var(--ink-muted)' }}>
+              <span className="font-mono text-[12px]" style={{ color: 'var(--ink-muted)' }}>
                 {traces.length} spans
               </span>
             </div>
@@ -682,7 +683,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
                   Inference spans appear here automatically (propagating W3C <code>traceparent</code>).
                 </div>
               ) : (
-                <table className="w-full text-left font-mono text-[11.5px]">
+                <table className="w-full text-left font-mono text-[12px]">
                   <thead style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--ink-muted)' }}>
                     <tr>
                       <th className="py-1.5 px-3">Trace</th>
@@ -841,6 +842,7 @@ export const Diagnostics: React.FC<DiagnosticsProps> = ({
         </div>
 
         <div
+          ref={consoleRef}
           className="h-[54vh] min-h-[340px] overflow-y-auto p-3.5 font-mono text-[12px] leading-relaxed space-y-0.5"
           style={{ backgroundColor: 'var(--code-bg)' }}
         >

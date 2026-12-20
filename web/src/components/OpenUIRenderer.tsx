@@ -197,7 +197,7 @@ export const OpenUIMessage: React.FC<OpenUIMessageProps> = ({
           <div className="space-y-2">
             {parseWarnings.length > 0 && (
               <div
-                className="flex items-center gap-1.5 text-[11.5px] font-mono"
+                className="flex items-center gap-1.5 text-[12px] font-mono"
                 style={{ color: 'var(--ink-muted)' }}
               >
                 <AlertTriangle className="h-3 w-3 shrink-0" />

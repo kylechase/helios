@@ -796,7 +796,9 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         </div>
 
         <div
-          className="inline-flex flex-wrap rounded-md border p-0.5"
+          role="tablist"
+          aria-label="Studio tools"
+          className="flex max-w-full overflow-x-auto flex-nowrap rounded-md border p-0.5"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
           {(
@@ -812,11 +814,13 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
             return (
               <button
                 key={id}
+                role="tab"
+                aria-selected={active}
                 onClick={() => {
                   setTab(id);
                   setError(null);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
+                className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-[4px] px-3 py-1.5 text-[13px] font-medium transition-colors cursor-pointer"
                 style={{
                   backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
                   color: active ? 'var(--ink)' : 'var(--ink-secondary)',
@@ -923,14 +927,25 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
             </button>
           </div>
 
-          <div className="lg:col-span-8 h-panel p-4">
+          <div className="lg:col-span-8 h-panel p-4 flex flex-col">
             {gallery.length === 0 ? (
               <div
-                className="flex h-80 flex-col items-center justify-center gap-2 text-[13px]"
-                style={{ color: 'var(--ink-muted)' }}
+                className="flex flex-1 min-h-80 flex-col items-center justify-center gap-3 rounded-md border border-dashed p-6 text-center"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-canvas)',
+                  color: 'var(--ink-muted)',
+                }}
               >
-                <ImageIcon className="h-7 w-7 opacity-40" />
-                <span>Generated images appear here.</span>
+                <ImageIcon className="h-7 w-7 opacity-50" />
+                <div className="space-y-1">
+                  <div className="text-[13.5px] font-medium" style={{ color: 'var(--ink-secondary)' }}>
+                    Ready to render
+                  </div>
+                  <div className="font-mono text-[12px] tabular-nums">
+                    {imgModel || 'flux2-klein-4b'} · {imgSize.replace('x', ' × ')} · {imgSteps} steps
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1264,7 +1279,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                   </div>
 
                   {/* Quick preset chips */}
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
                     <span className="font-mono" style={{ color: 'var(--ink-muted)' }}>
                       Quick:
                     </span>
@@ -1313,7 +1328,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                     visionObjects.some(
                       (o) => !MIRAGE_PRESET_OBJECTS.some((p) => p.toLowerCase() === o.toLowerCase())
                     ) && (
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
                         <span className="font-mono" style={{ color: 'var(--ink-muted)' }}>
                           Custom:
                         </span>
@@ -1386,7 +1401,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                     detectedObjs.map((o, idx) => (
                       <span
                         key={idx}
-                        className="rounded border px-2 py-0.5 font-mono text-[11.5px]"
+                        className="rounded border px-2 py-0.5 font-mono text-[12px]"
                         style={{
                           backgroundColor: 'var(--accent-soft)',
                           borderColor: 'var(--accent-border)',
@@ -1422,7 +1437,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                         setCopiedVisionText(true);
                         window.setTimeout(() => setCopiedVisionText(false), 1500);
                       }}
-                      className="h-btn h-btn-ghost px-2 py-0.5 text-[11.5px]"
+                      className="h-btn h-btn-ghost px-2 py-0.5 text-[12px]"
                     >
                       {copiedVisionText ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                       {copiedVisionText ? 'Copied' : 'Copy text'}
@@ -1437,7 +1452,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                       >
                         <span className="break-words">{(t.text || '').trim()}</span>
                         {typeof t.score === 'number' && (
-                          <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                          <span className="shrink-0 text-[12px] tabular-nums" style={{ color: 'var(--ink-muted)' }}>
                             {Math.round(t.score * 100)}%
                           </span>
                         )}
@@ -1472,11 +1487,11 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 <h2 className="text-[14px] font-semibold">Realtime Session</h2>
               </div>
               <span
-                className="font-mono text-[11px] uppercase px-2 py-0.5 rounded"
+                className="font-mono text-[12px] uppercase px-2 py-0.5 rounded"
                 style={{
                   backgroundColor:
-                    rtStatus === 'connected' ? 'var(--ok-soft)' : 'var(--bg-elevated)',
-                  color: rtStatus === 'connected' ? 'var(--ok)' : 'var(--ink-muted)',
+                    rtStatus === 'connected' ? 'var(--status-ok-soft)' : 'var(--bg-elevated)',
+                  color: rtStatus === 'connected' ? 'var(--status-ok-text)' : 'var(--ink-muted)',
                 }}
               >
                 {rtStatus}
@@ -1643,7 +1658,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
               </button>
             )}
 
-            <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
+            <p className="text-[12px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
               Bridges RFC 6455 WebSocket audio frames directly across NPU ASR, GPU LLM streaming, and
               sentence-level NPU TTS synthesis.
             </p>
@@ -1655,7 +1670,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 <h2 className="text-[14px] font-semibold">Live Voice Transcript</h2>
                 {rtRecording && (
                   <span
-                    className="font-mono text-[11px] uppercase px-2 py-0.5 rounded"
+                    className="font-mono text-[12px] uppercase px-2 py-0.5 rounded"
                     style={{
                       backgroundColor:
                         rtVadState === 'speech'
@@ -1705,7 +1720,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
 
             {rtRecording && (
               <div className="space-y-1">
-                <div className="flex items-center justify-between text-[11px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                <div className="flex items-center justify-between text-[12px] font-mono" style={{ color: 'var(--ink-muted)' }}>
                   <span>Mic RMS: {rtMicLevel.toFixed(3)}</span>
                   {rtVadMode === 'server_vad' && <span>Threshold: {rtVadThreshold.toFixed(3)}</span>}
                 </div>
@@ -1758,7 +1773,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                     }}
                   >
                     <div
-                      className="text-[11px] font-mono uppercase mb-0.5"
+                      className="text-[12px] font-mono uppercase mb-0.5"
                       style={{ color: t.role === 'user' ? 'var(--ink-muted)' : 'var(--accent-text)' }}
                     >
                       {t.role}
