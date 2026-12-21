@@ -2541,6 +2541,79 @@ static void test_orchestrator_eviction_planner_and_command_proxy(const char* sel
     fprintf(stderr, "[PASS] test_orchestrator_eviction_planner_and_command_proxy (eviction tiers/LRU + real child spawn + SSE proxy + unload)\n");
 }
 
+static void test_orchestrator_concurrent_load_unload_no_deadlock(const char* self_exe) {
+    halo::HubConfig cfg;
+    cfg.ram_headroom_gb = 0.0;
+    auto make_mock = [&](const std::string& id) {
+        halo::ModelProfile m;
+        m.id = id;
+        m.runner = "command";
+        m.tier = "heavy";
+        m.exclusive_group = "chat-llm";
+        m.estimated_ram_gb = 30.0;
+        m.command = std::string(self_exe) + " --mock-http-worker ${PORT}";
+        m.health_path = "/health";
+        m.startup_timeout_s = 15;
+        m.stop_grace_s = 3;
+        return m;
+    };
+    cfg.models = {make_mock("mock-a"), make_mock("mock-b")};
+
+    halo::ModelOrchestrator orch;
+    orch.mem_reader = []() { return halo::HostMemInfo{128.0, 96.0, 32.0, 0.0}; };
+    orch.init(self_exe, "", cfg);
+
+    // 1. Concurrent ensure_loaded + unload_model + cross-model swap in same exclusive_group
+    //    must serialize cleanly without double-spawning or deadlocking mu_.
+    std::atomic<int> ok_loads{0};
+    std::vector<std::thread> racers;
+    for (int i = 0; i < 4; ++i) {
+        racers.emplace_back([&, i]() {
+            std::string err;
+            if (orch.ensure_loaded(i % 2 == 0 ? "mock-a" : "mock-b", err)) {
+                ok_loads.fetch_add(1);
+            }
+        });
+    }
+    racers.emplace_back([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        orch.unload_model("mock-a", false);
+    });
+    // Concurrently hammer models_status_json() to prove mu_ is never stalled
+    std::atomic<bool> poll_done{false};
+    std::thread poller([&]() {
+        while (!poll_done.load()) {
+            std::string s = orch.models_status_json();
+            assert(s.find("\"models\"") != std::string::npos);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    });
+    for (auto& t : racers) t.join();
+    poll_done.store(true);
+    poller.join();
+    assert(ok_loads.load() >= 2);
+
+    // Verify at most ONE exclusive_group model is READY at the end (no double-resident conflict)
+    std::string st_json = orch.models_status_json();
+    halo::JsonParser jp{st_json, 0};
+    halo::JsonVal stv = jp.parse();
+    int ready_cnt = 0;
+    for (const auto& m : stv.at("models").arr) {
+        if (m.at("state").str == "ready") ready_cnt++;
+    }
+    assert(ready_cnt <= 1);
+
+    // 2. Rapid load -> unload -> reload cycles must never deadlock on log_reader_thr retirement
+    for (int c = 0; c < 3; ++c) {
+        std::string err;
+        assert(orch.ensure_loaded("mock-a", err));
+        assert(orch.unload_model("mock-a", false));
+    }
+
+    orch.shutdown();
+    fprintf(stderr, "[PASS] test_orchestrator_concurrent_load_unload_no_deadlock (serialized exclusive_group + lock-free reader retirement)\n");
+}
+
 static void test_admin_api_telemetry_sse_and_hub_routing(const char* self_exe) {
     halo::HubConfig cfg;
     cfg.ram_headroom_gb = 0.0;
@@ -4821,6 +4894,7 @@ int main(int argc, char** argv) {
     test_ops_persistence_backup_restore_and_openapi_docs();
     test_muse_glimmer_and_mistral5_nano_scanner_and_puller();
     test_mxfp4_and_muse_nemochonk_templates_and_parsers();
-    fprintf(stderr, "ALL 57 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
+    test_orchestrator_concurrent_load_unload_no_deadlock(argv[0]);
+    fprintf(stderr, "ALL 58 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
     return 0;
 }
