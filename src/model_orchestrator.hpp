@@ -4,6 +4,7 @@
 #include "log_ring.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -36,6 +37,13 @@ enum class ModelRunState {
     UNLOADING,
     ERROR
 };
+
+inline bool model_state_is_transitioning(ModelRunState s) {
+    return s == ModelRunState::EVICTING ||
+           s == ModelRunState::COMPACTING ||
+           s == ModelRunState::LOADING ||
+           s == ModelRunState::UNLOADING;
+}
 
 inline const char* model_state_str(ModelRunState s) {
     switch (s) {
@@ -248,10 +256,23 @@ public:
         cv_.notify_all();
         if (monitor_thr_.joinable()) monitor_thr_.join();
         unload_all(true);
-        // Join any lingering log reader threads
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& kv : slots_) {
-            if (kv.second->log_reader_thr.joinable()) kv.second->log_reader_thr.join();
+        // Move all reader threads out under mu_, then join OUTSIDE mu_ to prevent ABBA deadlock
+        // (read_worker_pipe acquires mu_ when parsing progress lines).
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& kv : slots_) {
+                if (kv.second->log_reader_thr.joinable()) {
+                    to_join.push_back(std::move(kv.second->log_reader_thr));
+                }
+            }
+            for (auto& t : retired_readers_) {
+                if (t.joinable()) to_join.push_back(std::move(t));
+            }
+            retired_readers_.clear();
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
         }
     }
 
@@ -546,16 +567,35 @@ public:
         std::unique_lock<std::mutex> lk(mu_);
         auto it = slots_.find(id);
         if (it == slots_.end()) { err_out = "Unknown model: " + id; return false; }
-        auto* slot = it->second.get();
 
-        // Coalesce concurrent callers waiting on an in-progress transition
-        while (slot->state == ModelRunState::LOADING ||
-               slot->state == ModelRunState::EVICTING ||
-               slot->state == ModelRunState::COMPACTING ||
-               slot->state == ModelRunState::UNLOADING) {
+        // Coalesce concurrent callers waiting on an in-progress transition on this slot
+        // OR any sibling in the same exclusive_group (prevents concurrent double-spawns & cross-eviction races).
+        auto has_active_transition_locked = [&]() -> bool {
+            auto sit = slots_.find(id);
+            if (sit == slots_.end()) return false;
+            const auto& sl = *sit->second;
+            if (model_state_is_transitioning(sl.state)) return true;
+            if (!sl.profile.exclusive_group.empty()) {
+                for (const auto& kv : slots_) {
+                    if (kv.first == id) continue;
+                    const auto& o = *kv.second;
+                    if (o.profile.exclusive_group == sl.profile.exclusive_group &&
+                        model_state_is_transitioning(o.state)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        while (has_active_transition_locked()) {
             cv_.wait(lk);
             if (stop_flag_.load()) { err_out = "Hub shutting down"; return false; }
         }
+        it = slots_.find(id);
+        if (it == slots_.end()) { err_out = "Unknown model: " + id; return false; }
+        auto* slot = it->second.get();
+
         if (slot->state == ModelRunState::READY) {
             slot->last_used_ms = now_ms();
             return true;
@@ -570,6 +610,8 @@ public:
         slot->load_pct = 2;
         slot->load_stage = "Checking memory budget...";
         slot->last_error.clear();
+        pid_t stale_pid = slot->pid;
+        slot->pid = -1;
         ModelProfile prof = slot->profile;
         double headroom = config_.ram_headroom_gb;
         std::string compact_dir = config_.compact_dir;
@@ -586,6 +628,10 @@ public:
         }
         lk.unlock();
         notify_ui();
+
+        if (stale_pid > 0) {
+            terminate_pid(stale_pid, 5);
+        }
 
         HostMemInfo mem = mem_reader();
         auto evict_ids = compute_eviction_plan(prof, resident, mem.available_gb, headroom);
@@ -635,7 +681,13 @@ public:
             }
             {
                 std::lock_guard<std::mutex> lk2(mu_);
-                auto& s = *slots_[id];
+                auto it2 = slots_.find(id);
+                if (it2 == slots_.end()) {
+                    err_out = "Model removed during load";
+                    cv_.notify_all();
+                    return false;
+                }
+                auto& s = *it2->second;
                 s.upstream_host = chosen.host;
                 s.upstream_port = chosen.port;
                 s.state = ModelRunState::READY;
@@ -658,8 +710,8 @@ public:
         }
 
         int pipe_fds[2] = {-1, -1};
-        if (::pipe(pipe_fds) != 0) {
-            err_out = "pipe() failed";
+        if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
+            err_out = "pipe2() failed";
             fail_slot(id, err_out);
             return false;
         }
@@ -721,17 +773,34 @@ public:
         }
 
         ::close(pipe_fds[1]);
+        bool slot_present = true;
         {
             std::lock_guard<std::mutex> lk2(mu_);
-            auto& s = *slots_[id];
-            if (s.log_reader_thr.joinable()) s.log_reader_thr.join();
-            s.pid = pid;
-            s.port = port;
-            s.upstream_host = "127.0.0.1";
-            s.upstream_port = port;
-            s.log_reader_thr = std::thread([this, id, rfd = pipe_fds[0]]() {
-                read_worker_pipe(id, rfd);
-            });
+            auto it2 = slots_.find(id);
+            if (it2 == slots_.end()) {
+                slot_present = false;
+            } else {
+                auto& s = *it2->second;
+                // NEVER call s.log_reader_thr.join() while holding mu_ (ABBA / pipe-read deadlock!).
+                // Move any prior reader into retired_readers_ to be joined outside mu_ at shutdown.
+                if (s.log_reader_thr.joinable()) {
+                    retired_readers_.push_back(std::move(s.log_reader_thr));
+                }
+                s.pid = pid;
+                s.port = port;
+                s.upstream_host = "127.0.0.1";
+                s.upstream_port = port;
+                s.log_reader_thr = std::thread([this, id, rfd = pipe_fds[0]]() {
+                    read_worker_pipe(id, rfd);
+                });
+            }
+        }
+        if (!slot_present) {
+            ::close(pipe_fds[0]);
+            terminate_pid(pid, 5);
+            err_out = "Model removed during spawn";
+            cv_.notify_all();
+            return false;
         }
         logs.push("hub", "[helios-hub] Spawned '" + id + "' (runner=" + prof.runner + ", pid=" + std::to_string(pid) + ", port=" + std::to_string(port) + ")");
 
@@ -745,17 +814,29 @@ public:
         double rss = read_pid_rss_gb(pid);
         double delta_gb = std::max(0.0, mem_reader().used_gb - mem_used_before);
         double footprint_gb = std::max(rss, delta_gb);
+        bool marked_ready = true;
         {
             std::lock_guard<std::mutex> lk2(mu_);
-            auto& s = *slots_[id];
-            s.state = ModelRunState::READY;
-            s.load_pct = 100;
-            s.load_stage = "Ready";
-            s.observed_gpu_delta_gb = delta_gb;
-            s.observed_rss_gb = footprint_gb;
-            if (footprint_gb > 1.0) s.profile.estimated_ram_gb = footprint_gb;
-            s.loaded_at_ms = now_ms();
-            s.last_used_ms = s.loaded_at_ms;
+            auto it2 = slots_.find(id);
+            if (it2 == slots_.end()) {
+                marked_ready = false;
+            } else {
+                auto& s = *it2->second;
+                s.state = ModelRunState::READY;
+                s.load_pct = 100;
+                s.load_stage = "Ready";
+                s.observed_gpu_delta_gb = delta_gb;
+                s.observed_rss_gb = footprint_gb;
+                if (footprint_gb > 1.0) s.profile.estimated_ram_gb = footprint_gb;
+                s.loaded_at_ms = now_ms();
+                s.last_used_ms = s.loaded_at_ms;
+            }
+        }
+        if (!marked_ready) {
+            terminate_pid(pid, 5);
+            err_out = "Model removed during health wait";
+            cv_.notify_all();
+            return false;
         }
         logs.push("hub", "[helios-hub] Model '" + id + "' READY (pid=" + std::to_string(pid) + ", footprint=" + fmt_gb(footprint_gb) + " GiB, rss=" + fmt_gb(rss) + " GiB)");
         cv_.notify_all();
@@ -768,10 +849,18 @@ public:
         ModelProfile prof;
         {
             std::unique_lock<std::mutex> lk(mu_);
+            // Wait for any in-flight load/evict/unload transition on this slot to finish
+            // so we never clobber an in-progress fork() and orphan a running worker.
+            while (!stop_flag_.load()) {
+                auto it = slots_.find(id);
+                if (it == slots_.end()) return false;
+                if (!model_state_is_transitioning(it->second->state)) break;
+                cv_.wait(lk);
+            }
             auto it = slots_.find(id);
             if (it == slots_.end()) return false;
             auto& s = *it->second;
-            if (s.state == ModelRunState::UNLOADED) return true;
+            if (s.state == ModelRunState::UNLOADED && s.pid <= 0) return true;
             if (s.profile.runner == "npu") return false;
             s.state = ModelRunState::UNLOADING;
             s.load_stage = "Unloading...";
@@ -781,6 +870,7 @@ public:
                 cv_.wait_until(lk, deadline, [&]() { return s.active_requests == 0 || stop_flag_.load(); });
             }
             pid = s.pid;
+            s.pid = -1;
             prof = s.profile;
         }
         notify_ui();
@@ -982,6 +1072,7 @@ private:
     std::unordered_map<std::string, NodeProbeInfo> node_last_probe_;
     std::atomic<bool> stop_flag_{false};
     std::thread monitor_thr_;
+    std::vector<std::thread> retired_readers_;
 
     static int64_t now_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1010,6 +1101,12 @@ private:
                 sl->profile = m;
                 if (m.runner == "npu") sl->state = ModelRunState::READY;
                 next[m.id] = std::move(sl);
+            }
+        }
+        // Preserve any joinable reader threads from removed slots so ~std::thread() never calls std::terminate().
+        for (auto& kv : slots_) {
+            if (kv.second && kv.second->log_reader_thr.joinable()) {
+                retired_readers_.push_back(std::move(kv.second->log_reader_thr));
             }
         }
         slots_ = std::move(next);
@@ -1109,7 +1206,15 @@ private:
     void read_worker_pipe(const std::string& id, int fd) {
         char buf[4096];
         std::string carry;
-        while (true) {
+        while (!stop_flag_.load()) {
+            pollfd pfd{fd, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, 500);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (!(pfd.revents & (POLLIN | POLLHUP | POLLERR))) continue;
             ssize_t n = ::read(fd, buf, sizeof(buf));
             if (n < 0) {
                 if (errno == EINTR) continue;
