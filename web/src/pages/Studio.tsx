@@ -19,6 +19,7 @@ import {
   Square,
   Type,
   Upload,
+  Users,
   Volume2,
   X,
 } from 'lucide-react';
@@ -64,10 +65,16 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     () => models.filter((m) => m.capabilities.image_gen && m.runner !== 'proxy'),
     [models]
   );
-  const asrModels = useMemo(
-    () => models.filter((m) => m.capabilities.audio && !m.id.includes('tts')),
-    [models]
-  );
+  const asrModels = useMemo(() => {
+    const list = models.filter(
+      (m) => m.capabilities.audio && !m.id.includes('tts') && !m.id.includes('diarize')
+    );
+    return [...list].sort((a, b) => {
+      if (a.id === 'qwen3-asr-1.7b') return -1;
+      if (b.id === 'qwen3-asr-1.7b') return 1;
+      return a.id.localeCompare(b.id);
+    });
+  }, [models]);
   const hasTts = useMemo(() => models.some((m) => m.id.includes('tts')), [models]);
   const hasReranker = useMemo(() => models.some((m) => m.id.includes('rerank')), [models]);
   const hasMirage = useMemo(() => models.some((m) => m.id.includes('mirage')), [models]);
@@ -101,8 +108,15 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   const [imgSteps, setImgSteps] = useState(4);
   const [gallery, setGallery] = useState<{ src: string; prompt: string; model: string; ms: number }[]>([]);
 
-  // Audio (ASR + TTS)
+  // Audio (ASR + Diarization + TTS)
   const [asrModel, setAsrModel] = useState('');
+  const [asrDiarize, setAsrDiarize] = useState(true);
+  const [asrNumSpeakers, setAsrNumSpeakers] = useState<number>(0);
+  const [asrSegments, setAsrSegments] = useState<
+    { id: number; speaker: string; start: number; end: number; text: string }[]
+  >([]);
+  const [asrMeta, setAsrMeta] = useState<string>('');
+  const [copiedAsr, setCopiedAsr] = useState(false);
   const [ttsText, setTtsText] = useState('Helios local speech synthesis on the XDNA2 NPU is online.');
   const [ttsVoice, setTtsVoice] = useState('default');
   const [voices, setVoices] = useState<string[]>(['default']);
@@ -525,13 +539,32 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
     }
   };
 
+  const applyAsrResult = (res: Awaited<ReturnType<typeof heliosApi.transcribeAudio>>) => {
+    setAsrText(res.text || '');
+    setAsrSegments(Array.isArray(res.segments) ? res.segments : []);
+    const parts: string[] = [];
+    if (res.model) parts.push(res.model);
+    if (res.language) parts.push(res.language);
+    if (res.speakers && res.speakers.length > 0) {
+      parts.push(`${res.speakers.length} speaker${res.speakers.length === 1 ? '' : 's'}`);
+    }
+    if (res.diarizer) parts.push(res.diarizer);
+    if (typeof res.duration === 'number' && res.duration > 0) {
+      parts.push(`${res.duration.toFixed(1)}s`);
+    }
+    setAsrMeta(parts.join(' · '));
+  };
+
   const handleAudioUpload = async (file: File) => {
-    const model = asrModel || asrModels[0]?.id || 'qwen3-asr-0.6b';
+    const model = asrModel || asrModels[0]?.id || 'qwen3-asr-1.7b';
     setBusy(true);
     setError(null);
     try {
-      const res = await heliosApi.transcribeAudio(file, model);
-      setAsrText(res.text || JSON.stringify(res));
+      const res = await heliosApi.transcribeAudio(file, model, {
+        diarize: asrDiarize,
+        numSpeakers: asrNumSpeakers,
+      });
+      applyAsrResult(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -546,7 +579,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       return;
     }
     try {
-      const model = asrModel || asrModels[0]?.id || 'qwen3-asr-0.6b';
+      const model = asrModel || asrModels[0]?.id || 'qwen3-asr-1.7b';
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mr = new MediaRecorder(stream);
       chunksRef.current = [];
@@ -559,8 +592,11 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
         setBusy(true);
         setError(null);
         try {
-          const res = await heliosApi.transcribeAudio(blob, model);
-          setAsrText(res.text || JSON.stringify(res));
+          const res = await heliosApi.transcribeAudio(blob, model, {
+            diarize: asrDiarize,
+            numSpeakers: asrNumSpeakers,
+          });
+          applyAsrResult(res);
         } catch (e) {
           setError(e instanceof Error ? e.message : String(e));
         } finally {
@@ -995,9 +1031,9 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       {/* AUDIO ASR / TTS */}
       {tab === 'audio' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* ASR */}
+          {/* ASR & Speaker Diarization */}
           <div className="h-panel p-4 space-y-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[14px] font-semibold">Speech-to-Text</h2>
               <select
                 value={asrModel}
@@ -1010,13 +1046,19 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                     {m.display_name || m.id}
                   </option>
                 ))}
-                {asrModels.length === 0 && <option value="qwen3-asr-0.6b">qwen3-asr-0.6b</option>}
+                {asrModels.length === 0 && (
+                  <>
+                    <option value="qwen3-asr-1.7b">qwen3-asr-1.7b</option>
+                    <option value="qwen3-asr-0.6b">qwen3-asr-0.6b</option>
+                  </>
+                )}
               </select>
             </div>
 
-            <div className="flex flex-wrap gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={toggleMic}
+                disabled={busy}
                 className={`h-btn px-3.5 py-2 ${recording ? 'h-btn-danger' : 'h-btn-primary'}`}
               >
                 {recording ? <Square className="h-3.5 w-3.5 fill-current" /> : <Mic className="h-3.5 w-3.5" />}
@@ -1032,18 +1074,118 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                   onChange={(e) => e.target.files?.[0] && handleAudioUpload(e.target.files[0])}
                 />
               </label>
+              <button
+                type="button"
+                aria-pressed={asrDiarize}
+                onClick={() => setAsrDiarize((v) => !v)}
+                className="h-btn h-btn-secondary px-2.5 py-2 text-[12px]"
+                style={
+                  asrDiarize
+                    ? {
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent-text)',
+                      }
+                    : undefined
+                }
+              >
+                <Users className="h-3.5 w-3.5" />
+                Diarize
+              </button>
+              {asrDiarize && (
+                <select
+                  value={asrNumSpeakers}
+                  onChange={(e) => setAsrNumSpeakers(Number(e.target.value))}
+                  aria-label="Speaker count"
+                  className="h-input px-2 py-1.5 text-[12px] font-mono"
+                >
+                  <option value={0}>Speakers: Auto</option>
+                  <option value={2}>2 speakers</option>
+                  <option value={3}>3 speakers</option>
+                  <option value={4}>4 speakers</option>
+                  <option value={5}>5 speakers</option>
+                  <option value={6}>6 speakers</option>
+                </select>
+              )}
             </div>
 
-            <div
-              className="min-h-[160px] rounded-md border p-3.5 font-mono text-[13px] whitespace-pre-wrap"
-              style={{
-                backgroundColor: 'var(--code-bg)',
-                borderColor: 'var(--border-subtle)',
-                color: asrText ? 'var(--ink)' : 'var(--ink-muted)',
-              }}
-            >
-              {asrText || 'Transcription output appears here.'}
-            </div>
+            {(asrMeta || asrText) && (
+              <div className="flex items-center justify-between gap-2 text-[12px] font-mono" style={{ color: 'var(--ink-muted)' }}>
+                <span className="truncate">{asrMeta || 'Transcript'}</span>
+                {asrText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(asrText);
+                      setCopiedAsr(true);
+                      window.setTimeout(() => setCopiedAsr(false), 1500);
+                    }}
+                    className="h-btn h-btn-ghost px-2 py-0.5 text-[12px] shrink-0"
+                  >
+                    {copiedAsr ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedAsr ? 'Copied' : 'Copy'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {asrSegments.length > 0 ? (
+              <div
+                className="min-h-[160px] max-h-[340px] overflow-y-auto rounded-md border divide-y"
+                style={{
+                  backgroundColor: 'var(--code-bg)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                {asrSegments.map((seg) => {
+                  const spkNum = parseInt(seg.speaker.replace(/\D+/g, ''), 10) || 0;
+                  const fmtTs = (s: number) => {
+                    const m = Math.floor(s / 60);
+                    const rem = (s % 60).toFixed(1).padStart(4, '0');
+                    return `${m}:${rem}`;
+                  };
+                  const speakerColors = [
+                    { bg: 'var(--accent-soft)', fg: 'var(--accent-text)', bd: 'var(--accent-border)' },
+                    { bg: 'var(--status-ok-soft)', fg: 'var(--status-ok-text)', bd: 'var(--status-ok-border)' },
+                    { bg: 'var(--bg-elevated)', fg: 'var(--ink)', bd: 'var(--border-strong)' },
+                  ];
+                  const pal = speakerColors[spkNum % speakerColors.length];
+                  return (
+                    <div
+                      key={seg.id}
+                      className="p-3 space-y-1"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono text-[12px]">
+                        <span
+                          className="rounded border px-1.5 py-0.5 font-semibold"
+                          style={{ backgroundColor: pal.bg, color: pal.fg, borderColor: pal.bd }}
+                        >
+                          {seg.speaker}
+                        </span>
+                        <span className="tabular-nums" style={{ color: 'var(--ink-muted)' }}>
+                          {fmtTs(seg.start)} – {fmtTs(seg.end)}
+                        </span>
+                      </div>
+                      <div className="text-[13.5px] leading-relaxed" style={{ color: 'var(--ink)' }}>
+                        {seg.text}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                className="min-h-[160px] rounded-md border p-3.5 font-mono text-[13px] whitespace-pre-wrap"
+                style={{
+                  backgroundColor: 'var(--code-bg)',
+                  borderColor: 'var(--border-subtle)',
+                  color: asrText ? 'var(--ink)' : 'var(--ink-muted)',
+                }}
+              >
+                {busy ? 'Transcribing audio...' : asrText || 'Transcription output appears here.'}
+              </div>
+            )}
           </div>
 
           {/* TTS */}

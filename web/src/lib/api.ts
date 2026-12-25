@@ -348,11 +348,22 @@ export const heliosApi = {
     if (!res.ok) throw new Error(await res.text());
     return await res.blob();
   },
-  transcribeAudio: async (file: File | Blob, model = 'qwen3-asr-0.6b', language = '') => {
+  transcribeAudio: async (
+    file: File | Blob,
+    model = 'qwen3-asr-1.7b',
+    options?: { language?: string; diarize?: boolean; numSpeakers?: number }
+  ) => {
     const fd = new FormData();
     fd.append('file', file, file instanceof File ? file.name : 'recording.wav');
     fd.append('model', model);
-    if (language) fd.append('language', language);
+    if (options?.language) fd.append('language', options.language);
+    if (options?.diarize) {
+      fd.append('diarize', 'true');
+      fd.append('response_format', 'diarized_json');
+      if (options.numSpeakers && options.numSpeakers > 0) {
+        fd.append('num_speakers', String(options.numSpeakers));
+      }
+    }
     const res = await fetch('/v1/audio/transcriptions', {
       method: 'POST',
       credentials: 'same-origin',
@@ -361,7 +372,17 @@ export const heliosApi = {
     });
     const txt = await res.text();
     if (!res.ok) throw new Error(txt);
-    return JSON.parse(txt) as { text: string; language?: string; duration?: number };
+    return JSON.parse(txt) as {
+      text: string;
+      model?: string;
+      language?: string;
+      duration?: number;
+      diarized?: boolean;
+      diarizer?: string;
+      speakers?: string[];
+      segments?: { id: number; speaker: string; start: number; end: number; text: string }[];
+      timings?: { diarize_ms?: number; enc_ms?: number; prefill_ms?: number; decode_ms?: number };
+    };
   },
   mirageInfer: (payload: Record<string, unknown>) =>
     jsonReq<Record<string, unknown>>('/v1/vision/infer', {
