@@ -45,7 +45,7 @@ struct DiarizeOptions {
     int    num_speakers = 0;      // 0 = auto-detect via similarity threshold
     int    min_speakers = 1;
     int    max_speakers = 8;
-    float  sim_threshold = 0.48f; // Average-linkage cosine similarity merge floor
+    float  sim_threshold = 0.30f; // Average-linkage cosine similarity merge floor (ECAPA-TDNN VoxCeleb calibrated)
     double max_turn_sec  = 25.0;  // Split very long single-speaker turns for ASR
 };
 
@@ -789,6 +789,21 @@ struct EcapaTdnnModel {
                 }
             }
             labels = std::move(smoothed);
+        }
+
+        // Re-compact speaker IDs densely (0, 1, 2, ...) in order of first appearance after smoothing
+        {
+            std::unordered_map<int, int> dense_map;
+            int next_spk = 0;
+            for (int& lbl : labels) {
+                auto it = dense_map.find(lbl);
+                if (it == dense_map.end()) {
+                    dense_map[lbl] = next_spk;
+                    lbl = next_spk++;
+                } else {
+                    lbl = it->second;
+                }
+            }
         }
 
         // Merge consecutive chunks belonging to the same speaker (up to opts.max_turn_sec)
