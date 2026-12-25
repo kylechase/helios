@@ -118,7 +118,7 @@ static void test_model_config_parser() {
     assert(halo::npu::NpuManager::parse_model_list("").empty());
     assert(halo::npu::NpuManager::parse_model_list("none").empty());
     auto all = halo::npu::NpuManager::parse_model_list("all");
-    assert(all.size() == 7);
+    assert(all.size() == 9);
     auto sub = halo::npu::NpuManager::parse_model_list(" qwen3-embedding-0.6b , decider-0.8b, qwen3-embedding-0.6b ");
     assert(sub.size() == 2);
     assert(sub[0] == "qwen3-embedding-0.6b");
@@ -2614,6 +2614,85 @@ static void test_orchestrator_concurrent_load_unload_no_deadlock(const char* sel
     fprintf(stderr, "[PASS] test_orchestrator_concurrent_load_unload_no_deadlock (serialized exclusive_group + lock-free reader retirement)\n");
 }
 
+static void test_qwen3_asr_17b_and_ecapa_diarization() {
+    // 1. Verify catalog + balanced TTL presets include qwen3-asr-1.7b and ecapa-tdnn-diarize
+    assert(halo::npu::NpuManager::find_spec("qwen3-asr-1.7b") != nullptr);
+    assert(halo::npu::NpuManager::find_spec("ecapa-tdnn-diarize") != nullptr);
+    bool ttl_ok = false;
+    auto ttls = halo::npu::NpuManager::parse_ttl_spec("balanced", &ttl_ok);
+    assert(ttl_ok);
+    assert(ttls["qwen3-asr-1.7b"].ttl_sec == 300 && ttls["qwen3-asr-1.7b"].lazy);
+    assert(ttls["ecapa-tdnn-diarize"].ttl_sec == 300 && ttls["ecapa-tdnn-diarize"].lazy);
+
+    // 2. Verify Qwen3AsrNpuModel auto-detects both 0.6B and 1.7B tensor shapes
+    {
+        halo::npu::SafetensorsArchive st17;
+        st17.tensors["thinker.audio_tower.conv_out.weight"].shape = {1024, 7680};
+        for (int i = 0; i < 24; ++i) {
+            st17.tensors["thinker.audio_tower.layers." + std::to_string(i) + ".fc1.weight"].shape = {4096, 1024};
+        }
+        st17.tensors["thinker.model.embed_tokens.weight"].shape = {151936, 2048};
+        st17.tensors["thinker.model.layers.0.self_attn.q_proj.weight"].shape = {2048, 2048};
+        st17.tensors["thinker.model.layers.0.self_attn.k_proj.weight"].shape = {1024, 2048};
+        st17.tensors["thinker.model.layers.0.mlp.gate_proj.weight"].shape = {6144, 2048};
+        for (int i = 0; i < 28; ++i) {
+            st17.tensors["thinker.model.layers." + std::to_string(i) + ".input_layernorm.weight"].shape = {2048};
+        }
+        halo::npu::Qwen3AsrNpuModel asr17;
+        assert(asr17.detect_dims_from_safetensors(st17));
+        assert(asr17.ENC_LAYERS == 24 && asr17.ENC_DIM == 1024 && asr17.ENC_HEADS == 16 && asr17.ENC_FFN == 4096);
+        assert(asr17.DEC_LAYERS == 28 && asr17.DEC_DIM == 2048 && asr17.DEC_Q_HEADS == 16 && asr17.DEC_KV_HEADS == 8 && asr17.DEC_FFN == 6144);
+        assert(asr17.model_label == "qwen3-asr-1.7b");
+    }
+
+    // 3. Verify ECAPA-TDNN FBANK + VAD segmentation + cosine clustering on synthetic 2-speaker audio
+    halo::npu::EcapaTdnnModel diar;
+    diar.init_tables();
+    constexpr int SR = 16000;
+    constexpr double PI = 3.14159265358979323846;
+    // Build 7.4s clip: [0.2..2.2s] speaker A (low harmonic) | [2.8..4.8s] speaker B (high harmonic) | [5.4..7.2s] speaker A
+    std::vector<float> pcm(size_t(7.4 * SR), 0.0f);
+    auto fill_voice = [&](double s0, double s1, double f0, double f1) {
+        int i0 = int(s0 * SR), i1 = int(s1 * SR);
+        for (int i = i0; i < i1; ++i) {
+            double t = double(i) / double(SR);
+            pcm[size_t(i)] = float(0.25 * std::sin(2.0 * PI * f0 * t) + 0.15 * std::sin(2.0 * PI * f1 * t));
+        }
+    };
+    fill_voice(0.2, 2.2, 160.0, 480.0);
+    fill_voice(2.8, 4.8, 1200.0, 2600.0);
+    fill_voice(5.4, 7.2, 160.0, 480.0);
+
+    auto spans = halo::npu::EcapaTdnnModel::detect_speech_spans(pcm.data(), int(pcm.size()));
+    assert(spans.size() == 3);
+
+    halo::npu::DiarizeOptions opts;
+    opts.num_speakers = 2;
+    auto dres = diar.diarize_pcm16k(pcm.data(), int(pcm.size()), opts);
+    assert(dres.speakers.size() == 2);
+    assert(dres.segments.size() == 3);
+    assert(dres.segments[0].speaker == "SPEAKER_00");
+    assert(dres.segments[1].speaker == "SPEAKER_01");
+    assert(dres.segments[2].speaker == "SPEAKER_00");
+    assert(dres.segments[0].end_sec > 1.8 && dres.segments[1].start_sec > 2.4 && dres.segments[2].start_sec > 5.0);
+
+    // 4. Verify clustering cosine math directly
+    std::vector<std::vector<float>> synthetic_embs = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.98f, 0.199f, 0.0f},
+        {0.1f, 0.995f, 0.0f},
+    };
+    halo::npu::DiarizeOptions auto_opts;
+    auto_opts.num_speakers = 0;
+    auto_opts.sim_threshold = 0.55f;
+    auto labels = halo::npu::EcapaTdnnModel::cluster_embeddings(synthetic_embs, auto_opts);
+    assert(labels.size() == 4);
+    assert(labels[0] == 0 && labels[1] == 1 && labels[2] == 0 && labels[3] == 1);
+
+    fprintf(stderr, "[PASS] test_qwen3_asr_17b_and_ecapa_diarization (1.7B dims + VAD 3-turn + 2-speaker clustering)\n");
+}
+
 static void test_admin_api_telemetry_sse_and_hub_routing(const char* self_exe) {
     halo::HubConfig cfg;
     cfg.ram_headroom_gb = 0.0;
@@ -4895,6 +4974,7 @@ int main(int argc, char** argv) {
     test_muse_glimmer_and_mistral5_nano_scanner_and_puller();
     test_mxfp4_and_muse_nemochonk_templates_and_parsers();
     test_orchestrator_concurrent_load_unload_no_deadlock(argv[0]);
-    fprintf(stderr, "ALL 58 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 UNIT TESTS PASSED!\n");
+    test_qwen3_asr_17b_and_ecapa_diarization();
+    fprintf(stderr, "ALL 59 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 + DIARIZE/ASR1.7B UNIT TESTS PASSED!\n");
     return 0;
 }

@@ -2275,18 +2275,26 @@ struct OpenAIServer {
                     "{\"error\":{\"type\":\"npu_disabled\",\"message\":\"No NPU supporting models enabled.\"}}"};
         }
         if (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") {
-            std::string req_model = extract_multipart_field(body, "model");
-            std::string lang      = extract_multipart_field(body, "language");
-            std::string prompt    = extract_multipart_field(body, "prompt");
-            std::string fmt       = extract_multipart_field(body, "response_format");
-            std::string file_data = extract_multipart_field(body, "file");
+            std::string req_model   = extract_multipart_field(body, "model");
+            std::string lang        = extract_multipart_field(body, "language");
+            std::string prompt      = extract_multipart_field(body, "prompt");
+            std::string fmt         = extract_multipart_field(body, "response_format");
+            std::string file_data   = extract_multipart_field(body, "file");
+            std::string diar_str    = extract_multipart_field(body, "diarize");
+            std::string nspk_str    = extract_multipart_field(body, "num_speakers");
+            std::string minspk_str  = extract_multipart_field(body, "min_speakers");
+            std::string maxspk_str  = extract_multipart_field(body, "max_speakers");
             if (req_model.empty() && !body.empty() && body[0] == '{') {
                 JsonParser jp{body, 0};
                 JsonVal root = jp.parse();
                 if (root.has("model")) req_model = root.at("model").str;
             }
-            if (mgr.can_serve_model("qwen3-asr-0.6b") && !file_data.empty()) {
-                return mgr.execute_transcriptions(req_model, file_data, lang, prompt, fmt);
+            bool diarize = (fmt == "diarized_json" || diar_str == "true" || diar_str == "1" || diar_str == "yes");
+            int num_spk = nspk_str.empty() ? 0 : std::atoi(nspk_str.c_str());
+            int min_spk = minspk_str.empty() ? 1 : std::atoi(minspk_str.c_str());
+            int max_spk = maxspk_str.empty() ? 8 : std::atoi(maxspk_str.c_str());
+            if ((mgr.can_serve_model("qwen3-asr-1.7b") || mgr.can_serve_model("qwen3-asr-0.6b")) && !file_data.empty()) {
+                return mgr.execute_transcriptions(req_model, file_data, lang, prompt, fmt, diarize, num_spk, min_spk, max_spk);
             }
             return mgr.dispatch_endpoint("/v1/audio/transcriptions", req_model, halo::npu::NpuModelKind::ASR);
         }

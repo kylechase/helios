@@ -20,6 +20,7 @@
 
 #include "fabric_guard.hpp"
 #include "model_asr.hpp"
+#include "model_diarize.hpp"
 #include "model_flux2.hpp"
 #include "model_qwen3.hpp"
 #include "model_qwen35.hpp"
@@ -87,6 +88,8 @@ struct NpuManager {
     std::unique_ptr<Qwen35NpuModel> decider_model;
     std::unique_ptr<Qwen35NpuModel> chat2b_model;
     std::unique_ptr<Qwen3AsrNpuModel> asr_model;
+    std::unique_ptr<Qwen3AsrNpuModel> asr_17b_model;
+    std::unique_ptr<EcapaTdnnModel> diarize_model;
     std::unique_ptr<Qwen3TtsNpuModel> tts_model;
     std::unique_ptr<Flux2KleinNpuModel> flux2_model;
 
@@ -108,6 +111,8 @@ struct NpuManager {
             {"decider-0.8b",         "qwen35",     NpuModelKind::DECIDER,   NpuPriority::HIGH,            2, "/v1/systemone",            "Mapika/decider-0.8b"},
             {"qwen3.5-2b",           "qwen35",     NpuModelKind::CHAT,      NpuPriority::NORMAL,          2, "/v1/chat/completions",     "Qwen/Qwen3.5-2B"},
             {"qwen3-asr-0.6b",       "qwen3_asr",  NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-0.6B"},
+            {"qwen3-asr-1.7b",       "qwen3_asr",  NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-1.7B"},
+            {"ecapa-tdnn-diarize",   "ecapa_tdnn", NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "kjarni-ai/ecapa-voxceleb"},
             {"qwen3-tts",            "qwen3_tts",  NpuModelKind::TTS,       NpuPriority::NORMAL,          3, "/v1/audio/speech",         "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
             {"flux2-klein-4b",       "flux2_dit",  NpuModelKind::IMAGE_GEN, NpuPriority::LOW_PREEMPTIBLE, 4, "/v1/images/generations",   "black-forest-labs/FLUX.2-klein-4B"},
         };
@@ -221,6 +226,8 @@ struct NpuManager {
                     preset_map["decider-0.8b"]         = NpuModelTtl{0, false};
                     preset_map["qwen3.5-2b"]           = NpuModelTtl{600, true};
                     preset_map["qwen3-asr-0.6b"]       = NpuModelTtl{300, true};
+                    preset_map["qwen3-asr-1.7b"]       = NpuModelTtl{300, true};
+                    preset_map["ecapa-tdnn-diarize"]   = NpuModelTtl{300, true};
                     preset_map["qwen3-tts"]            = NpuModelTtl{300, true};
                     preset_map["flux2-klein-4b"]       = NpuModelTtl{300, true};
                     continue;
@@ -275,6 +282,8 @@ struct NpuManager {
         if (id == "decider-0.8b")         return decider_model && decider_model->loaded;
         if (id == "qwen3.5-2b")           return chat2b_model && chat2b_model->loaded;
         if (id == "qwen3-asr-0.6b")       return asr_model && asr_model->loaded;
+        if (id == "qwen3-asr-1.7b")       return asr_17b_model && asr_17b_model->loaded;
+        if (id == "ecapa-tdnn-diarize")   return diarize_model && diarize_model->loaded;
         if (id == "qwen3-tts")            return tts_model && tts_model->loaded;
         if (id == "flux2-klein-4b")       return flux2_model && flux2_model->loaded;
         return false;
@@ -307,6 +316,25 @@ struct NpuManager {
             for (const std::string& cand : {cfg.models_dir + "/qwen3-asr-0.6b",
                                             std::string("/models/Qwen/Qwen3-ASR-0.6B"),
                                             std::string("/models/qwen3-asr-0.6b")}) {
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) ||
+                    fs::is_regular_file(cand + "/model-00001-of-00002.safetensors", ec)) return true;
+            }
+            return false;
+        }
+        if (id == "qwen3-asr-1.7b") {
+            for (const std::string& cand : {cfg.models_dir + "/qwen3-asr-1.7b",
+                                            std::string("/models/Qwen/Qwen3-ASR-1.7B"),
+                                            std::string("/models/qwen3-asr-1.7b")}) {
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) ||
+                    fs::is_regular_file(cand + "/model-00001-of-00002.safetensors", ec)) return true;
+            }
+            return false;
+        }
+        if (id == "ecapa-tdnn-diarize") {
+            for (const std::string& cand : {cfg.models_dir + "/ecapa-tdnn-diarize",
+                                            cfg.models_dir + "/ecapa-voxceleb",
+                                            std::string("/models/npu/ecapa-tdnn-diarize"),
+                                            std::string("/models/ecapa-voxceleb")}) {
                 if (fs::is_regular_file(cand + "/model.safetensors", ec)) return true;
             }
             return false;
@@ -412,13 +440,48 @@ struct NpuManager {
                                             std::string("/models/Qwen/Qwen3-ASR-0.6B"),
                                             std::string("/models/qwen3-asr-0.6b")}) {
                 std::error_code ec;
-                if (fs::is_regular_file(cand + "/model.safetensors", ec)) { dir = cand; break; }
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) ||
+                    fs::is_regular_file(cand + "/model-00001-of-00002.safetensors", ec)) { dir = cand; break; }
             }
             if (!dir.empty()) {
                 auto m = std::make_unique<Qwen3AsrNpuModel>();
                 if (m->load_dir(dir, &shared_xdna)) { asr_model = std::move(m); ok = true; }
             } else {
                 fprintf(stderr, "[helios-npu] Note: qwen3-asr-0.6b safetensors not found under %s/qwen3-asr-0.6b\n", cfg.models_dir.c_str());
+            }
+        } else if (id == "qwen3-asr-1.7b") {
+            if (asr_17b_model && asr_17b_model->loaded) return true;
+            namespace fs = std::filesystem;
+            std::string dir;
+            for (const std::string& cand : {cfg.models_dir + "/qwen3-asr-1.7b",
+                                            std::string("/models/Qwen/Qwen3-ASR-1.7B"),
+                                            std::string("/models/qwen3-asr-1.7b")}) {
+                std::error_code ec;
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) ||
+                    fs::is_regular_file(cand + "/model-00001-of-00002.safetensors", ec)) { dir = cand; break; }
+            }
+            if (!dir.empty()) {
+                auto m = std::make_unique<Qwen3AsrNpuModel>();
+                if (m->load_dir(dir, &shared_xdna)) { asr_17b_model = std::move(m); ok = true; }
+            } else {
+                fprintf(stderr, "[helios-npu] Note: qwen3-asr-1.7b safetensors not found under %s/qwen3-asr-1.7b\n", cfg.models_dir.c_str());
+            }
+        } else if (id == "ecapa-tdnn-diarize") {
+            if (diarize_model && diarize_model->loaded) return true;
+            namespace fs = std::filesystem;
+            std::string dir;
+            for (const std::string& cand : {cfg.models_dir + "/ecapa-tdnn-diarize",
+                                            cfg.models_dir + "/ecapa-voxceleb",
+                                            std::string("/models/npu/ecapa-tdnn-diarize"),
+                                            std::string("/models/ecapa-voxceleb")}) {
+                std::error_code ec;
+                if (fs::is_regular_file(cand + "/model.safetensors", ec)) { dir = cand; break; }
+            }
+            if (!dir.empty()) {
+                auto m = std::make_unique<EcapaTdnnModel>();
+                if (m->load_dir(dir)) { diarize_model = std::move(m); ok = true; }
+            } else {
+                fprintf(stderr, "[helios-npu] Note: ecapa-tdnn-diarize safetensors not found under %s/ecapa-tdnn-diarize\n", cfg.models_dir.c_str());
             }
         } else if (id == "qwen3-tts") {
             if (tts_model && tts_model->loaded) return true;
@@ -476,6 +539,8 @@ struct NpuManager {
         else if (id == "decider-0.8b" && decider_model) { decider_model.reset(); did = true; }
         else if (id == "qwen3.5-2b" && chat2b_model) { chat2b_model.reset(); did = true; }
         else if (id == "qwen3-asr-0.6b" && asr_model) { asr_model.reset(); did = true; }
+        else if (id == "qwen3-asr-1.7b" && asr_17b_model) { asr_17b_model.reset(); did = true; }
+        else if (id == "ecapa-tdnn-diarize" && diarize_model) { diarize_model.reset(); did = true; }
         else if (id == "qwen3-tts" && tts_model) { tts_model.reset(); did = true; }
         else if (id == "flux2-klein-4b" && flux2_model) { flux2_model.reset(); did = true; }
         if (did) {
@@ -585,6 +650,8 @@ struct NpuManager {
         decider_model.reset();
         chat2b_model.reset();
         asr_model.reset();
+        asr_17b_model.reset();
+        diarize_model.reset();
         tts_model.reset();
         flux2_model.reset();
 
@@ -1042,19 +1109,37 @@ struct NpuManager {
         return {200, "application/json", oss.str()};
     }
 
-    // Execute Phase 3 OpenAI /v1/audio/transcriptions for qwen3-asr-0.6b on NORMAL-priority NPU queue
+    std::string preferred_asr_model() const {
+        if (can_serve_model("qwen3-asr-1.7b")) return "qwen3-asr-1.7b";
+        if (can_serve_model("qwen3-asr-0.6b")) return "qwen3-asr-0.6b";
+        if (has_model("qwen3-asr-1.7b")) return "qwen3-asr-1.7b";
+        return "qwen3-asr-0.6b";
+    }
+
+    // Execute OpenAI /v1/audio/transcriptions for qwen3-asr-1.7b / qwen3-asr-0.6b
+    // with optional native ECAPA-TDNN speaker diarization (diarize=true or response_format=diarized_json)
     NpuHttpResponse execute_transcriptions(const std::string& requested_model,
                                            const std::string& wav_bytes,
                                            const std::string& language,
                                            const std::string& prompt,
-                                           const std::string& response_format) {
+                                           const std::string& response_format,
+                                           bool diarize = false,
+                                           int num_speakers = 0,
+                                           int min_speakers = 1,
+                                           int max_speakers = 8) {
         if (device.breaker.is_open()) {
             return {503, "application/json",
                     "{\"error\":{\"type\":\"npu_circuit_open\",\"message\":\"NPU isolated after repeated hardware faults: " +
                     esc(device.breaker.last_error()) + "\"}}"};
         }
-        std::string target = requested_model.empty() ? "qwen3-asr-0.6b" : requested_model;
-        if (!has_model(target) || target != "qwen3-asr-0.6b") {
+        if (response_format == "diarized_json") diarize = true;
+
+        std::string target = requested_model.empty() ? preferred_asr_model() : to_lower_trim(requested_model);
+        if (target == "qwen3-asr") target = preferred_asr_model();
+        if (target != "qwen3-asr-0.6b" && target != "qwen3-asr-1.7b") {
+            return dispatch_endpoint("/v1/audio/transcriptions", target, NpuModelKind::ASR);
+        }
+        if (!has_model(target)) {
             return dispatch_endpoint("/v1/audio/transcriptions", target, NpuModelKind::ASR);
         }
         if (wav_bytes.empty()) {
@@ -1065,20 +1150,112 @@ struct NpuManager {
         }
 
         ScopedModelUse use_guard(this, target);
+        std::unique_ptr<ScopedModelUse> diar_guard;
+        if (diarize && has_model("ecapa-tdnn-diarize")) {
+            diar_guard = std::make_unique<ScopedModelUse>(this, "ecapa-tdnn-diarize");
+        }
+
         Qwen3AsrNpuModel::TranscribeResult tr;
+        struct DiarizedTurn {
+            int         id = 0;
+            std::string speaker;
+            double      start = 0.0;
+            double      end = 0.0;
+            std::string text;
+        };
+        std::vector<DiarizedTurn> turns;
+        std::vector<std::string> speakers;
+        double diarize_ms = 0.0;
+        bool used_neural_diarize = false;
         std::string err;
         bool ready = false;
         bool ok = false;
-        scheduler.run_sync(NpuPriority::NORMAL, "qwen3-asr", [&]() {
-            if (!asr_model || !asr_model->loaded) load_model_by_id(target, true);
-            if (!asr_model || !asr_model->loaded) return;
+
+        scheduler.run_sync(NpuPriority::NORMAL, target.c_str(), [&]() {
+            Qwen3AsrNpuModel* mdl = nullptr;
+            if (target == "qwen3-asr-1.7b") {
+                if (!asr_17b_model || !asr_17b_model->loaded) load_model_by_id("qwen3-asr-1.7b", true);
+                mdl = (asr_17b_model && asr_17b_model->loaded) ? asr_17b_model.get() : nullptr;
+            } else {
+                if (!asr_model || !asr_model->loaded) load_model_by_id("qwen3-asr-0.6b", true);
+                mdl = (asr_model && asr_model->loaded) ? asr_model.get() : nullptr;
+            }
+            if (!mdl) return;
             ready = true;
-            ok = asr_model->transcribe_audio(reinterpret_cast<const uint8_t*>(wav_bytes.data()),
-                                             wav_bytes.size(), language, prompt, tr, err);
+
+            if (!diarize) {
+                ok = mdl->transcribe_audio(reinterpret_cast<const uint8_t*>(wav_bytes.data()),
+                                           wav_bytes.size(), language, prompt, tr, err);
+                return;
+            }
+
+            // Native speaker diarization pipeline: decode once -> VAD + ECAPA-TDNN -> transcribe per speaker turn
+            std::vector<float> pcm;
+            double dur = 0.0;
+            if (!Qwen3AsrNpuModel::decode_audio_to_pcm16k(
+                    reinterpret_cast<const uint8_t*>(wav_bytes.data()), wav_bytes.size(), pcm, dur, err)) {
+                return;
+            }
+
+            if (!diarize_model || !diarize_model->loaded) {
+                load_model_by_id("ecapa-tdnn-diarize", true);
+            }
+            EcapaTdnnModel fallback_diar;
+            if (!diarize_model || !diarize_model->loaded) {
+                fallback_diar.init_tables();
+            }
+            const EcapaTdnnModel& dmod = (diarize_model && diarize_model->loaded) ? *diarize_model : fallback_diar;
+
+            DiarizeOptions dopts;
+            dopts.num_speakers = std::max(0, num_speakers);
+            dopts.min_speakers = std::max(1, min_speakers);
+            dopts.max_speakers = std::max(dopts.min_speakers, max_speakers);
+            auto dres = dmod.diarize_pcm16k(pcm.data(), int(pcm.size()), dopts);
+            diarize_ms = dres.diarize_ms;
+            used_neural_diarize = dres.used_neural_embeddings;
+            speakers = dres.speakers;
+
+            tr = Qwen3AsrNpuModel::TranscribeResult{};
+            tr.duration_sec = dur;
+            int seg_id = 0;
+            for (const auto& seg : dres.segments) {
+                int len = seg.end_sample - seg.start_sample;
+                if (len <= 0) continue;
+                Qwen3AsrNpuModel::TranscribeResult sr;
+                mdl->transcribe_pcm16k(pcm.data() + seg.start_sample, len, language, prompt, sr);
+                if (tr.language.empty() && !sr.language.empty()) tr.language = sr.language;
+                tr.enc_ms += sr.enc_ms;
+                tr.prefill_ms += sr.prefill_ms;
+                tr.decode_ms += sr.decode_ms;
+                tr.audio_tokens += sr.audio_tokens;
+                tr.decoded_tokens += sr.decoded_tokens;
+                if (sr.text.empty()) continue;
+
+                // Merge consecutive transcribed turns if same speaker after dropping empty silence turns
+                if (!turns.empty() && turns.back().speaker == seg.speaker && (seg.start_sec - turns.back().end) < 1.5) {
+                    turns.back().end = seg.end_sec;
+                    turns.back().text += " " + sr.text;
+                } else {
+                    turns.push_back({seg_id++, seg.speaker, seg.start_sec, seg.end_sec, sr.text});
+                }
+            }
+            // Build full concatenated text & refresh active speakers list from non-empty turns
+            std::vector<std::string> active_spk;
+            for (const auto& t : turns) {
+                if (!tr.text.empty()) tr.text += "\n";
+                tr.text += t.speaker + ": " + t.text;
+                if (std::find(active_spk.begin(), active_spk.end(), t.speaker) == active_spk.end()) {
+                    active_spk.push_back(t.speaker);
+                }
+            }
+            if (!active_spk.empty()) speakers = std::move(active_spk);
+            ok = true;
         });
+
         if (!ready) {
             return {503, "application/json",
-                    "{\"error\":{\"type\":\"weights_not_loaded\",\"model\":\"qwen3-asr-0.6b\",\"message\":\"qwen3-asr-0.6b safetensors not found under --npu-dir\"}}"};
+                    "{\"error\":{\"type\":\"weights_not_loaded\",\"model\":\"" + esc(target) +
+                    "\",\"message\":\"" + esc(target) + " safetensors not found under --npu-dir\"}}"};
         }
         if (!ok) {
             return {400, "application/json", "{\"error\":{\"message\":\"" + esc(err) + "\"}}"};
@@ -1087,10 +1264,38 @@ struct NpuManager {
         if (response_format == "text") {
             return {200, "text/plain; charset=utf-8", tr.text + "\n"};
         }
+
         std::ostringstream oss;
-        oss << std::setprecision(4);
-        if (response_format == "verbose_json") {
-            oss << "{\"task\":\"transcribe\",\"language\":\"" << esc(tr.language)
+        oss << std::fixed << std::setprecision(3);
+        if (diarize) {
+            oss << "{\"task\":\"transcribe\",\"model\":\"" << esc(target)
+                << "\",\"language\":\"" << esc(tr.language)
+                << "\",\"duration\":" << tr.duration_sec
+                << ",\"diarized\":true,\"diarizer\":\"" << (used_neural_diarize ? "ecapa-tdnn-voxceleb" : "spectral-fallback") << "\""
+                << ",\"speakers\":[";
+            for (size_t i = 0; i < speakers.size(); ++i) {
+                if (i) oss << ",";
+                oss << "\"" << esc(speakers[i]) << "\"";
+            }
+            oss << "],\"segments\":[";
+            for (size_t i = 0; i < turns.size(); ++i) {
+                if (i) oss << ",";
+                oss << "{\"id\":" << turns[i].id
+                    << ",\"speaker\":\"" << esc(turns[i].speaker)
+                    << "\",\"start\":" << turns[i].start
+                    << ",\"end\":" << turns[i].end
+                    << ",\"text\":\"" << esc(turns[i].text) << "\"}";
+            }
+            oss << "],\"text\":\"" << esc(tr.text) << "\""
+                << ",\"timings\":{\"diarize_ms\":" << diarize_ms
+                << ",\"enc_ms\":" << tr.enc_ms
+                << ",\"prefill_ms\":" << tr.prefill_ms
+                << ",\"decode_ms\":" << tr.decode_ms
+                << ",\"audio_tokens\":" << tr.audio_tokens
+                << ",\"decoded_tokens\":" << tr.decoded_tokens << "}}";
+        } else if (response_format == "verbose_json") {
+            oss << "{\"task\":\"transcribe\",\"model\":\"" << esc(target)
+                << "\",\"language\":\"" << esc(tr.language)
                 << "\",\"duration\":" << tr.duration_sec
                 << ",\"text\":\"" << esc(tr.text) << "\""
                 << ",\"timings\":{\"enc_ms\":" << tr.enc_ms
@@ -1099,7 +1304,7 @@ struct NpuManager {
                 << ",\"audio_tokens\":" << tr.audio_tokens
                 << ",\"decoded_tokens\":" << tr.decoded_tokens << "}}";
         } else {
-            oss << "{\"text\":\"" << esc(tr.text) << "\"}";
+            oss << "{\"text\":\"" << esc(tr.text) << "\",\"model\":\"" << esc(target) << "\"}";
         }
         return {200, "application/json", oss.str()};
     }

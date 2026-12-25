@@ -23,15 +23,15 @@
 namespace halo::npu {
 
 // ============================================================================
-// Phase 3: Embedded Qwen3-ASR-0.6B on Shared XDNA2 NPU + Zen 5 AVX-512
+// Phase 3: Embedded Qwen3-ASR (0.6B & 1.7B) on Shared XDNA2 NPU + Zen 5 AVX-512
 //
-// 100% open-source weights (Qwen/Qwen3-ASR-0.6B Apache-2.0 safetensors):
+// 100% open-source weights (Qwen/Qwen3-ASR-0.6B & Qwen/Qwen3-ASR-1.7B Apache-2.0):
 //  - Built-in WAV parser (16/24/32-bit PCM & 32-bit IEEE float, mono/stereo)
-//    + Hann-windowed sinc resampler to 16 kHz
+//    + Hann-windowed sinc resampler to 16 kHz (+ ffmpeg fallback for MP3/M4A/OGG/FLAC)
 //  - Exact Whisper 128-mel spectrogram (n_fft=400, hop=160, Slaney mel bank)
 //  - 3-layer Conv2D downsampler (480 ch, k=3, s=2, p=1) accelerated on XDNA2
-//  - 18-layer AuT audio encoder (d=896, 14H, ffn=3584, windowed attention) on XDNA2
-//  - 28-layer Qwen3-0.6B decoder (prefill on XDNA2, T=1 decode on Q4_0 AVX-512)
+//  - 18L (0.6B, d=896) or 24L (1.7B, d=1024) AuT audio encoder on XDNA2
+//  - 28L Qwen3 decoder (d=1024/2048; prefill on XDNA2, T=1 decode on Q4_0 AVX-512)
 // ============================================================================
 struct Qwen3AsrNpuModel {
     static constexpr int SR           = 16000;
@@ -40,23 +40,26 @@ struct Qwen3AsrNpuModel {
     static constexpr int N_MELS       = 128;
     static constexpr int N_FREQ       = N_FFT / 2 + 1; // 201
     static constexpr int CONV_CH      = 480;
-    static constexpr int ENC_LAYERS   = 18;
-    static constexpr int ENC_DIM      = 896;
-    static constexpr int ENC_HEADS    = 14;
     static constexpr int ENC_HD       = 64;
-    static constexpr int ENC_FFN      = 3584;
     static constexpr int N_WINDOW     = 50;
     static constexpr int N_WIN_INFER  = 800;
     static constexpr int MAX_SRC_POS  = 1500;
 
-    static constexpr int DEC_LAYERS   = 28;
-    static constexpr int DEC_DIM      = 1024;
-    static constexpr int DEC_Q_HEADS  = 16;
-    static constexpr int DEC_KV_HEADS = 8;
     static constexpr int DEC_HD       = 128;
-    static constexpr int DEC_FFN      = 3072;
     static constexpr float DEC_EPS    = 1e-6f;
     static constexpr float ROPE_THETA = 1000000.0f;
+
+    // Runtime dimensions auto-detected from safetensors shapes (0.6B or 1.7B)
+    int ENC_LAYERS   = 18;
+    int ENC_DIM      = 896;
+    int ENC_HEADS    = 14;
+    int ENC_FFN      = 3584;
+    int DEC_LAYERS   = 28;
+    int DEC_DIM      = 1024;
+    int DEC_Q_HEADS  = 16;
+    int DEC_KV_HEADS = 8;
+    int DEC_FFN      = 3072;
+    std::string model_label = "qwen3-asr-0.6b";
 
     static constexpr int32_t TOK_EOT         = 151643;
     static constexpr int32_t TOK_IM_START    = 151644;
@@ -258,10 +261,43 @@ struct Qwen3AsrNpuModel {
         return true;
     }
 
+    bool detect_dims_from_safetensors(const SafetensorsArchive& st) {
+        auto get_shape = [&](const std::string& k) -> const std::vector<int64_t>* {
+            auto it = st.tensors.find(k);
+            return (it != st.tensors.end()) ? &it->second.shape : nullptr;
+        };
+        const auto* co = get_shape("thinker.audio_tower.conv_out.weight");
+        const auto* e0 = get_shape("thinker.audio_tower.layers.0.fc1.weight");
+        const auto* em = get_shape("thinker.model.embed_tokens.weight");
+        const auto* dq = get_shape("thinker.model.layers.0.self_attn.q_proj.weight");
+        const auto* dk = get_shape("thinker.model.layers.0.self_attn.k_proj.weight");
+        const auto* dg = get_shape("thinker.model.layers.0.mlp.gate_proj.weight");
+        if (!co || co->size() < 2 || !e0 || e0->size() < 2 || !em || em->size() < 2 ||
+            !dq || dq->size() < 2 || !dk || dk->size() < 2 || !dg || dg->size() < 2) {
+            return false;
+        }
+        ENC_DIM      = int((*co)[0]);
+        ENC_HEADS    = std::max(1, ENC_DIM / ENC_HD);
+        ENC_FFN      = int((*e0)[0]);
+        DEC_DIM      = int((*em)[1]);
+        DEC_Q_HEADS  = std::max(1, int((*dq)[0]) / DEC_HD);
+        DEC_KV_HEADS = std::max(1, int((*dk)[0]) / DEC_HD);
+        DEC_FFN      = int((*dg)[0]);
+
+        int nl_enc = 0;
+        while (st.tensors.count("thinker.audio_tower.layers." + std::to_string(nl_enc) + ".fc1.weight")) nl_enc++;
+        int nl_dec = 0;
+        while (st.tensors.count("thinker.model.layers." + std::to_string(nl_dec) + ".input_layernorm.weight")) nl_dec++;
+        if (nl_enc <= 0 || nl_dec <= 0) return false;
+        ENC_LAYERS = nl_enc;
+        DEC_LAYERS = nl_dec;
+        model_label = (DEC_DIM >= 2048 || ENC_LAYERS >= 24) ? "qwen3-asr-1.7b" : "qwen3-asr-0.6b";
+        return true;
+    }
+
     bool load_dir(const std::string& model_dir, Xdna1024Engine* engine) {
         xdna = engine;
         auto t0 = std::chrono::steady_clock::now();
-        init_tables();
 
         if (!load_hf_bpe_tokenizer(model_dir, tok)) {
             fprintf(stderr, "[helios-npu] ASR failed to load tokenizer from %s\n", model_dir.c_str());
@@ -272,6 +308,11 @@ struct Qwen3AsrNpuModel {
             fprintf(stderr, "[helios-npu] ASR failed to load safetensors from %s\n", model_dir.c_str());
             return false;
         }
+        if (!detect_dims_from_safetensors(st)) {
+            fprintf(stderr, "[helios-npu] ASR could not detect encoder/decoder dimensions from %s\n", model_dir.c_str());
+            return false;
+        }
+        init_tables();
 
         // 1. Conv2D downsampler + conv_out
         if (!st.read_f32("thinker.audio_tower.conv2d1.weight", conv1_w) ||
@@ -373,8 +414,8 @@ struct Qwen3AsrNpuModel {
 
         loaded = true;
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[helios-npu] Loaded qwen3-asr-0.6b (18L AuT + 28L Qwen3-0.6B, vocab=%d) in %.1f ms\n",
-                vocab_size, ms);
+        fprintf(stderr, "[helios-npu] Loaded %s (%dL AuT d=%d + %dL Qwen3 d=%d, vocab=%d) in %.1f ms\n",
+                model_label.c_str(), ENC_LAYERS, ENC_DIM, DEC_LAYERS, DEC_DIM, vocab_size, ms);
         return true;
     }
 
@@ -1197,52 +1238,47 @@ struct Qwen3AsrNpuModel {
         return true;
     }
 
-    // Accepts native WAV directly (zero overhead) OR any ffmpeg-supported format (.mp3/.m4a/.ogg/.flac/.webm)
-    bool transcribe_audio(const uint8_t* audio_bytes, size_t audio_len,
-                          const std::string& language_hint,
-                          const std::string& prompt_hint,
-                          TranscribeResult& out, std::string& err) {
+    // Decode native WAV or ffmpeg-supported audio (.mp3/.m4a/.ogg/.flac/.webm) to 16 kHz mono float32 PCM
+    static bool decode_audio_to_pcm16k(const uint8_t* audio_bytes, size_t audio_len,
+                                       std::vector<float>& pcm_out, double& duration_sec,
+                                       std::string& err) {
         if (audio_len >= 12 &&
             std::memcmp(audio_bytes, "RIFF", 4) == 0 &&
             std::memcmp(audio_bytes + 8, "WAVE", 4) == 0) {
-            return transcribe_wav(audio_bytes, audio_len, language_hint, prompt_hint, out, err);
+            return decode_wav_16k(audio_bytes, audio_len, pcm_out, duration_sec, err);
         }
         std::vector<uint8_t> wav_buf;
         if (!transcode_to_wav_ffmpeg(audio_bytes, audio_len, wav_buf, err)) return false;
-        return transcribe_wav(wav_buf.data(), wav_buf.size(), language_hint, prompt_hint, out, err);
+        return decode_wav_16k(wav_buf.data(), wav_buf.size(), pcm_out, duration_sec, err);
     }
 
-    // ---- Top-Level WAV Transcription (with automatic 30s chunking for long audio) ----
-    bool transcribe_wav(const uint8_t* wav_bytes, size_t wav_len,
-                        const std::string& language_hint,
-                        const std::string& prompt_hint,
-                        TranscribeResult& out, std::string& err) {
-        std::vector<float> pcm;
-        double dur = 0.0;
-        if (!decode_wav_16k(wav_bytes, wav_len, pcm, dur, err)) return false;
-
+    // Transcribe an arbitrary-length 16 kHz mono float32 PCM buffer (with automatic 30s chunking)
+    bool transcribe_pcm16k(const float* pcm, int total_samples,
+                           const std::string& language_hint,
+                           const std::string& prompt_hint,
+                           TranscribeResult& out) {
         std::string forced_lang = canonicalize_language(language_hint);
         out = TranscribeResult{};
-        out.duration_sec = dur;
+        out.duration_sec = double(total_samples) / double(SR);
+        if (total_samples <= 0) return true;
 
         const int max_chunk_samples = 30 * SR; // 30s chunks
         int offset = 0;
-        const int total = int(pcm.size());
-        while (offset < total) {
-            int end = std::min(total, offset + max_chunk_samples);
+        while (offset < total_samples) {
+            int end = std::min(total_samples, offset + max_chunk_samples);
             // If more audio remains, pick lowest-energy 100ms split point in [end - 2s, end]
-            if (end < total && end - offset > 4 * SR) {
+            if (end < total_samples && end - offset > 4 * SR) {
                 int search_lo = std::max(offset + 5 * SR, end - 2 * SR);
                 int win = SR / 10; // 100ms
                 float best_e = 1e30f;
                 int best_pos = end;
                 for (int p = search_lo; p + win <= end; p += win / 2) {
-                    float e = dot_f32_simd(pcm.data() + p, pcm.data() + p, win);
+                    float e = dot_f32_simd(pcm + p, pcm + p, win);
                     if (e < best_e) { best_e = e; best_pos = p + win / 2; }
                 }
                 end = best_pos;
             }
-            auto cr = transcribe_chunk(pcm.data() + offset, end - offset, forced_lang, prompt_hint, 512);
+            auto cr = transcribe_chunk(pcm + offset, end - offset, forced_lang, prompt_hint, 512);
             if (!cr.text.empty()) {
                 if (!out.text.empty()) out.text += " ";
                 out.text += cr.text;
@@ -1256,6 +1292,28 @@ struct Qwen3AsrNpuModel {
             offset = end;
         }
         return true;
+    }
+
+    // Accepts native WAV directly (zero overhead) OR any ffmpeg-supported format (.mp3/.m4a/.ogg/.flac/.webm)
+    bool transcribe_audio(const uint8_t* audio_bytes, size_t audio_len,
+                          const std::string& language_hint,
+                          const std::string& prompt_hint,
+                          TranscribeResult& out, std::string& err) {
+        std::vector<float> pcm;
+        double dur = 0.0;
+        if (!decode_audio_to_pcm16k(audio_bytes, audio_len, pcm, dur, err)) return false;
+        return transcribe_pcm16k(pcm.data(), int(pcm.size()), language_hint, prompt_hint, out);
+    }
+
+    // ---- Top-Level WAV Transcription (with automatic 30s chunking for long audio) ----
+    bool transcribe_wav(const uint8_t* wav_bytes, size_t wav_len,
+                        const std::string& language_hint,
+                        const std::string& prompt_hint,
+                        TranscribeResult& out, std::string& err) {
+        std::vector<float> pcm;
+        double dur = 0.0;
+        if (!decode_wav_16k(wav_bytes, wav_len, pcm, dur, err)) return false;
+        return transcribe_pcm16k(pcm.data(), int(pcm.size()), language_hint, prompt_hint, out);
     }
 };
 
