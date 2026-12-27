@@ -1450,7 +1450,7 @@ static void test_resume_prompt_lookup_and_adaptive_draft() {
     cm.observe_step(false, 2, 300.0f);
     // Observe d=1 as well (45ms -> slope = 9.5ms/draft)
     for (int i = 0; i < 4; ++i) cm.observe_step(false, 1, 45.0f);
-    float est[5] = {};
+    float est[halo::DraftCostModel::kMaxSingleDepth + 1] = {};
     cm.get_costs(false, est);
     assert(est[1] > 44.0f && est[1] < 46.0f);
     assert(est[2] > 53.0f && est[2] < 56.0f);
@@ -1480,7 +1480,7 @@ static void test_resume_prompt_lookup_and_adaptive_draft() {
         for (int i = 0; i < 3; ++i) cm_cold.observe_step(false, 2, 340.0f);
         for (int i = 0; i < 36; ++i) cm_cold.observe_step(false, 1, 150.0f);
         assert(cm_cold.observations(false, 2) == 0);
-        float c2[5] = {};
+        float c2[halo::DraftCostModel::kMaxSingleDepth + 1] = {};
         cm_cold.get_costs(false, c2);
         assert(c2[2] < 200.0f); // re-estimated from warm d=1 prior ratio, not stuck at 340ms!
     }
@@ -4877,6 +4877,8 @@ static void test_mxfp4_and_muse_nemochonk_templates_and_parsers() {
         assert(np.find("[AVAILABLE_TOOLS]") != std::string::npos);
         assert(np.find("[MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS]") != std::string::npos);
         assert(np.find("[INST]Call get_weather for Seattle.[/INST]") != std::string::npos);
+        std::string np_off = halo::format_nemochonk_prompt(msgs, false, {}, "auto", "", "off", "");
+        assert(np_off.find("[MODEL_SETTINGS]{\"reasoning_effort\":\"none\"}[/MODEL_SETTINGS]") != std::string::npos);
 
         std::string raw_m = "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Seattle\"}";
         std::string cleaned;

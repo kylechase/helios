@@ -1700,9 +1700,11 @@ __global__ void k_hc_split_silu_fp16_in(
 {
     int t = blockIdx.x, tid = threadIdx.x;
     int stride = lr + hc;
-    float v = __half2float(lo_inj_fp16[size_t(t) * stride + tid]);
-    if (lo_inj_f32) lo_inj_f32[size_t(t) * stride + tid] = v;
-    lo_fp16[size_t(t) * lr + tid] = __float2half(v / (1.0f + expf(-v)));
+    for (int i = tid; i < lr; i += blockDim.x) {
+        float v = __half2float(lo_inj_fp16[size_t(t) * stride + i]);
+        if (lo_inj_f32) lo_inj_f32[size_t(t) * stride + i] = v;
+        lo_fp16[size_t(t) * lr + i] = __float2half(v / (1.0f + expf(-v)));
+    }
     if (lo_inj_f32 && tid < hc) {
         lo_inj_f32[size_t(t) * stride + lr + tid] = __half2float(lo_inj_fp16[size_t(t) * stride + lr + tid]);
     }
@@ -6329,7 +6331,7 @@ struct MtpChainParams {
     float top_p;
     float min_p;
     int32_t top_k;
-    float u[4];
+    float u[8];
 };
 
 __global__ void k_mtp_pick_and_embed(

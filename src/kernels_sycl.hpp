@@ -7618,7 +7618,7 @@ struct MtpChainParams {
     float top_p;
     float min_p;
     int32_t top_k;
-    float u[4];
+    float u[8];
 };
 
 inline void k_mtp_pick_and_embed(sycl::queue& _q, dim3 _grid, dim3 _block,

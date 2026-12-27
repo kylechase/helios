@@ -197,7 +197,7 @@ struct Qwen4Engine {
 
     int32_t* d_pos0 = nullptr, *d_pos1 = nullptr;
     int32_t* d_mtp_slot = nullptr, *d_mtp_slot1 = nullptr;
-    int32_t* d_mtp_slots = nullptr, *d_mtp_slots1 = nullptr; // [4] per-step KV slots for GPU-chained MTP
+    int32_t* d_mtp_slots = nullptr, *d_mtp_slots1 = nullptr; // [8] per-step KV slots for GPU-chained MTP
     MtpChainParams* d_mtp_params = nullptr;                  // [2] greedy/sampled chain params (slot 0 & 1)
     int32_t* d_mtp_picked = nullptr, *h_mtp_picked = nullptr; // [8] picked draft_idx per chained step
     uint8_t* d_draft_tok_emb = nullptr;                      // GPU copy of draft_n_vocab rows of token_embd
@@ -206,7 +206,7 @@ struct Qwen4Engine {
     hipGraphExec_t decode_graphs_s1[MAX_VERIFY + 1][2][4] = {};
     hipGraphExec_t mtp_graph[2] = {};
     hipGraphExec_t mtp_s1_graph[2] = {};
-    hipGraphExec_t mtp_chain_graph[2][5][2] = {}; // [sid][K in 2..4][sp_m]
+    hipGraphExec_t mtp_chain_graph[2][MAX_VERIFY][2] = {}; // [sid][K in 2..7][sp_m]
     float draft_temp_scale = 0.75f;
     hipGraphExec_t dual_graphs[4][4][2][2] = {};
     hipGraphExec_t mtp_2slot_graph = nullptr;
@@ -910,8 +910,8 @@ struct Qwen4Engine {
         HIP_CHECK(hipMalloc(&d_pos1, sizeof(int32_t)));
         HIP_CHECK(hipMalloc(&d_mtp_slot, sizeof(int32_t)));
         HIP_CHECK(hipMalloc(&d_mtp_slot1, sizeof(int32_t)));
-        HIP_CHECK(hipMalloc(&d_mtp_slots, 4 * sizeof(int32_t)));
-        HIP_CHECK(hipMalloc(&d_mtp_slots1, 4 * sizeof(int32_t)));
+        HIP_CHECK(hipMalloc(&d_mtp_slots, 8 * sizeof(int32_t)));
+        HIP_CHECK(hipMalloc(&d_mtp_slots1, 8 * sizeof(int32_t)));
         HIP_CHECK(hipMalloc(&d_mtp_params, 2 * sizeof(MtpChainParams)));
         HIP_CHECK(hipMalloc(&d_mtp_picked, 8 * sizeof(int32_t)));
         HIP_CHECK(hipHostMalloc(&h_mtp_picked, 8 * sizeof(int32_t)));
@@ -2029,41 +2029,44 @@ struct Qwen4Engine {
             // Direct FP16 pipeline: d_xn_fp16 ALREADY holds normalized xn (no FP32 d_xn written/read!)
             int N_dn = int(w_down_inj.N);
             float* out_f32_ptr = write_f32 ? mixed_out : nullptr;
-            auto launch_hc_up_wmma = [&]() {
-                k_hc_split_silu_fp16_in<<<T, 256, 0, stream>>>(d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0);
+            auto launch_hc_up_wmma_lr = [&]<int LR>() {
                 dim3 ug(n_embd / 64, (T + 63) / 64);
                 if (w_up.type == GGML_HALO_Q8_0) {
-                    k_hc_up_gated_mean_wmma_q8_tiled<<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    k_hc_up_gated_mean_wmma_q8_tiled<LR><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 } else if (w_up.type == GGML_HALO_Q4_0_64) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<3><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    k_hc_up_gated_mean_wmma_q4_tiled<3, LR><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 } else if (w_up.type == GGML_HALO_Q4_1_64) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<2><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    k_hc_up_gated_mean_wmma_q4_tiled<2, LR><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 } else if (w_up.type == GGML_HALO_Q4_1) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<1><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    k_hc_up_gated_mean_wmma_q4_tiled<1, LR><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 } else {
-                    k_hc_up_gated_mean_wmma_q4_tiled<0><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
+                    k_hc_up_gated_mean_wmma_q4_tiled<0, LR><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
                 }
+            };
+            auto launch_hc_up_wmma = [&]() {
+                k_hc_split_silu_fp16_in<<<T, 256, 0, stream>>>(d_y_fp16, has_inj ? d_lo_inj : nullptr, d_w_fp16, hc_lr, has_inj ? hc : 0);
+                if (hc_lr == 320) launch_hc_up_wmma_lr.template operator()<320>();
+                else              launch_hc_up_wmma_lr.template operator()<256>();
                 last_q8_src = nullptr; last_q8t_src = nullptr;
                 last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
             };
-            bool up_wmma_ok = (w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) && hc == 4 && hc_lr == 256;
-            if (w_down_inj.type == GGML_HALO_Q8_0 && up_wmma_ok && hc_dim == 8192 && T >= 64) {
+            bool up_wmma_ok = (w_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(w_up.type)) && hc == 4 && (hc_lr == 256 || hc_lr == 320);
+            if (w_down_inj.type == GGML_HALO_Q8_0 && up_wmma_ok && hc_dim == 8192 && hc_lr == 256 && T >= 64) {
                 // Single-pass FUSED W8A8 INT8-WMMA HC down_inject + SiLU (r-outer, 2x matrix-core rate!)
                 k_hc_down_inj_w8a8_256x32<<<(T + 31) / 32, 256, 0, stream>>>(
                     w_down_inj.ptr, w_down_inj.row_bytes, d_xn_fp16, d_w_fp16,
                     has_inj ? d_lo_inj : nullptr, T, hc_dim, inv_hc, has_inj);
-                dim3 ug(n_embd / 64, (T + 63) / 64);
-                if (w_up.type == GGML_HALO_Q8_0) {
-                    k_hc_up_gated_mean_wmma_q8_tiled<<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                } else if (w_up.type == GGML_HALO_Q4_0_64) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<3><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                } else if (w_up.type == GGML_HALO_Q4_1_64) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<2><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                } else if (w_up.type == GGML_HALO_Q4_1) {
-                    k_hc_up_gated_mean_wmma_q4_tiled<1><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                } else {
-                    k_hc_up_gated_mean_wmma_q4_tiled<0><<<ug, 256, 0, stream>>>(w_up.ptr, w_up.row_bytes, d_w_fp16, d_xn_fp16, out_f32_ptr, d_x_fp16, n_embd, T);
-                }
+                launch_hc_up_wmma_lr.template operator()<256>();
+                last_q8_src = nullptr; last_q8t_src = nullptr;
+                last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
+                return;
+            }
+            if (w_down_inj.type == GGML_HALO_Q8_0 && up_wmma_ok && hc_dim == 10240 && hc_lr == 320 && T >= 64) {
+                // FUSED W8A8 INT8-WMMA HC down_inject + SiLU for Qwen3.8-Flash-Next (hc_lr=320, 2x160 tiles)
+                k_hc_down_inj_w8a8_tile160x32<<<dim3((T + 31) / 32, 2), 256, 0, stream>>>(
+                    w_down_inj.ptr, w_down_inj.row_bytes, d_xn_fp16, d_w_fp16,
+                    has_inj ? d_lo_inj : nullptr, T, hc_dim, inv_hc, has_inj);
+                launch_hc_up_wmma_lr.template operator()<320>();
                 last_q8_src = nullptr; last_q8t_src = nullptr;
                 last_fp16_src = mixed_out; last_fp16_K = n_embd; last_fp16_T = T;
                 return;
@@ -2879,7 +2882,7 @@ struct Qwen4Engine {
                 prof_qsa_idx += sync_ms(tp);
 
                 bool q_direct_fp16 = (!save_snaps && active_lora_idx < 0 && T >= 64 && ggml_is_halo_q4(L.wq.type) && (L.wq.K % 64 == 0));
-                bool gate_in_qfull = (q_direct_fp16 && !use_dev_pos && (!use_sparse || qsa_n_qh == 16));
+                bool gate_in_qfull = (q_direct_fp16 && !use_dev_pos && (!use_sparse || qsa_n_qh == 16 || qsa_n_qh == 24));
                 if (q_direct_fp16) {
                     // Run wk & wv FIRST so wq leaves its FP16 output intact in d_y_fp16
                     linear(L.wk, d_cur, d_k, T);
@@ -2906,22 +2909,28 @@ struct Qwen4Engine {
                     } else {
                         run_qsa_dense_prefill<float>(il, pos0_imm, T, sid, d_attn_out, gate_qfull);
                     }
-                } else if (use_sparse && T >= 64 && !use_dev_pos && qsa_n_qh == 16) {
+                } else if (use_sparse && T >= 64 && !use_dev_pos && (qsa_n_qh == 16 || qsa_n_qh == 24)) {
                     auto launch_sp = [&](auto* dst_ptr) {
                         using OT = std::remove_pointer_t<decltype(dst_ptr)>;
-                        if (kv_q8) {
-                            const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
-                            const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
-                            const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
-                            const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
-                            k_qsa_sparse_flash2_wmma_4q<true, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                                d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs, gate_qfull);
-                        } else {
-                            const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
-                            const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
-                            k_qsa_sparse_flash2_wmma_4q<false, OT><<<2 * ((T + 3) / 4), 256, 0, stream>>>(
-                                d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T, nullptr, nullptr, gate_qfull);
-                        }
+                        auto call_g = [&]<int G>() {
+                            constexpr int NQ = (G == 8) ? 4 : 2;
+                            int grid_x = 2 * ((T + NQ - 1) / NQ);
+                            if (kv_q8) {
+                                const int8_t* kq = (sid == 0) ? d_k_q8_caches[il] : s1_k_q8_caches[il];
+                                const int8_t* vq = (sid == 0) ? d_v_q8_caches[il] : s1_v_q8_caches[il];
+                                const __half* ks = (sid == 0) ? d_k_q8_scales[il] : s1_k_q8_scales[il];
+                                const __half* vs = (sid == 0) ? d_v_q8_scales[il] : s1_v_q8_scales[il];
+                                k_qsa_sparse_flash2_wmma_4q<true, OT, G><<<grid_x, 256, 0, stream>>>(
+                                    d_q, d_attn_gate, kq, vq, d_top_pools, dst_ptr, pos0_imm, T, ks, vs, gate_qfull);
+                            } else {
+                                const __half* kc = (sid == 0) ? d_k_caches[il] : s1_k_caches[il];
+                                const __half* vc = (sid == 0) ? d_v_caches[il] : s1_v_caches[il];
+                                k_qsa_sparse_flash2_wmma_4q<false, OT, G><<<grid_x, 256, 0, stream>>>(
+                                    d_q, d_attn_gate, kc, vc, d_top_pools, dst_ptr, pos0_imm, T, nullptr, nullptr, gate_qfull);
+                            }
+                        };
+                        if (qsa_n_qh == 24) call_g.template operator()<12>();
+                        else                call_g.template operator()<8>();
                     };
                     if (active_lora_idx < 0) { launch_sp(d_x_fp16); qsa_fp16_out = true; }
                     else                     { launch_sp(d_attn_out); }
@@ -2955,7 +2964,7 @@ struct Qwen4Engine {
             // Fused combine(attn_out) + ffn_hc_norm + ffn_hc_mix
             // In prefill (T > MAX_VERIFY), defer res_hc writeback and fuse MoE unpermute+reduce into the FFN combine!
             bool ffn_x_fp16_only = (T > MAX_VERIFY && active_lora_idx < 0 && !moe_offload_enabled &&
-                                    n_embd == 2048 && hc == 4 && hc_lr == 256 &&
+                                    (n_embd == 2048 || n_embd == 2560) && hc == 4 && (hc_lr == 256 || hc_lr == 320) &&
                                     (L.hc_ffn_up.type == GGML_HALO_Q8_0 || ggml_is_halo_q4(L.hc_ffn_up.type)) &&
                                     ggml_is_halo_q4(L.ffn_gate_exps.type) &&
                                     L.ffn_up_exps.type == L.ffn_gate_exps.type &&
@@ -4606,7 +4615,7 @@ struct Qwen4Engine {
     {
         int& mlen = (sid == 0) ? mtp_kv_len : s1_mtp_kv_len;
         int base_slot = mlen;
-        if (K <= 1 || K > 4 || !d_draft_tok_emb || (base_slot < 512 && base_slot + K - 1 >= 512)) {
+        if (K <= 1 || K >= MAX_VERIFY || !d_draft_tok_emb || (base_slot < 512 && base_slot + K - 1 >= 512)) {
             int32_t dt = tok_in;
             for (int d = 0; d < K; ++d) {
                 float c = 1.0f;
@@ -4624,7 +4633,8 @@ struct Qwen4Engine {
         HIP_CHECK(hipEventRecord(ev_tok_copied, stream));
         ev_tok_pending = true;
 
-        int32_t slots_h[4] = {base_slot, base_slot + 1, base_slot + 2, base_slot + 3};
+        int32_t slots_h[MAX_VERIFY] = {};
+        for (int d = 0; d < K; ++d) slots_h[d] = base_slot + d;
         mlen += K;
         int32_t* d_sl_arr = (sid == 0) ? d_mtp_slots : d_mtp_slots1;
         HIP_CHECK(hipMemcpyAsync(d_sl_arr, slots_h, size_t(K) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
@@ -5191,11 +5201,10 @@ struct ServerScheduler {
         if (draft_cost_model.total_observations(false) > 0) {
             float sc[DraftCostModel::kMaxSingleDepth + 1];
             draft_cost_model.get_costs(false, sc);
-            fprintf(stderr, "[draft-cal] single ms: d0=%.1f d1=%.1f(n=%d) d2=%.1f(n=%d) d3=%.1f(n=%d) d4=%.1f(n=%d)",
-                    sc[0], sc[1], draft_cost_model.observations(false, 1),
-                    sc[2], draft_cost_model.observations(false, 2),
-                    sc[3], draft_cost_model.observations(false, 3),
-                    sc[4], draft_cost_model.observations(false, 4));
+            fprintf(stderr, "[draft-cal] single ms: d0=%.1f", sc[0]);
+            for (int d = 1; d <= DraftCostModel::kMaxSingleDepth; ++d) {
+                fprintf(stderr, " d%d=%.1f(n=%d)", d, sc[d], draft_cost_model.observations(false, d));
+            }
             if (draft_cost_model.total_observations(true) > 0) {
                 float dc[DraftCostModel::kMaxDualDepth + 1];
                 draft_cost_model.get_costs(true, dc);
@@ -5785,7 +5794,7 @@ struct ServerScheduler {
 
         // 1. Zero-GPU-cost O(1) 3-gram history lookup with resume window (greedy + long-match sampled!)
         int lk = (!from_dflash && !s.constraint_enabled())
-               ? s.lookup.propose(hist, s.cur_tok, is_greedy, std::min(4, rem - 1), batch + 1, matched_start)
+               ? s.lookup.propose(hist, s.cur_tok, is_greedy, std::min(Qwen4Engine::MAX_VERIFY - 1, rem - 1), batch + 1, matched_start)
                : 0;
         if (from_dflash) {
             // already proposed by DFlash2
@@ -5798,16 +5807,19 @@ struct ServerScheduler {
                 q_K[d] = 1;
             }
         } else if (rem >= 2 && eng.has_mtp) {
-            // 2. Adaptive-depth lossless-calibrated MTP (GPU-chained single graph for target_d >= 2!)
+            // 2. Adaptive-depth lossless-calibrated MTP (GPU-chained single graph for target_d in 2..7!)
             float td = (s.job->req.temperature > 0.0f) ? (s.job->req.temperature * eng.draft_temp_scale) : 0.0f;
-            int max_d = std::min(s.constraint_enabled() ? 2 : 4, rem - 1);
+            int max_d = std::min(s.constraint_enabled() ? 2 : (Qwen4Engine::MAX_VERIFY - 1), rem - 1);
             int target_d = s.draft_ctrl.choose_depth(max_d, false);
 
             if (target_d >= 2 && !s.constraint_enabled() && eng.d_draft_tok_emb) {
-                int32_t chain_toks[4] = {};
-                float   chain_confs[4] = {};
+                int32_t chain_toks[Qwen4Engine::MAX_VERIFY] = {};
+                float   chain_confs[Qwen4Engine::MAX_VERIFY] = {};
                 eng.mtp_draft_chain_slot(s.cur_tok, target_d, td, s.job->req.top_k, s.job->req.top_p, s.job->req.min_p,
                                          s.rng, sid, chain_toks, q_probs, q_ids, q_K, chain_confs);
+                float cum_conf = 1.0f;
+                const float step_floor = is_greedy ? 0.25f : 0.34f;
+                const float cum_floor  = is_greedy ? 0.10f : 0.18f;
                 for (int d = 0; d < target_d; ++d) {
                     int32_t dt = chain_toks[d];
                     float conf = chain_confs[d];
@@ -5816,7 +5828,7 @@ struct ServerScheduler {
 
                     // O(1) MTP-confirmed 4-gram suffix extension after d=0 (0 ms extra draft cost when history & blk.40 agree!)
                     if (d == 0 && conf >= 0.72f && rem >= 4) {
-                        int ext_max = std::min(3, rem - 2);
+                        int ext_max = std::min(Qwen4Engine::MAX_VERIFY - 2, rem - 2);
                         int ext = s.lookup.propose_after_pair(hist, s.cur_tok, dt, is_greedy, ext_max, batch + 2);
                         if (ext >= 2) {
                             suffix_catchup_from = 1;
@@ -5830,14 +5842,17 @@ struct ServerScheduler {
                         }
                     }
 
-                    // Confidence early-exit gates: truncate uncertain drafts so we never overpay trunk verify!
-                    if (d == 0 && conf < 0.42f) break;
-                    if (d == 1 && conf < 0.62f) break;
-                    if (d == 2 && conf < 0.78f) break;
+                    // Principled cumulative-survival truncation: keep deep high-confidence code chains up to d=7,
+                    // while trimming genuinely uncertain trailing drafts so we never overpay trunk verification.
+                    cum_conf *= conf;
+                    if (conf < step_floor || (d >= 1 && cum_conf < cum_floor)) break;
                 }
             } else {
                 int32_t prev_dt = s.cur_tok;
                 JsonSchemaState draft_cst = s.constraint_enabled() ? s.json_constraint : JsonSchemaState{};
+                float cum_conf = 1.0f;
+                const float step_floor = is_greedy ? 0.25f : 0.34f;
+                const float cum_floor  = is_greedy ? 0.10f : 0.18f;
                 for (int d = 0; d < target_d; ++d) {
                     float conf = 1.0f;
                     int32_t dt = eng.mtp_draft_sampled(prev_dt, td, s.job->req.top_k, s.job->req.top_p,
@@ -5856,7 +5871,7 @@ struct ServerScheduler {
 
                     // O(1) MTP-confirmed 4-gram suffix extension after d=0 (0 ms extra draft cost when history & blk.40 agree!)
                     if (d == 0 && !s.constraint_enabled() && conf >= 0.72f && rem >= 4) {
-                        int ext_max = std::min(3, rem - 2);
+                        int ext_max = std::min(Qwen4Engine::MAX_VERIFY - 2, rem - 2);
                         int ext = s.lookup.propose_after_pair(hist, s.cur_tok, dt, is_greedy, ext_max, batch + 2);
                         if (ext >= 2) {
                             suffix_catchup_from = 1;
@@ -5870,10 +5885,8 @@ struct ServerScheduler {
                         }
                     }
 
-                    // Confidence early-exit gates: bail out on uncertain steps so we never overpay trunk verify!
-                    if (d == 0 && conf < 0.42f) break;
-                    if (d == 1 && conf < 0.62f) break;
-                    if (d == 2 && conf < 0.78f) break;
+                    cum_conf *= conf;
+                    if (conf < step_floor || (d >= 1 && cum_conf < cum_floor)) break;
                 }
             }
         }
@@ -6225,7 +6238,7 @@ int main(int argc, char** argv) {
     int max_ctx_len = 262144;
     int dense_q4_mode = 1; // 0=none, 1=HALO_Q4_1 (gs=32 asym, verified 95% GSM8K!), 2=HALO_Q4_0, 3=HALO_Q4_1_64
     uint32_t dense_mask = 0xFDu; // GDN(q4_1_64) + QSA/MoE_sh/PLE/HC_up(q4_1) + F16 rtr + blk.40 (HC w_down_inj lossless Q8_0!)
-    int draft_vocab_n = 16384;
+    int draft_vocab_n = 65536;
     int moe_q4_mode = 3; // 0=none (UD-Q4_K_XL / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64 (4.50 bpw asym)
     int lm_q4_mode = 3;  // 0=none (Q6_K / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64
     std::string quant_profile = "q4";

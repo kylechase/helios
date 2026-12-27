@@ -36,6 +36,7 @@
 #include "server.hpp"
 #include "sampling_utils.hpp"
 #include "json_schema_constraint.hpp"
+#include "speculative_policy.hpp"
 
 namespace halo {
 
@@ -103,7 +104,8 @@ __global__ void k_nc_hc_read_norm(
     const float* __restrict__ norm_w,    // [D]
     float* __restrict__ out_f32,
     block_q8_1_act* __restrict__ out_q8,
-    int T, int D, float eps)
+    int T, int D, float eps,
+    float* __restrict__ out_raw = nullptr)
 {
     int t = blockIdx.x;
     if (t >= T) return;
@@ -133,11 +135,14 @@ __global__ void k_nc_hc_read_norm(
 
     int nb = D >> 5;
     float* yr = out_f32 + size_t(t) * D;
+    float* rr = out_raw ? (out_raw + size_t(t) * D) : nullptr;
     block_q8_1_act* qr = out_q8 ? (out_q8 + size_t(t) * nb) : nullptr;
     for (int b = wave; b < nb; b += 8) {
         int c = (b << 5) + lane;
         size_t o = size_t(c) * 3;
-        float v = (w0 * sbase[o + 0] + w1 * sbase[o + 1] + w2 * sbase[o + 2]) * inv * norm_w[c];
+        float raw = w0 * sbase[o + 0] + w1 * sbase[o + 1] + w2 * sbase[o + 2];
+        if (rr) rr[c] = raw;
+        float v = raw * inv * norm_w[c];
         yr[c] = v;
         if (qr) store_q8_1_lane(qr[b], v, lane);
     }
@@ -298,13 +303,14 @@ __global__ void k_nc_relu_clamp_sqr_q8(
 // conv_w: [C, 4] (GGML ne[0]=4, ne[1]=16896 -> w[c*4 + j]).
 // Also optionally saves snapshot of conv_state after token 0 for MTP rollback!
 // Grid: (C + 255) / 256, Block: 256.
+// When conv_snaps != nullptr, saves post-token-t conv state [3, C] into conv_snaps + t*(3*C) for t < max_snaps!
 __global__ void k_nc_gdp_conv_silu(
     const float* __restrict__ qkv_raw, // [T, C]
     const float* __restrict__ conv_w,  // [C, 4]
     float* __restrict__ conv_state,    // [3, C]
-    float* __restrict__ conv_snap0,    // optional [3, C] snapshot after t=0
+    float* __restrict__ conv_snaps,    // optional [max_snaps, 3, C]
     float* __restrict__ mixed_out,     // [T, C]
-    int T, int C)
+    int T, int C, int max_snaps = 1)
 {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -324,10 +330,11 @@ __global__ void k_nc_gdp_conv_silu(
         s0 = s1;
         s1 = s2;
         s2 = x;
-        if (t == 0 && conv_snap0) {
-            conv_snap0[0 * size_t(C) + c] = s0;
-            conv_snap0[1 * size_t(C) + c] = s1;
-            conv_snap0[2 * size_t(C) + c] = s2;
+        if (conv_snaps && t < max_snaps) {
+            float* dst = conv_snaps + size_t(t) * 3 * size_t(C);
+            dst[0 * size_t(C) + c] = s0;
+            dst[1 * size_t(C) + c] = s1;
+            dst[2 * size_t(C) + c] = s2;
         }
     }
     conv_state[0 * size_t(C) + c] = s0;
@@ -365,9 +372,9 @@ __global__ void k_nc_gdp_recurrent(
     const float* __restrict__ ssm_dt_b,   // [24]
     const float* __restrict__ gate_raw,   // [T, 1536]
     float* __restrict__ state,            // [24, 64, 128]
-    float* __restrict__ state_snap0,      // optional [24, 64, 128] snapshot after t=0
+    float* __restrict__ state_snaps,      // optional [max_snaps, 24, 64, 128]
     float* __restrict__ out_gated,        // [T, 24, 64] (already multiplied by silu(gate)!)
-    int T)
+    int T, int max_snaps = 1)
 {
     int head = blockIdx.x;                // 0..23
     int wave = threadIdx.x >> 5;          // 0..3
@@ -380,6 +387,7 @@ __global__ void k_nc_gdp_recurrent(
     float a_h = ssm_a[head];
     float dt_b = ssm_dt_b[head];
     const float scale = 0.08838834764831845f; // 1 / sqrt(128)
+    constexpr size_t STATE_STRIDE = size_t(24) * 64 * 128;
 
     for (int t = 0; t < T; ++t) {
         const float* mrow = mixed + size_t(t) * 16896;
@@ -417,8 +425,8 @@ __global__ void k_nc_gdp_recurrent(
             out_gated[size_t(t) * 1536 + head * 64 + j] = (dot * scale) * g_silu;
         }
 
-        if (t == 0 && state_snap0) {
-            float* snap = state_snap0 + (size_t(head) * 64 + j) * 128 + lane * 4;
+        if (state_snaps && t < max_snaps) {
+            float* snap = state_snaps + size_t(t) * STATE_STRIDE + (size_t(head) * 64 + j) * 128 + lane * 4;
             *reinterpret_cast<float4*>(snap) = sv;
         }
     }
@@ -763,10 +771,65 @@ __global__ void k_nc_moe_top10_sigmoid(
 
 // Native GPU MXFP4 Expert Up Projection + ReLU-tanh-16 Squared Activation!
 // Optimized for Strix Halo (gfx1151):
-// - Caches latent[t, 0..767] once in LDS (zero redundant HBM reads across 4 rows/CTA)
-// - Coalesced uint32_t loads of entire 408-byte MXFP4 row into LDS per wave (3.2 cache lines/row!)
-// - 1 lane = 1 complete 32-element MXFP4 block (24 active lanes, scale applied once per 32 elems!)
-// Grid: dim3(FF / 4, top_k, T), Block: 128.
+// Bit-exact register MXFP4 nibble decode: {0,1,2,3,4,6,8,12} * (-1)^(q>>3).
+// ZERO LDS lookups, ZERO bank conflicts, 4 single-cycle VALU instructions!
+__device__ __forceinline__ float decode_mxfp4_nibble(uint32_t q) {
+    uint32_t mag = (0xC8643210u >> ((q & 7u) << 2)) & 0xFu;
+    uint32_t bits = __float_as_uint(float(mag)) ^ ((q & 8u) << 28);
+    return __uint_as_float(bits);
+}
+
+// 4-byte aligned load of a 17-byte MXFP4 block (1B e8m0 scale + 16B packed nibbles).
+__device__ __forceinline__ void load_mxfp4_blk_aligned(
+    const uint8_t* bp, uint8_t& e_out, uint4& q_out)
+{
+    uintptr_t addr = reinterpret_cast<uintptr_t>(bp);
+    uint32_t off = uint32_t(addr & 3u);
+    const uint32_t* p4 = reinterpret_cast<const uint32_t*>(addr - off);
+    uint32_t u0 = p4[0], u1 = p4[1], u2 = p4[2], u3 = p4[3], u4 = p4[4];
+    e_out = uint8_t((u0 >> (off * 8u)) & 0xFFu);
+    if (off == 3u) {
+        q_out = make_uint4(u1, u2, u3, u4);
+    } else {
+        uint32_t sh  = (off + 1u) * 8u;
+        uint32_t rsh = 32u - sh;
+        q_out.x = (u0 >> sh) | (u1 << rsh);
+        q_out.y = (u1 >> sh) | (u2 << rsh);
+        q_out.z = (u2 >> sh) | (u3 << rsh);
+        q_out.w = (u3 >> sh) | (u4 << rsh);
+    }
+}
+
+// Decode one K16 half of an MXFP4 block in VGPRs + 1-cycle v_permlanex16 swap!
+__device__ __forceinline__ void wmma_decode_mxfp4_pair_reg(
+    uint4 q16, uint8_t e_byte, int f_c, f16x16& a_lo, f16x16& a_hi)
+{
+    const float d = d_e8m0_to_fp32_half(e_byte);
+    const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+    const uint32_t sh = 4u * uint32_t(f_c);
+    __half2 h[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t w = words[i] >> sh;
+        float v0 = d * decode_mxfp4_nibble(w & 0xFu);
+        float v1 = d * decode_mxfp4_nibble((w >> 8) & 0xFu);
+        float v2 = d * decode_mxfp4_nibble((w >> 16) & 0xFu);
+        float v3 = d * decode_mxfp4_nibble((w >> 24) & 0xFu);
+        h[2 * i + 0] = __floats2half2_rn(v0, v1);
+        h[2 * i + 1] = __floats2half2_rn(v2, v3);
+    }
+    using v8u = uint32_t __attribute__((ext_vector_type(8)));
+    v8u own, peer;
+    memcpy(&own, &h[0], 32);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) peer[i] = wmma_swap_halves(own[i]);
+    a_lo = __builtin_bit_cast(f16x16, own);
+    a_hi = __builtin_bit_cast(f16x16, peer);
+}
+
+// Native GPU MXFP4 Expert Up Projection + ReLU-tanh-16 Squared:
+// - 8 rows/CTA (2 rows/wave), bank-conflict-free sm_x[32*33], register MXFP4 decode!
+// Grid: dim3((FF + 7) / 8, top_k, T), Block: 128.
 __global__ void k_nc_moe_up_mxfp4(
     const uint8_t* __restrict__ W_exps, // [n_exp, FF, K_lat] MXFP4
     size_t exp_stride_bytes, size_t row_bytes,
@@ -778,53 +841,64 @@ __global__ void k_nc_moe_up_mxfp4(
     int tid  = threadIdx.x;
     int wave = tid >> 5;
     int lane = tid & 31;
-    int row  = blockIdx.x * 4 + wave;
+    int row0 = blockIdx.x * 8 + wave * 2;
     int slot = blockIdx.y;
     int t    = blockIdx.z;
     if (slot >= top_k || t >= T) return;
 
-    __shared__ float sm_x[1024];
+    // Padded 33-float stride per 32-float block eliminates 24-way LDS bank conflicts!
+    __shared__ float sm_x[32 * 33];
     const float* xrow = latent + size_t(t) * K_lat;
-    for (int i = tid; i < K_lat; i += 128) sm_x[i] = xrow[i];
+    for (int i = tid; i < K_lat; i += 128) {
+        sm_x[(i >> 5) * 33 + (i & 31)] = xrow[i];
+    }
 
     int eid = exp_ids[size_t(t) * top_k + slot];
     int nb = K_lat >> 5; // 24 for K_lat=768
     int n_u32 = int(row_bytes >> 2); // 102 for K_lat=768 (408B)
+    const uint8_t* ebase = W_exps + size_t(eid) * exp_stride_bytes;
 
     __shared__ uint32_t s_w32[4][136];
-    if (row < FF) {
-        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(
-            W_exps + size_t(eid) * exp_stride_bytes + size_t(row) * row_bytes);
-        for (int i = lane; i < n_u32; i += 32) s_w32[wave][i] = w32[i];
-    }
     __syncthreads();
-    if (row >= FF) return;
 
-    float acc = 0.0f;
-    if (lane < nb) {
-        const uint8_t* blk = reinterpret_cast<const uint8_t*>(s_w32[wave]) + lane * 17;
-        float d = d_e8m0_to_fp32_half(blk[0]);
-        const float* xb = sm_x + (lane << 5);
-        float sb = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            uint8_t qb = blk[1 + j];
-            sb += float(d_kvalues_mxfp4[qb & 0xF]) * xb[j]
-                + float(d_kvalues_mxfp4[qb >> 4])  * xb[j + 16];
+    #pragma unroll
+    for (int rr = 0; rr < 2; ++rr) {
+        int row = row0 + rr;
+        if (row >= FF) break;
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(ebase + size_t(row) * row_bytes);
+        for (int i = lane; i < n_u32; i += 32) s_w32[wave][i] = w32[i];
+        __syncwarp();
+        float acc = 0.0f;
+        if (lane < nb) {
+            uint8_t eb; uint4 q16;
+            load_mxfp4_blk_aligned(reinterpret_cast<const uint8_t*>(s_w32[wave]) + lane * 17, eb, q16);
+            float d = d_e8m0_to_fp32_half(eb);
+            const float* xb = sm_x + lane * 33;
+            const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+            float sb = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t w = words[i];
+                int j0 = i * 4;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t qb = (w >> (k * 8)) & 0xFFu;
+                    sb = fmaf(decode_mxfp4_nibble(qb & 0xFu), xb[j0 + k],      sb);
+                    sb = fmaf(decode_mxfp4_nibble(qb >> 4),   xb[j0 + k + 16], sb);
+                }
+            }
+            acc = d * sb;
         }
-        acc = d * sb;
-    }
-    acc = warp_sum32(acc);
-    if (lane == 0) {
-        float y = (clamp_lim > 0.0f) ? (clamp_lim * tanhf(acc / clamp_lim)) : acc;
-        inter_out[(size_t(t) * top_k + slot) * FF + row] = (y > 0.0f) ? (y * y) : 0.0f;
+        acc = warp_sum32(acc);
+        if (lane == 0) {
+            float y = (clamp_lim > 0.0f) ? (clamp_lim * tanhf(acc / clamp_lim)) : acc;
+            inter_out[(size_t(t) * top_k + slot) * FF + row] = (y > 0.0f) ? (y * y) : 0.0f;
+        }
     }
 }
 
-// Native GPU MXFP4 Expert Down Projection — 10x Parallel Split across top_k!
-// ffn_down_exps: [512, 768, 4096] in GGML_MXFP4 (128 blocks/row, 2176 bytes/row).
-// Processes 32 blocks (1024 elems, 544B = 136 uint32) per chunk using LDS-cached inter + coalesced uint32 loads!
-// Grid: dim3(K_lat / 4, top_k, T), Block: 128.
+// Native GPU MXFP4 Expert Down Projection — 8 rows/CTA, bank-conflict-free sm_x[32*33], register decode!
+// Grid: dim3((K_lat + 7) / 8, top_k, T), Block: 128.
 __global__ void k_nc_moe_down_mxfp4_split(
     const uint8_t* __restrict__ W_exps, // [n_exp, K_lat, FF] MXFP4
     size_t exp_stride_bytes, size_t row_bytes,
@@ -837,52 +911,267 @@ __global__ void k_nc_moe_down_mxfp4_split(
     int tid  = threadIdx.x;
     int wave = tid >> 5;
     int lane = tid & 31;
-    int row  = blockIdx.x * 4 + wave;
+    int row0 = blockIdx.x * 8 + wave * 2;
     int slot = blockIdx.y;
     int t    = blockIdx.z;
     if (slot >= top_k || t >= T) return;
 
     int eid = exp_ids[size_t(t) * top_k + slot];
     float wt = exp_w[size_t(t) * top_k + slot];
-    const uint8_t* wrow = (row < K_lat)
-        ? (W_exps + size_t(eid) * exp_stride_bytes + size_t(row) * row_bytes)
-        : nullptr;
+    const uint8_t* ebase = W_exps + size_t(eid) * exp_stride_bytes;
+    const uint8_t* wrow0 = (row0 < K_lat)     ? (ebase + size_t(row0) * row_bytes)     : nullptr;
+    const uint8_t* wrow1 = (row0 + 1 < K_lat) ? (ebase + size_t(row0 + 1) * row_bytes) : nullptr;
     const float* xrow = inter + (size_t(t) * top_k + slot) * FF;
 
-    __shared__ float sm_x[1024];
+    __shared__ float sm_x[32 * 33];
     __shared__ uint32_t s_w32[4][136];
 
     int nb = FF >> 5; // 128 for FF=4096
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (int c = 0; c < nb; c += 32) {
         int chunk_blks = min(32, nb - c);
         int chunk_el = chunk_blks << 5;
         const float* xsrc = xrow + (c << 5);
-        for (int i = tid; i < chunk_el; i += 128) sm_x[i] = xsrc[i];
+        for (int i = tid; i < chunk_el; i += 128) {
+            sm_x[(i >> 5) * 33 + (i & 31)] = xsrc[i];
+        }
         int n_u32 = (chunk_blks * 17 + 3) >> 2;
-        if (wrow) {
-            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(wrow + size_t(c) * 17);
+        if (wrow0) {
+            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(wrow0 + size_t(c) * 17);
             for (int i = lane; i < n_u32; i += 32) s_w32[wave][i] = w32[i];
         }
         __syncthreads();
-        if (wrow && lane < chunk_blks) {
-            const uint8_t* blk = reinterpret_cast<const uint8_t*>(s_w32[wave]) + lane * 17;
-            float d = d_e8m0_to_fp32_half(blk[0]);
-            const float* xb = sm_x + (lane << 5);
+        if (wrow0 && lane < chunk_blks) {
+            uint8_t eb; uint4 q16;
+            load_mxfp4_blk_aligned(reinterpret_cast<const uint8_t*>(s_w32[wave]) + lane * 17, eb, q16);
+            float d = d_e8m0_to_fp32_half(eb);
+            const float* xb = sm_x + lane * 33;
+            const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
             float sb = 0.0f;
             #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                uint8_t qb = blk[1 + j];
-                sb += float(d_kvalues_mxfp4[qb & 0xF]) * xb[j]
-                    + float(d_kvalues_mxfp4[qb >> 4])  * xb[j + 16];
+            for (int i = 0; i < 4; ++i) {
+                uint32_t w = words[i];
+                int j0 = i * 4;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t qb = (w >> (k * 8)) & 0xFFu;
+                    sb = fmaf(decode_mxfp4_nibble(qb & 0xFu), xb[j0 + k],      sb);
+                    sb = fmaf(decode_mxfp4_nibble(qb >> 4),   xb[j0 + k + 16], sb);
+                }
             }
-            acc += d * sb;
+            acc0 += d * sb;
+        }
+        if (wrow1) {
+            const uint32_t* w32 = reinterpret_cast<const uint32_t*>(wrow1 + size_t(c) * 17);
+            for (int i = lane; i < n_u32; i += 32) s_w32[wave][i] = w32[i];
+            __syncwarp();
+            if (lane < chunk_blks) {
+                uint8_t eb; uint4 q16;
+                load_mxfp4_blk_aligned(reinterpret_cast<const uint8_t*>(s_w32[wave]) + lane * 17, eb, q16);
+                float d = d_e8m0_to_fp32_half(eb);
+                const float* xb = sm_x + lane * 33;
+                const uint32_t words[4] = {q16.x, q16.y, q16.z, q16.w};
+                float sb = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t w = words[i];
+                    int j0 = i * 4;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        uint32_t qb = (w >> (k * 8)) & 0xFFu;
+                        sb = fmaf(decode_mxfp4_nibble(qb & 0xFu), xb[j0 + k],      sb);
+                        sb = fmaf(decode_mxfp4_nibble(qb >> 4),   xb[j0 + k + 16], sb);
+                    }
+                }
+                acc1 += d * sb;
+            }
         }
         __syncthreads();
     }
-    if (row >= K_lat) return;
-    acc = warp_sum32(acc);
-    if (lane == 0) part_out[(size_t(t) * top_k + slot) * K_lat + row] = wt * acc;
+    if (wrow0) {
+        acc0 = warp_sum32(acc0);
+        if (lane == 0) part_out[(size_t(t) * top_k + slot) * K_lat + row0] = wt * acc0;
+    }
+    if (wrow1) {
+        acc1 = warp_sum32(acc1);
+        if (lane == 0) part_out[(size_t(t) * top_k + slot) * K_lat + row0 + 1] = wt * acc1;
+    }
+}
+
+// ============================================================================
+// Single-Kernel Fused MXFP4 -> RDNA3.5 FP16 WMMA Grouped MoE Prefill!
+// - ZERO global FP16 weight materialization (eliminates 172 GB/chunk DRAM/MALL traffic!)
+// - ONE launch per layer for UP (fused gather + ReLU-tanh-16^2) & ONE for DOWN!
+// - 128(N) x 64(T), BK=2 double-buffered, 17.7 KB LDS (3 blocks/CU), 0 spills!
+// Grid: dim3(N_out / 128, n_tasks), Block: 256 (8 waves)
+// ============================================================================
+template<bool APPLY_ACT>
+__global__ void __launch_bounds__(256) k_nc_moe_wmma_mxfp4(
+    const uint8_t* __restrict__ W_exps, size_t rb, size_t exp_stride,
+    const __half* __restrict__ X_fp16,
+    const int32_t* __restrict__ pad_to_pair, // used when APPLY_ACT (UP gathers from X_fp16[tok])
+    const MoETask* __restrict__ tasks, int n_tasks,
+    __half* __restrict__ Y_pad_fp16,
+    int K_in, int N_out, int top_k, float clamp_lim)
+{
+    constexpr int BN = 64;
+    constexpr int BK = 2;
+    const int NB = K_in >> 5;
+    constexpr int ACT_STRIDE = BN + 1;              // 65 uint4
+    constexpr int ACT_U4     = BK * 4 * ACT_STRIDE; // 520 uint4 = 8,320 B
+    constexpr int EPI_STRIDE = 128 + 8;             // 136 halfs
+    constexpr int EPI_HALFS  = BN * EPI_STRIDE;     // 17,408 B
+
+    int tidx = blockIdx.y;
+    if (tidx >= n_tasks) return;
+    MoETask tk = tasks[tidx];
+    int e = tk.exp_id, t0 = tk.start, m = tk.count;
+    int live_tok_tiles = (m + 15) >> 4; // 1..4
+    int bn = blockIdx.x << 7;           // 128 N-cols per block
+
+    int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    int sub_lane = lane & 15, half_id = lane >> 4;
+    int f_c = half_id ^ (sub_lane & 1);
+
+    __shared__ int32_t s_tok[64];
+    __shared__ __attribute__((aligned(16))) union {
+        uint4  s_act[ACT_U4];
+        __half s_out[EPI_HALFS];
+    } sh;
+
+    if constexpr (APPLY_ACT) {
+        if (tid < 64) {
+            s_tok[tid] = (tid < m) ? (pad_to_pair[t0 + tid] / top_k) : -1;
+        }
+        __syncthreads();
+    }
+
+    const uint8_t* w_row = W_exps + size_t(e) * exp_stride + size_t(bn + wave * 16 + sub_lane) * rb;
+    int x_t0  = tid >> 3; // 0..31
+    int x_sub = tid & 7;  // 0..7
+    int tok_idx[2];
+    if constexpr (APPLY_ACT) {
+        tok_idx[0] = s_tok[x_t0];
+        tok_idx[1] = s_tok[x_t0 + 32];
+    }
+
+    uint4   w_q[2][BK];
+    uint8_t w_e[2][BK];
+    uint4   a_data[2];
+
+    auto fetch_stage = [&]<int S>(int kb0) {
+        #pragma unroll
+        for (int b = 0; b < BK; ++b) {
+            int kb = kb0 + b;
+            load_mxfp4_blk_aligned(w_row + size_t(kb) * 17, w_e[S][b], w_q[S][b]);
+        }
+        int x_koff = kb0 * 32 + x_sub * 8;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if constexpr (APPLY_ACT) {
+                int tk_i = tok_idx[i];
+                a_data[i] = (tk_i >= 0)
+                    ? *reinterpret_cast<const uint4*>(X_fp16 + size_t(tk_i) * K_in + x_koff)
+                    : make_uint4(0, 0, 0, 0);
+            } else {
+                int tr = x_t0 + i * 32;
+                a_data[i] = (tr < m)
+                    ? *reinterpret_cast<const uint4*>(X_fp16 + size_t(t0 + tr) * K_in + x_koff)
+                    : make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    f32x8 acc[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) acc[j] = {};
+
+    auto compute_stage = [&]<int S>() {
+        #pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+            f16x16 a_lo, a_hi;
+            wmma_decode_mxfp4_pair_reg(w_q[S][kb], w_e[S][kb], f_c, a_lo, a_hi);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                asm volatile("" ::: "memory");
+                if (j >= live_tok_tiles) continue;
+                const uint4* frag = sh.s_act + (kb * 4) * ACT_STRIDE + j * 16 + sub_lane;
+                uint4 bv[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) bv[q] = frag[q * ACT_STRIDE];
+                f16x16 b_lo, b_hi;
+                memcpy(&b_lo, &bv[0], 32);
+                memcpy(&b_hi, &bv[2], 32);
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b_lo, acc[j]);
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b_hi, acc[j]);
+            }
+        }
+    };
+
+    auto run_stage = [&]<int S>(int kb0) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) sh.s_act[x_sub * ACT_STRIDE + x_t0 + i * 32] = a_data[i];
+        __syncthreads();
+        if (kb0 + BK < NB) fetch_stage.template operator()<1 - S>(kb0 + BK);
+        __builtin_amdgcn_sched_barrier(0);
+        compute_stage.template operator()<S>();
+        __syncthreads();
+    };
+
+    fetch_stage.template operator()<0>(0);
+    for (int kb0 = 0; kb0 < NB; kb0 += 2 * BK) {
+        run_stage.template operator()<0>(kb0);
+        run_stage.template operator()<1>(kb0 + BK);
+    }
+
+    // Epilogue: optional ReLU-tanh-16^2 + coalesced 16-byte uint4 stores!
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= live_tok_tiles) break;
+        int tr = j * 16 + sub_lane;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = acc[j][i];
+            if constexpr (APPLY_ACT) {
+                float y = (clamp_lim > 0.0f) ? (clamp_lim * tanhf(v / clamp_lim)) : v;
+                v = (y > 0.0f) ? (y * y) : 0.0f;
+            }
+            sh.s_out[tr * EPI_STRIDE + wave * 16 + 2 * i + half_id] = __float2half_rn(v);
+        }
+    }
+    __syncthreads();
+    // 64 tokens * (128 / 8 = 16 uint4) = 1024 uint4 -> 4 uint4/thread
+    #pragma unroll
+    for (int unit = 0; unit < 4; ++unit) {
+        int flat = unit * 256 + tid;
+        int tr = flat >> 4;        // 0..63
+        int c8 = (flat & 15) * 8;  // 0..120 step 8
+        if (tr < m) {
+            *reinterpret_cast<uint4*>(Y_pad_fp16 + size_t(t0 + tr) * N_out + bn + c8) =
+                *reinterpret_cast<const uint4*>(sh.s_out + tr * EPI_STRIDE + c8);
+        }
+    }
+}
+
+// Unpermute & weighted-reduce FP16 down outputs [total_pairs, K_lat] -> F32 [T, K_lat]
+// Grid: dim3((K_lat + 255) / 256, T), Block: 256.
+__global__ void k_nc_moe_unpermute_reduce_fp16(
+    const __half* __restrict__ down_pad_fp16,
+    const int32_t* __restrict__ pair_to_pad,
+    const float* __restrict__ exp_w,
+    float* __restrict__ out_lat,
+    int T, int top_k, int K_lat)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (t >= T || c >= K_lat) return;
+    float s = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        int p = pair_to_pad[size_t(t) * top_k + slot];
+        float w = exp_w[size_t(t) * top_k + slot];
+        s = fmaf(w, __half2float(down_pad_fp16[size_t(p) * K_lat + c]), s);
+    }
+    out_lat[size_t(t) * K_lat + c] = s;
 }
 
 // Deterministic reduction across top_k expert partials: out_lat[t, c] = sum_{slot=0..top_k-1} part[t, slot, c]
@@ -919,7 +1208,10 @@ __global__ void k_nc_mtp_concat(const float* __restrict__ e, const float* __rest
 } // namespace nemochonk
 
 struct NemoChonkHipEngine {
-    static constexpr int MAX_VERIFY = 4;
+    static constexpr int MAX_VERIFY    = 6;     // 1 anchor + up to 5 draft tokens!
+    static constexpr int MAX_SNAPS     = MAX_VERIFY - 1; // 5 GDP/conv snapshots (t=0..4)
+    static constexpr int MAX_MOE_PAD   = 10240; // max_batch(1024) * top_k(10) exact pairs (zero padding!)
+    static constexpr int MAX_MOE_TASKS = 1024;  // <= 512 experts + 10240/64 chunks
 
     struct WRef {
         void*    d_ptr = nullptr;
@@ -1020,7 +1312,7 @@ struct NemoChonkHipEngine {
     int    idx_top_k = 2048;
     int    n_vocab = 262144;
     int    max_ctx = 131072;
-    int    max_batch = 256;
+    int    max_batch = 1024;
     float  rms_eps = 1e-5f;
     float  ln_eps = 1e-6f;
     float  relu_clamp = 16.0f;
@@ -1072,7 +1364,8 @@ struct NemoChonkHipEngine {
     float*          d_sh_mid = nullptr;     // [max_batch, 4096]
     float*          d_sh_out = nullptr;     // [max_batch, D]
     float*          d_lat_up_out = nullptr; // [max_batch, D]
-    float*          d_trunk_h = nullptr;    // [MAX_VERIFY, D] saved for MTP!
+    float*          d_trunk_h = nullptr;    // [MAX_VERIFY, D] unnormalized hc_head_read saved for MTP!
+    float*          d_mtp_prev_h = nullptr; // [D] chunk-boundary unnormalized h for prefill MTP KV catchup
     float*          d_mtp_e = nullptr;      // [D]
     float*          d_mtp_h = nullptr;      // [D]
     float*          d_mtp_eh = nullptr;     // [2*D]
@@ -1081,6 +1374,16 @@ struct NemoChonkHipEngine {
     float*          d_logits = nullptr;     // [MAX_VERIFY, V]
     __half*         d_w_fp16 = nullptr;     // 64 MiB prefill weight scratch
     __half*         d_x_fp16 = nullptr;
+    // Fused MXFP4 WMMA grouped MoE prefill buffers (zero weight materialization!)
+    __half*         d_moe_inter_pad_fp16 = nullptr; // [MAX_MOE_PAD, 4096]
+    __half*         d_moe_down_pad_fp16  = nullptr; // [MAX_MOE_PAD, 768]
+    int32_t*        d_moe_pad_to_pair    = nullptr; // [MAX_MOE_PAD]
+    int32_t*        d_moe_pair_to_pad    = nullptr; // [max_batch * 10]
+    MoETask*        d_moe_tasks          = nullptr; // [MAX_MOE_TASKS]
+    int32_t*        h_exp_ids            = nullptr; // pinned [max_batch * 10]
+    int32_t*        h_moe_pad_to_pair    = nullptr; // pinned [MAX_MOE_PAD]
+    int32_t*        h_moe_pair_to_pad    = nullptr; // pinned [max_batch * 10]
+    MoETask*        h_moe_tasks          = nullptr; // pinned [MAX_MOE_TASKS]
     float*          d_topk_tmp_val = nullptr;
     int32_t*        d_topk_tmp_idx = nullptr;
     float*          d_topk_val = nullptr;
@@ -1089,9 +1392,12 @@ struct NemoChonkHipEngine {
     int32_t*        h_topk_idx = nullptr;
 
     hipGraphExec_t  graph_t1 = nullptr;
-    hipGraphExec_t  graph_t2 = nullptr;
-    hipGraphExec_t  graph_mtp[2] = {nullptr, nullptr};
-    hipGraphExec_t  graph_rollback = nullptr;
+    hipGraphExec_t  graph_verify[MAX_VERIFY + 1] = {};
+    hipGraphExec_t  graph_mtp_trunk[MAX_VERIFY] = {};
+    hipGraphExec_t  graph_mtp_chain = nullptr;
+    hipGraphExec_t  graph_mtp_catchup[MAX_VERIFY] = {};
+    hipGraphExec_t  graph_rollback[MAX_SNAPS] = {};
+    DraftCostModel  draft_cost_model;
 
     std::mutex mu;
     int cur_pos = 0;
@@ -1114,12 +1420,20 @@ struct NemoChonkHipEngine {
 
     ~NemoChonkHipEngine() {
         if (graph_t1) (void)hipGraphExecDestroy(graph_t1);
-        if (graph_t2) (void)hipGraphExecDestroy(graph_t2);
-        for (int i = 0; i < 2; ++i) if (graph_mtp[i]) (void)hipGraphExecDestroy(graph_mtp[i]);
-        if (graph_rollback) (void)hipGraphExecDestroy(graph_rollback);
+        for (int i = 0; i <= MAX_VERIFY; ++i) if (graph_verify[i]) (void)hipGraphExecDestroy(graph_verify[i]);
+        for (int i = 0; i < MAX_VERIFY; ++i) {
+            if (graph_mtp_trunk[i]) (void)hipGraphExecDestroy(graph_mtp_trunk[i]);
+            if (graph_mtp_catchup[i]) (void)hipGraphExecDestroy(graph_mtp_catchup[i]);
+        }
+        if (graph_mtp_chain) (void)hipGraphExecDestroy(graph_mtp_chain);
+        for (int i = 0; i < MAX_SNAPS; ++i) if (graph_rollback[i]) (void)hipGraphExecDestroy(graph_rollback[i]);
         for (void* p : gpu_allocs) if (p) (void)hipFree(p);
         if (h_topk_val) (void)hipHostFree(h_topk_val);
         if (h_topk_idx) (void)hipHostFree(h_topk_idx);
+        if (h_exp_ids) (void)hipHostFree(h_exp_ids);
+        if (h_moe_pad_to_pair) (void)hipHostFree(h_moe_pad_to_pair);
+        if (h_moe_pair_to_pad) (void)hipHostFree(h_moe_pair_to_pad);
+        if (h_moe_tasks) (void)hipHostFree(h_moe_tasks);
         if (rb_handle) rocblas_destroy_handle(rb_handle);
         if (stream) (void)hipStreamDestroy(stream);
     }
@@ -1200,6 +1514,9 @@ struct NemoChonkHipEngine {
             } else if (T <= 4) {
                 k_gemv_f32_2row_mt<4><<<(W.N + 7) / 8, 128, 0, stream>>>(
                     reinterpret_cast<const float*>(W.d_ptr), X_f32, Y_f32, W.K, W.N, T, 1.0f);
+            } else if (T <= MAX_VERIFY) {
+                k_gemv_f32_2row_mt<MAX_VERIFY><<<(W.N + 7) / 8, 128, 0, stream>>>(
+                    reinterpret_cast<const float*>(W.d_ptr), X_f32, Y_f32, W.K, W.N, T, 1.0f);
             } else {
                 k_f32_to_fp16<<<(size_t(T) * W.K + 255) / 256, 256, 0, stream>>>(X_f32, d_x_fp16, size_t(T) * W.K);
                 k_dequant_to_fp16<<<(W.N + 3) / 4, 128, 0, stream>>>(
@@ -1231,6 +1548,10 @@ struct NemoChonkHipEngine {
                 k_gemv_halo_q4_2row_mt<4, 1><<<(W.N + 7) / 8, 128, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(W.d_ptr), W.rb, X_q8, Y_f32, W.K, W.N, T, 1.0f);
                 return;
+            } else if (T <= MAX_VERIFY) {
+                k_gemv_halo_q4_2row_mt<MAX_VERIFY, 1><<<(W.N + 7) / 8, 128, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(W.d_ptr), W.rb, X_q8, Y_f32, W.K, W.N, T, 1.0f);
+                return;
             } else {
                 // Fused HALO_Q4_1 -> RDNA 3.5 WMMA Tensor Cores for prefill!
                 k_f32_to_fp16<<<(size_t(T) * W.K + 255) / 256, 256, 0, stream>>>(X_f32, d_x_fp16, size_t(T) * W.K);
@@ -1256,6 +1577,10 @@ struct NemoChonkHipEngine {
                 return;
             } else if (T <= 4) {
                 k_gemv_halo_q8_2row_ksplit_mt<4><<<(W.N + 1) / 2, 256, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(W.d_ptr), W.rb, X_q8, Y_f32, W.K, W.N, T, 1.0f);
+                return;
+            } else if (T <= MAX_VERIFY) {
+                k_gemv_halo_q8_2row_ksplit_mt<MAX_VERIFY><<<(W.N + 1) / 2, 256, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(W.d_ptr), W.rb, X_q8, Y_f32, W.K, W.N, T, 1.0f);
                 return;
             }
@@ -1295,9 +1620,9 @@ struct NemoChonkHipEngine {
             L.ssm_conv1d = upload_f32(g, p + "ssm_conv1d.weight");
             L.ssm_norm   = upload_f32(g, p + "ssm_norm.weight");
             L.conv_state = reinterpret_cast<float*>(gpu_alloc(3 * size_t(16896) * sizeof(float)));
-            L.conv_snap0 = reinterpret_cast<float*>(gpu_alloc(3 * size_t(16896) * sizeof(float)));
+            L.conv_snap0 = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_SNAPS) * 3 * size_t(16896) * sizeof(float)));
             L.gdp_state  = reinterpret_cast<float*>(gpu_alloc(size_t(24) * 64 * 128 * sizeof(float)));
-            L.gdp_snap0  = reinterpret_cast<float*>(gpu_alloc(size_t(24) * 64 * 128 * sizeof(float)));
+            L.gdp_snap0  = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_SNAPS) * size_t(24) * 64 * 128 * sizeof(float)));
         } else {
             L.mqa_qkv      = upload_repack_dense(g, {p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}, use_q4_dense, d_stage, stage_bytes);
             L.mqa_wo       = upload_repack_dense(g, {p + "attn_output.weight"}, use_q4_dense, d_stage, stage_bytes);
@@ -1447,13 +1772,14 @@ struct NemoChonkHipEngine {
         d_exp_ids       = reinterpret_cast<int32_t*>(gpu_alloc(size_t(max_batch) * n_expert_used * sizeof(int32_t)));
         d_exp_w         = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * n_expert_used * sizeof(float)));
         d_latent        = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * moe_latent_size * sizeof(float)));
-        d_moe_inter     = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * n_expert_used * 4096 * sizeof(float)));
-        d_moe_down_part = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * n_expert_used * moe_latent_size * sizeof(float)));
+        d_moe_inter     = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * n_expert_used * 4096 * sizeof(float)));
+        d_moe_down_part = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * n_expert_used * moe_latent_size * sizeof(float)));
         d_moe_lat_out   = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * moe_latent_size * sizeof(float)));
         d_sh_mid        = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * 4096 * sizeof(float)));
         d_sh_out        = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * n_embd * sizeof(float)));
         d_lat_up_out    = reinterpret_cast<float*>(gpu_alloc(size_t(max_batch) * n_embd * sizeof(float)));
         d_trunk_h       = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * n_embd * sizeof(float)));
+        d_mtp_prev_h    = reinterpret_cast<float*>(gpu_alloc(size_t(n_embd) * sizeof(float)));
         d_mtp_e         = reinterpret_cast<float*>(gpu_alloc(size_t(n_embd) * sizeof(float)));
         d_mtp_h         = reinterpret_cast<float*>(gpu_alloc(size_t(n_embd) * sizeof(float)));
         d_mtp_eh        = reinterpret_cast<float*>(gpu_alloc(size_t(2 * n_embd) * sizeof(float)));
@@ -1462,6 +1788,16 @@ struct NemoChonkHipEngine {
         d_logits        = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * n_vocab * sizeof(float)));
         d_w_fp16        = reinterpret_cast<__half*>(gpu_alloc(64ULL << 20));
         d_x_fp16        = reinterpret_cast<__half*>(gpu_alloc(size_t(max_batch) * 12288 * sizeof(__half)));
+        // Fused MXFP4 WMMA grouped MoE prefill buffers
+        d_moe_inter_pad_fp16 = reinterpret_cast<__half*>(gpu_alloc(size_t(MAX_MOE_PAD) * 4096 * sizeof(__half)));
+        d_moe_down_pad_fp16  = reinterpret_cast<__half*>(gpu_alloc(size_t(MAX_MOE_PAD) * moe_latent_size * sizeof(__half)));
+        d_moe_pad_to_pair    = reinterpret_cast<int32_t*>(gpu_alloc(size_t(MAX_MOE_PAD) * sizeof(int32_t)));
+        d_moe_pair_to_pad    = reinterpret_cast<int32_t*>(gpu_alloc(size_t(max_batch) * n_expert_used * sizeof(int32_t)));
+        d_moe_tasks          = reinterpret_cast<MoETask*>(gpu_alloc(size_t(MAX_MOE_TASKS) * sizeof(MoETask)));
+        HELIOS_NC_HIP_CHECK(hipHostMalloc(&h_exp_ids,         size_t(max_batch) * n_expert_used * sizeof(int32_t)));
+        HELIOS_NC_HIP_CHECK(hipHostMalloc(&h_moe_pad_to_pair, size_t(MAX_MOE_PAD) * sizeof(int32_t)));
+        HELIOS_NC_HIP_CHECK(hipHostMalloc(&h_moe_pair_to_pad, size_t(max_batch) * n_expert_used * sizeof(int32_t)));
+        HELIOS_NC_HIP_CHECK(hipHostMalloc(&h_moe_tasks,       size_t(MAX_MOE_TASKS) * sizeof(MoETask)));
         d_topk_tmp_val  = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * 32 * 32 * sizeof(float)));
         d_topk_tmp_idx  = reinterpret_cast<int32_t*>(gpu_alloc(size_t(MAX_VERIFY) * 32 * 32 * sizeof(int32_t)));
         d_topk_val      = reinterpret_cast<float*>(gpu_alloc(size_t(MAX_VERIFY) * 32 * sizeof(float)));
@@ -1490,21 +1826,24 @@ struct NemoChonkHipEngine {
         HELIOS_NC_HIP_CHECK(hipStreamSynchronize(stream));
     }
 
-    void rollback_gdp_to_snap0() {
-        if (!graph_rollback) {
+    void rollback_gdp_to_snap(int snap_idx) {
+        if (snap_idx < 0 || snap_idx >= MAX_SNAPS) return;
+        if (!graph_rollback[snap_idx]) {
             HELIOS_NC_HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+            const size_t conv_elems = 3 * size_t(16896);
+            const size_t gdp_elems  = size_t(24) * 64 * 128;
             for (auto& L : layers) {
                 if (L.is_recr) {
-                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(L.conv_state, L.conv_snap0, 3 * size_t(16896) * sizeof(float), hipMemcpyDeviceToDevice, stream));
-                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(L.gdp_state,  L.gdp_snap0,  size_t(24) * 64 * 128 * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(L.conv_state, L.conv_snap0 + size_t(snap_idx) * conv_elems, conv_elems * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(L.gdp_state,  L.gdp_snap0  + size_t(snap_idx) * gdp_elems,  gdp_elems  * sizeof(float), hipMemcpyDeviceToDevice, stream));
                 }
             }
             hipGraph_t g = nullptr;
             HELIOS_NC_HIP_CHECK(hipStreamEndCapture(stream, &g));
-            HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&graph_rollback, g, nullptr, nullptr, 0));
+            HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&graph_rollback[snap_idx], g, nullptr, nullptr, 0));
             HELIOS_NC_HIP_CHECK(hipGraphDestroy(g));
         }
-        HELIOS_NC_HIP_CHECK(hipGraphLaunch(graph_rollback, stream));
+        HELIOS_NC_HIP_CHECK(hipGraphLaunch(graph_rollback[snap_idx], stream));
     }
 
     void enqueue_mqa_block(const Layer& L, const float* x_f32, const block_q8_1_act* x_q8, float* out_f32,
@@ -1536,7 +1875,7 @@ struct NemoChonkHipEngine {
         const int32_t* sparse_list = nullptr;
         if (run_sparse_idx && kv_len_hint > idx_top_k) {
             nemochonk::k_nc_layernorm<<<T, 256, 0, stream>>>(x_f32, L.idx_q_norm, L.idx_q_norm_b, d_idx_q_ln, T, n_embd, ln_eps);
-            if (T <= 4) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(d_idx_q_ln, d_x_q8, T, n_embd);
+            if (T <= MAX_VERIFY) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(d_idx_q_ln, d_x_q8, T, n_embd);
             linear(L.idx_q_b, d_idx_q_ln, d_x_q8, d_idx_q, T);
             linear(L.idx_proj, x_f32, nullptr, d_idx_w, T);
             int kv_stride = std::min(max_ctx, kv_len_hint + T);
@@ -1551,10 +1890,85 @@ struct NemoChonkHipEngine {
         nemochonk::k_nc_mqa_attn<<<dim3(16, T), 128, 0, stream>>>(
             q_ptr, L.k_cache, L.v_cache, sparse_list, idx_top_k, attn_dst, d_p0, pos0_imm, T);
 
-        if (T <= 4) {
+        if (T <= MAX_VERIFY) {
             nemochonk::k_nc_quantize_q8<<<dim3(((4096 / 32) + 7) / 8, T), 256, 0, stream>>>(attn_dst, d_x_q8, T, 4096);
         }
         linear(L.mqa_wo, attn_dst, d_x_q8, out_f32, T);
+    }
+
+    void run_moe_prefill_wmma(const Layer& L, int T) {
+        const int total_pairs = T * n_expert_used;
+        if (total_pairs <= 0 || total_pairs > MAX_MOE_PAD ||
+            (L.ff_dim % 128) != 0 || (moe_latent_size % 128) != 0) {
+            for (int t0 = 0; t0 < T; t0 += MAX_VERIFY) {
+                int nt = std::min(MAX_VERIFY, T - t0);
+                nemochonk::k_nc_moe_up_mxfp4<<<dim3((L.ff_dim + 7) / 8, n_expert_used, nt), 128, 0, stream>>>(
+                    L.ffn_up_exps, L.up_exp_stride, L.up_row_bytes,
+                    d_latent + size_t(t0) * moe_latent_size, d_exp_ids + size_t(t0) * n_expert_used,
+                    d_moe_inter, nt, n_expert_used, moe_latent_size, L.ff_dim, relu_clamp);
+                nemochonk::k_nc_moe_down_mxfp4_split<<<dim3((moe_latent_size + 7) / 8, n_expert_used, nt), 128, 0, stream>>>(
+                    L.ffn_down_exps, L.down_exp_stride, L.down_row_bytes,
+                    d_moe_inter, d_exp_ids + size_t(t0) * n_expert_used, d_exp_w + size_t(t0) * n_expert_used,
+                    d_moe_down_part, nt, n_expert_used, moe_latent_size, L.ff_dim);
+                nemochonk::k_nc_moe_reduce_sum<<<dim3((moe_latent_size + 255) / 256, nt), 256, 0, stream>>>(
+                    d_moe_down_part, d_moe_lat_out + size_t(t0) * moe_latent_size, nt, n_expert_used, moe_latent_size);
+            }
+            return;
+        }
+
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_exp_ids, d_exp_ids, size_t(total_pairs) * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        HELIOS_NC_HIP_CHECK(hipStreamSynchronize(stream));
+
+        // Zero-padding expert bucketing + 64-token task emission on CPU (~25 us)
+        int exp_cnt[512] = {};
+        for (int i = 0; i < total_pairs; ++i) {
+            int e = h_exp_ids[i];
+            if (e >= 0 && e < n_expert) exp_cnt[e]++;
+        }
+        int exp_cur[512] = {};
+        int off = 0;
+        int n_tasks = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            int c = exp_cnt[e];
+            if (c <= 0) continue;
+            exp_cur[e] = off;
+            for (int k = 0; k < c; k += 64) {
+                if (n_tasks < MAX_MOE_TASKS) {
+                    h_moe_tasks[n_tasks++] = MoETask{e, off + k, std::min(64, c - k), 0};
+                }
+            }
+            off += c;
+        }
+        for (int i = 0; i < total_pairs; ++i) {
+            int e = h_exp_ids[i];
+            int p = exp_cur[e]++;
+            h_moe_pad_to_pair[p] = i;
+            h_moe_pair_to_pad[i] = p;
+        }
+
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_moe_pad_to_pair, h_moe_pad_to_pair, size_t(total_pairs) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_moe_pair_to_pad, h_moe_pair_to_pad, size_t(total_pairs) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_moe_tasks,       h_moe_tasks,       size_t(n_tasks) * sizeof(MoETask),     hipMemcpyHostToDevice, stream));
+
+        // 1. Convert latent [T, 768] F32 -> FP16 once
+        size_t lat_n = size_t(T) * size_t(moe_latent_size);
+        k_f32_to_fp16<<<(lat_n + 255) / 256, 256, 0, stream>>>(d_latent, d_x_fp16, lat_n);
+
+        // 2. Single-launch Fused MXFP4 WMMA UP + ReLU-tanh-16^2!
+        nemochonk::k_nc_moe_wmma_mxfp4<true><<<dim3(L.ff_dim / 128, n_tasks), 256, 0, stream>>>(
+            L.ffn_up_exps, L.up_row_bytes, L.up_exp_stride,
+            d_x_fp16, d_moe_pad_to_pair, d_moe_tasks, n_tasks,
+            d_moe_inter_pad_fp16, moe_latent_size, L.ff_dim, n_expert_used, relu_clamp);
+
+        // 3. Single-launch Fused MXFP4 WMMA DOWN!
+        nemochonk::k_nc_moe_wmma_mxfp4<false><<<dim3(moe_latent_size / 128, n_tasks), 256, 0, stream>>>(
+            L.ffn_down_exps, L.down_row_bytes, L.down_exp_stride,
+            d_moe_inter_pad_fp16, nullptr, d_moe_tasks, n_tasks,
+            d_moe_down_pad_fp16, L.ff_dim, moe_latent_size, n_expert_used, 0.0f);
+
+        // 4. Weighted unpermute & reduce -> d_moe_lat_out [T, 768] F32
+        nemochonk::k_nc_moe_unpermute_reduce_fp16<<<dim3((moe_latent_size + 255) / 256, T), 256, 0, stream>>>(
+            d_moe_down_pad_fp16, d_moe_pair_to_pad, d_exp_w, d_moe_lat_out, T, n_expert_used, moe_latent_size);
     }
 
     void enqueue_moe_block(const Layer& L, const float* x_f32, const float* routed_f32, float* out_f32, int T) {
@@ -1565,29 +1979,35 @@ struct NemoChonkHipEngine {
             T, n_expert, n_expert_used, expert_weights_scale, router_bias_on_logits);
 
         // 2. Latent down projection [3072 -> 768]
-        if (T <= 4) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(routed_f32, d_x_q8, T, n_embd);
+        if (T <= MAX_VERIFY) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(routed_f32, d_x_q8, T, n_embd);
         linear(L.ffn_latent_down, routed_f32, d_x_q8, d_latent, T);
 
-        // 3. Native MXFP4 top-10 experts: coalesced up [768 -> 4096] + ReLU-tanh-16^2 -> 10x parallel down [4096 -> 768] + reduce
-        nemochonk::k_nc_moe_up_mxfp4<<<dim3(L.ff_dim / 4, n_expert_used, T), 128, 0, stream>>>(
-            L.ffn_up_exps, L.up_exp_stride, L.up_row_bytes,
-            d_latent, d_exp_ids, d_moe_inter, T, n_expert_used, moe_latent_size, L.ff_dim, relu_clamp);
-        nemochonk::k_nc_moe_down_mxfp4_split<<<dim3(moe_latent_size / 4, n_expert_used, T), 128, 0, stream>>>(
-            L.ffn_down_exps, L.down_exp_stride, L.down_row_bytes,
-            d_moe_inter, d_exp_ids, d_exp_w, d_moe_down_part, T, n_expert_used, moe_latent_size, L.ff_dim);
-        nemochonk::k_nc_moe_reduce_sum<<<dim3((moe_latent_size + 255) / 256, T), 256, 0, stream>>>(
-            d_moe_down_part, d_moe_lat_out, T, n_expert_used, moe_latent_size);
+        // 3. Native MXFP4 top-10 experts:
+        //    - Prefill (T > MAX_VERIFY): Grouped MXFP4->FP16 + MALL-tiled rocBLAS WMMA Tensor Cores!
+        //    - Decode  (T <= MAX_VERIFY): 8-row/CTA LDS-LUT MXFP4 kernels (HIP-graph safe)!
+        if (T > MAX_VERIFY) {
+            run_moe_prefill_wmma(L, T);
+        } else {
+            nemochonk::k_nc_moe_up_mxfp4<<<dim3((L.ff_dim + 7) / 8, n_expert_used, T), 128, 0, stream>>>(
+                L.ffn_up_exps, L.up_exp_stride, L.up_row_bytes,
+                d_latent, d_exp_ids, d_moe_inter, T, n_expert_used, moe_latent_size, L.ff_dim, relu_clamp);
+            nemochonk::k_nc_moe_down_mxfp4_split<<<dim3((moe_latent_size + 7) / 8, n_expert_used, T), 128, 0, stream>>>(
+                L.ffn_down_exps, L.down_exp_stride, L.down_row_bytes,
+                d_moe_inter, d_exp_ids, d_exp_w, d_moe_down_part, T, n_expert_used, moe_latent_size, L.ff_dim);
+            nemochonk::k_nc_moe_reduce_sum<<<dim3((moe_latent_size + 255) / 256, T), 256, 0, stream>>>(
+                d_moe_down_part, d_moe_lat_out, T, n_expert_used, moe_latent_size);
+        }
 
         // 4. Routed norm [768] + latent up [768 -> 3072]
         nemochonk::k_nc_rmsnorm_q8<<<T, 256, 0, stream>>>(
-            d_moe_lat_out, L.ffn_routed_norm, d_latent, (T <= 4) ? d_x_q8 : nullptr, T, moe_latent_size, rms_eps);
+            d_moe_lat_out, L.ffn_routed_norm, d_latent, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, moe_latent_size, rms_eps);
         linear(L.ffn_latent_up, d_latent, d_x_q8, d_lat_up_out, T);
 
         // 5. Shared expert: up [3072 -> 4096] -> ReLU-tanh-16^2 -> down [4096 -> 3072]
-        if (T <= 4) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(x_f32, d_x_q8, T, n_embd);
+        if (T <= MAX_VERIFY) nemochonk::k_nc_quantize_q8<<<dim3(((n_embd / 32) + 7) / 8, T), 256, 0, stream>>>(x_f32, d_x_q8, T, n_embd);
         linear(L.ffn_up_shexp, x_f32, d_x_q8, d_sh_mid, T);
         nemochonk::k_nc_relu_clamp_sqr_q8<<<dim3(((L.ff_dim / 32) + 7) / 8, T), 256, 0, stream>>>(
-            d_sh_mid, d_sh_mid, (T <= 4) ? d_x_q8 : nullptr, T, L.ff_dim, relu_clamp);
+            d_sh_mid, d_sh_mid, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, L.ff_dim, relu_clamp);
         linear(L.ffn_down_shexp, d_sh_mid, d_x_q8, d_sh_out, T);
 
         // 6. Sum shared + routed
@@ -1596,7 +2016,7 @@ struct NemoChonkHipEngine {
     }
 
     void enqueue_trunk_body(int T, int pos0_imm, bool use_d_pos0, bool compute_all_logits, bool compute_last_logit,
-                            bool save_snap0, bool run_sparse_idx, int kv_len_hint) {
+                            bool save_snaps, bool run_sparse_idx, int kv_len_hint, bool save_prefill_h = false) {
         const int32_t* d_p0 = use_d_pos0 ? d_pos0 : nullptr;
         nemochonk::k_nc_gather_embd<<<T, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(tok_embd.d_ptr), tok_embd.type, tok_embd.rb,
@@ -1610,7 +2030,7 @@ struct NemoChonkHipEngine {
                     d_streams, L.hc_moe_read, L.ffn_pre_exp_norm, d_shortcut, nullptr, T, n_embd, rms_eps);
             }
             nemochonk::k_nc_hc_read_norm<<<T, 256, 0, stream>>>(
-                d_streams, L.hc_attn_read, L.attn_norm, d_cur, (T <= 4) ? d_x_q8 : nullptr, T, n_embd, rms_eps);
+                d_streams, L.hc_attn_read, L.attn_norm, d_cur, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, n_embd, rms_eps);
 
             if (L.is_recr) {
                 // Rank-3 Gated Delta Product
@@ -1619,13 +2039,13 @@ struct NemoChonkHipEngine {
                 linear(L.gdp_alpha, d_cur, d_x_q8, d_gdp_alpha, T);
                 linear(L.gdp_beta,  d_cur, d_x_q8, d_gdp_beta,  T);
                 nemochonk::k_nc_gdp_conv_silu<<<(16896 + 255) / 256, 256, 0, stream>>>(
-                    d_gdp_qkv, L.ssm_conv1d, L.conv_state, save_snap0 ? L.conv_snap0 : nullptr, d_gdp_mixed, T, 16896);
+                    d_gdp_qkv, L.ssm_conv1d, L.conv_state, save_snaps ? L.conv_snap0 : nullptr, d_gdp_mixed, T, 16896, MAX_SNAPS);
                 nemochonk::k_nc_gdp_l2_norm<<<dim3(96, T), 32, 0, stream>>>(d_gdp_mixed, T, 16896);
                 nemochonk::k_nc_gdp_recurrent<<<dim3(24, 16), 128, 0, stream>>>(
                     d_gdp_mixed, d_gdp_alpha, d_gdp_beta, L.ssm_a, L.ssm_dt_b, d_gdp_gate,
-                    L.gdp_state, save_snap0 ? L.gdp_snap0 : nullptr, d_gdp_out, T);
+                    L.gdp_state, save_snaps ? L.gdp_snap0 : nullptr, d_gdp_out, T, MAX_SNAPS);
                 nemochonk::k_nc_gdp_head_norm_q8<<<dim3(24, T), 32, 0, stream>>>(
-                    d_gdp_out, L.ssm_norm, (T <= 4) ? d_x_q8 : nullptr, T, rms_eps);
+                    d_gdp_out, L.ssm_norm, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, rms_eps);
                 linear(L.gdp_wo, d_gdp_out, d_x_q8, d_sub_out, T);
             } else {
                 enqueue_mqa_block(L, d_cur, d_x_q8, d_sub_out, T, d_p0, pos0_imm, run_sparse_idx, kv_len_hint);
@@ -1636,13 +2056,13 @@ struct NemoChonkHipEngine {
 
             if (L.has_ffn) {
                 nemochonk::k_nc_hc_read_norm<<<T, 256, 0, stream>>>(
-                    d_streams, L.hc_ffn_read, L.ffn_norm, d_cur, (T <= 4) ? d_x_q8 : nullptr, T, n_embd, rms_eps);
+                    d_streams, L.hc_ffn_read, L.ffn_norm, d_cur, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, n_embd, rms_eps);
                 if (L.is_moe) {
                     enqueue_moe_block(L, d_cur, d_shortcut, d_sub_out, T);
                 } else {
                     linear(L.ffn_up, d_cur, d_x_q8, d_ffn_mid, T);
                     nemochonk::k_nc_relu_clamp_sqr_q8<<<dim3(((L.ff_dim / 32) + 7) / 8, T), 256, 0, stream>>>(
-                        d_ffn_mid, d_ffn_mid, (T <= 4) ? d_x_q8 : nullptr, T, L.ff_dim, relu_clamp);
+                        d_ffn_mid, d_ffn_mid, (T <= MAX_VERIFY) ? d_x_q8 : nullptr, T, L.ff_dim, relu_clamp);
                     linear(L.ffn_down, d_ffn_mid, d_x_q8, d_sub_out, T);
                 }
                 nemochonk::k_nc_hc_write<<<dim3((n_embd + 255) / 256, T), 256, 0, stream>>>(
@@ -1650,28 +2070,61 @@ struct NemoChonkHipEngine {
             }
         }
 
-        // Final head read + output_norm
+        // Final head read + output_norm (also output unnormalized hc_head_read for MTP hnorm!)
+        float* raw_h_dst = compute_all_logits ? d_trunk_h : ((save_prefill_h || compute_last_logit) ? d_lat_up_out : nullptr);
         nemochonk::k_nc_hc_read_norm<<<T, 256, 0, stream>>>(
             d_streams, hc_head_read, output_norm, d_cur, (compute_all_logits || compute_last_logit) ? d_x_q8 : nullptr,
-            T, n_embd, rms_eps);
+            T, n_embd, rms_eps, raw_h_dst);
 
         if (compute_all_logits) {
-            HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_trunk_h, d_cur, size_t(T) * n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream));
             linear(lm_head, d_cur, d_x_q8, d_logits, T);
             k_topk32_stage1<<<dim3(32, T), 256, 0, stream>>>(d_logits, n_vocab, d_topk_tmp_val, d_topk_tmp_idx);
             k_topk32_stage2<<<T, 256, 0, stream>>>(d_topk_tmp_val, d_topk_tmp_idx, d_topk_val, d_topk_idx);
         } else if (compute_last_logit) {
             const float* last_h = d_cur + size_t(T - 1) * n_embd;
+            const float* last_raw_h = d_lat_up_out + size_t(T - 1) * n_embd;
             const block_q8_1_act* last_q8 = d_x_q8 + size_t(T - 1) * (n_embd / 32);
-            HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_trunk_h, last_h, size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+            HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_trunk_h, last_raw_h, size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream));
             linear(lm_head, last_h, last_q8, d_logits, 1);
             k_topk32_stage1<<<dim3(32, 1), 256, 0, stream>>>(d_logits, n_vocab, d_topk_tmp_val, d_topk_tmp_idx);
             k_topk32_stage2<<<1, 256, 0, stream>>>(d_topk_tmp_val, d_topk_tmp_idx, d_topk_val, d_topk_idx);
         }
     }
 
-    void enqueue_mtp_body(int h_slot, bool run_sparse, int pos_imm) {
-        const float* h_src = d_trunk_h + size_t(h_slot) * n_embd;
+    // Batched MTP MQA KV + Indexer-K prefill catchup (zero attention, zero MoE, zero LM head!)
+    // Expects token IDs in d_tok_ids[0..m_nt-1] and matching unnormalized h in d_gdp_mixed[0..m_nt-1].
+    void enqueue_mtp_kv_prefill(int m_nt, int pos0_mtp) {
+        if (m_nt <= 0) return;
+        nemochonk::k_nc_gather_embd<<<m_nt, 256, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(tok_embd.d_ptr), tok_embd.type, tok_embd.rb,
+            d_tok_ids, d_sh_out, nullptr, m_nt, n_embd);
+        nemochonk::k_nc_rmsnorm_q8<<<m_nt, 256, 0, stream>>>(d_sh_out,    mtp.enorm, d_sh_out, nullptr, m_nt, n_embd, rms_eps);
+        nemochonk::k_nc_rmsnorm_q8<<<m_nt, 256, 0, stream>>>(d_gdp_mixed, mtp.hnorm, d_cur,    nullptr, m_nt, n_embd, rms_eps);
+        nemochonk::k_nc_mtp_concat<<<dim3((n_embd + 255) / 256, m_nt), 256, 0, stream>>>(d_sh_out, d_cur, d_gdp_qkv, m_nt, n_embd);
+        if (m_nt <= MAX_VERIFY) {
+            nemochonk::k_nc_quantize_q8<<<dim3(((2 * n_embd / 32) + 7) / 8, m_nt), 256, 0, stream>>>(d_gdp_qkv, d_x_q8, m_nt, 2 * n_embd);
+        }
+        linear(mtp.eh_proj, d_gdp_qkv, d_x_q8, d_shortcut, m_nt);
+        nemochonk::k_nc_rmsnorm_q8<<<m_nt, 256, 0, stream>>>(
+            d_shortcut, mtp.blk.attn_norm, d_cur, (m_nt <= MAX_VERIFY) ? d_x_q8 : nullptr, m_nt, n_embd, rms_eps);
+        linear(mtp.blk.mqa_qkv, d_cur, d_x_q8, d_mqa_qkv, m_nt);
+        linear(mtp.blk.idx_k,   d_cur, d_x_q8, d_idx_k_raw, m_nt);
+        nemochonk::k_nc_layernorm<<<m_nt, 256, 0, stream>>>(d_idx_k_raw, mtp.blk.idx_k_norm, mtp.blk.idx_k_norm_b, d_idx_k, m_nt, idx_dim, ln_eps);
+        if (m_nt == 1) {
+            nemochonk::k_nc_mqa_store_kv<<<1, 256, 0, stream>>>(
+                d_mqa_qkv + 4096, d_mqa_qkv + 4352, d_idx_k,
+                mtp.blk.k_cache, mtp.blk.v_cache, mtp.blk.idx_k_cache, nullptr, pos0_mtp, 1);
+        } else {
+            nemochonk::k_nc_split_mqa_qkv<<<dim3((4608 + 255) / 256, m_nt), 256, 0, stream>>>(
+                d_mqa_qkv, d_mqa_out, d_sh_out, d_lat_up_out, m_nt);
+            nemochonk::k_nc_mqa_store_kv<<<m_nt, 256, 0, stream>>>(
+                d_sh_out, d_lat_up_out, d_idx_k,
+                mtp.blk.k_cache, mtp.blk.v_cache, mtp.blk.idx_k_cache, nullptr, pos0_mtp, m_nt);
+        }
+    }
+
+    void enqueue_mtp_body(int h_slot, bool from_mtp_res, bool compute_logits, bool run_sparse, int pos_imm) {
+        const float* h_src = from_mtp_res ? d_mtp_res : (d_trunk_h + size_t(h_slot) * n_embd);
         nemochonk::k_nc_gather_embd<<<1, 256, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(tok_embd.d_ptr), tok_embd.type, tok_embd.rb,
             d_tok_ids, d_mtp_e, nullptr, 1, n_embd);
@@ -1684,6 +2137,8 @@ struct NemoChonkHipEngine {
         nemochonk::k_nc_rmsnorm_q8<<<1, 256, 0, stream>>>(d_mtp_x, mtp.blk.attn_norm, d_cur, d_x_q8, 1, n_embd, rms_eps);
         enqueue_mqa_block(mtp.blk, d_cur, d_x_q8, d_sub_out, 1, d_mtp_pos0, pos_imm, run_sparse, run_sparse ? (pos_imm + 1) : idx_top_k);
         nemochonk::k_nc_add<<<(n_embd + 255) / 256, 256, 0, stream>>>(d_mtp_x, d_sub_out, d_mtp_res, size_t(n_embd));
+
+        if (!compute_logits) return; // KV catchup only needs MQA KV cache populated!
 
         nemochonk::k_nc_rmsnorm_q8<<<1, 256, 0, stream>>>(d_mtp_res, mtp.blk.ffn_norm, d_cur, nullptr, 1, n_embd, rms_eps);
         if (mtp.blk.ffn_pre_exp_norm) {
@@ -1700,28 +2155,50 @@ struct NemoChonkHipEngine {
         k_topk32_stage2<<<1, 256, 0, stream>>>(d_topk_tmp_val, d_topk_tmp_idx, d_topk_val, d_topk_idx);
     }
 
-    // Run 1-token MTP draft given (tok_id, d_trunk_h[h_slot]) at position mtp_pos! (HIP-graphed for pos < 2048!)
-    int32_t run_mtp_step(int32_t tok_id, int h_slot, int pos_for_mtp) {
+    // Run 1-token MTP draft given (tok_id, d_trunk_h[h_slot] or d_mtp_res) at pos_for_mtp! (HIP-graphed!)
+    int32_t run_mtp_step(int32_t tok_id, int h_slot, bool from_mtp_res, int pos_for_mtp) {
         HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, &tok_id, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_mtp_pos0, &pos_for_mtp, sizeof(int32_t), hipMemcpyHostToDevice, stream));
         bool need_sparse = (pos_for_mtp >= idx_top_k);
-        if (!need_sparse && h_slot >= 0 && h_slot < 2) {
-            if (!graph_mtp[h_slot]) {
+        if (!need_sparse && (from_mtp_res || (h_slot >= 0 && h_slot < MAX_VERIFY))) {
+            hipGraphExec_t& gx = from_mtp_res ? graph_mtp_chain : graph_mtp_trunk[h_slot];
+            if (!gx) {
                 HELIOS_NC_HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
-                enqueue_mtp_body(h_slot, false, 0);
+                enqueue_mtp_body(h_slot, from_mtp_res, true, false, 0);
                 hipGraph_t g = nullptr;
                 HELIOS_NC_HIP_CHECK(hipStreamEndCapture(stream, &g));
-                HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&graph_mtp[h_slot], g, nullptr, nullptr, 0));
+                HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&gx, g, nullptr, nullptr, 0));
                 HELIOS_NC_HIP_CHECK(hipGraphDestroy(g));
             }
-            HELIOS_NC_HIP_CHECK(hipGraphLaunch(graph_mtp[h_slot], stream));
+            HELIOS_NC_HIP_CHECK(hipGraphLaunch(gx, stream));
         } else {
-            enqueue_mtp_body(h_slot, need_sparse, pos_for_mtp);
+            enqueue_mtp_body(h_slot, from_mtp_res, true, need_sparse, pos_for_mtp);
         }
         HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_val, d_topk_val, 32 * sizeof(float), hipMemcpyDeviceToHost, stream));
         HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_idx, d_topk_idx, 32 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         HELIOS_NC_HIP_CHECK(hipStreamSynchronize(stream));
         return h_topk_idx[0];
+    }
+
+    // Fast MTP KV-only catchup (skips MoE + LM head!)
+    void run_mtp_kv_catchup(int32_t tok_id, int h_slot, int pos_for_mtp) {
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, &tok_id, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_mtp_pos0, &pos_for_mtp, sizeof(int32_t), hipMemcpyHostToDevice, stream));
+        bool need_sparse = (pos_for_mtp >= idx_top_k);
+        if (!need_sparse && h_slot >= 0 && h_slot < MAX_VERIFY) {
+            hipGraphExec_t& gx = graph_mtp_catchup[h_slot];
+            if (!gx) {
+                HELIOS_NC_HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+                enqueue_mtp_body(h_slot, false, false, false, 0);
+                hipGraph_t g = nullptr;
+                HELIOS_NC_HIP_CHECK(hipStreamEndCapture(stream, &g));
+                HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&gx, g, nullptr, nullptr, 0));
+                HELIOS_NC_HIP_CHECK(hipGraphDestroy(g));
+            }
+            HELIOS_NC_HIP_CHECK(hipGraphLaunch(gx, stream));
+        } else {
+            enqueue_mtp_body(h_slot, false, false, need_sparse, pos_for_mtp);
+        }
     }
 
     void forward_prefill(const int32_t* toks, int n, bool need_last_logit) {
@@ -1730,7 +2207,29 @@ struct NemoChonkHipEngine {
             bool is_last = (off + nt == n);
             HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks + off, size_t(nt) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
             enqueue_trunk_body(nt, cur_pos, false, false, (need_last_logit && is_last), false,
-                               (cur_pos + nt > idx_top_k), cur_pos + nt);
+                               (cur_pos + nt > idx_top_k), cur_pos + nt, /*save_prefill_h=*/mtp.loaded);
+            if (mtp.loaded) {
+                if (off == 0) {
+                    int m_nt = nt - 1;
+                    if (m_nt > 0) {
+                        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_gdp_mixed, d_lat_up_out, size_t(m_nt) * n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks + 1, size_t(m_nt) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+                    }
+                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_mtp_prev_h, d_lat_up_out + size_t(nt - 1) * n_embd, size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    if (m_nt > 0) {
+                        enqueue_mtp_kv_prefill(m_nt, 0);
+                        mtp_pos += m_nt;
+                    }
+                } else {
+                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_gdp_mixed, d_mtp_prev_h, size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    if (nt > 1) {
+                        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_gdp_mixed + n_embd, d_lat_up_out, size_t(nt - 1) * n_embd * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    }
+                    HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_mtp_prev_h, d_lat_up_out + size_t(nt - 1) * n_embd, size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, stream));
+                    enqueue_mtp_kv_prefill(nt, mtp_pos);
+                    mtp_pos += nt;
+                }
+            }
             cur_pos += nt;
         }
         if (need_last_logit) {
@@ -1763,27 +2262,30 @@ struct NemoChonkHipEngine {
         cur_pos += 1;
     }
 
-    void forward_verify_t2(int32_t tok0, int32_t tok1) {
-        int32_t pair[2] = {tok0, tok1};
-        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, pair, 2 * sizeof(int32_t), hipMemcpyHostToDevice, stream));
+    bool forward_verify_t(const int32_t* batch, int T) {
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_tok_ids, batch, size_t(T) * sizeof(int32_t), hipMemcpyHostToDevice, stream));
         HELIOS_NC_HIP_CHECK(hipMemcpyAsync(d_pos0, &cur_pos, sizeof(int32_t), hipMemcpyHostToDevice, stream));
-        bool need_sparse = (cur_pos + 2 > idx_top_k);
-        if (!need_sparse) {
-            if (!graph_t2) {
+        bool need_sparse = (cur_pos + T > idx_top_k);
+        bool captured = false;
+        if (!need_sparse && T >= 2 && T <= MAX_VERIFY) {
+            hipGraphExec_t& gx = graph_verify[T];
+            if (!gx) {
+                captured = true;
                 HELIOS_NC_HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
-                enqueue_trunk_body(2, 0, true, true, false, /*save_snap0=*/true, false, idx_top_k);
+                enqueue_trunk_body(T, 0, true, true, false, /*save_snaps=*/true, false, idx_top_k);
                 hipGraph_t g = nullptr;
                 HELIOS_NC_HIP_CHECK(hipStreamEndCapture(stream, &g));
-                HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&graph_t2, g, nullptr, nullptr, 0));
+                HELIOS_NC_HIP_CHECK(hipGraphInstantiate(&gx, g, nullptr, nullptr, 0));
                 HELIOS_NC_HIP_CHECK(hipGraphDestroy(g));
             }
-            HELIOS_NC_HIP_CHECK(hipGraphLaunch(graph_t2, stream));
+            HELIOS_NC_HIP_CHECK(hipGraphLaunch(gx, stream));
         } else {
-            enqueue_trunk_body(2, cur_pos, false, true, false, /*save_snap0=*/true, true, cur_pos + 2);
+            enqueue_trunk_body(T, cur_pos, false, true, false, /*save_snaps=*/true, need_sparse, cur_pos + T);
         }
-        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_val, d_topk_val, 64 * sizeof(float), hipMemcpyDeviceToHost, stream));
-        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_idx, d_topk_idx, 64 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_val, d_topk_val, size_t(T) * 32 * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HELIOS_NC_HIP_CHECK(hipMemcpyAsync(h_topk_idx, d_topk_idx, size_t(T) * 32 * sizeof(int32_t), hipMemcpyDeviceToHost, stream));
         HELIOS_NC_HIP_CHECK(hipStreamSynchronize(stream));
+        return captured;
     }
 
     int32_t sample_from_slot(int slot_idx, const GenRequest& req, std::mt19937_64& rng,
@@ -1966,70 +2468,164 @@ struct NemoChonkHipEngine {
 
         auto tg0 = std::chrono::steady_clock::now();
         int32_t cur_tok = sample_from_slot(0, req, rng, jsc, jsc.active() && !in_think, gen_counts);
+        std::vector<int32_t> hist = prompt_ids;
+        ResumePromptLookup lookup;
+        lookup.begin_request(prompt_ids.size());
+        AdaptiveDraftController draft_ctrl;
+        draft_ctrl.set_cost_model(&draft_cost_model);
+        draft_ctrl.reset();
+        const bool is_greedy = (req.temperature <= 1e-5f);
+
         bool keep_going = emit_tok(cur_tok);
         int last_h_slot = 0; // d_trunk_h[last_h_slot] corresponds to the token that produced cur_tok
         int n_draft_tot = 0, n_accept_tot = 0;
 
+        auto build_slot_probs = [&](int slot, float temp, float* out_p, int32_t* out_id) -> int {
+            const float* vals = h_topk_val + size_t(slot) * 32;
+            const int32_t* idxs = h_topk_idx + size_t(slot) * 32;
+            float mx = vals[0];
+            float inv_t = (temp > 1e-5f) ? (1.0f / temp) : 1.0f;
+            float sum = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                out_id[k] = idxs[k];
+                out_p[k]  = std::exp((vals[k] - mx) * inv_t);
+                sum += out_p[k];
+            }
+            float inv_s = 1.0f / std::max(sum, 1e-12f);
+            for (int k = 0; k < 32; ++k) out_p[k] *= inv_s;
+            return 32;
+        };
+
         while (keep_going && st.pred_n < max_new && cur_pos < max_ctx - MAX_VERIFY) {
             if (req.is_cancelled && req.is_cancelled()) { st.cancelled = true; st.finish_reason = "cancelled"; break; }
-            bool use_mtp = mtp.loaded && !jsc.active() && !req.has_penalties() && !req.logprobs &&
-                           (max_new - st.pred_n) >= 2;
-            if (use_mtp) {
-                int32_t draft_tok = run_mtp_step(cur_tok, last_h_slot, mtp_pos);
-                // Save MTP top-32 distribution for temperature > 0 speculative rejection sampling!
-                float q_prob_draft = 1.0f;
-                if (req.temperature > 1e-5f) {
-                    draft_tok = sample_from_slot(0, req, rng, jsc, false, gen_counts);
-                    float mx = h_topk_val[0], inv_t = 1.0f / req.temperature, sp = 0.0f;
-                    for (int k = 0; k < 32; ++k) sp += std::exp((h_topk_val[k] - mx) * inv_t);
-                    for (int k = 0; k < 32; ++k) {
-                        if (h_topk_idx[k] == draft_tok) {
-                            q_prob_draft = std::exp((h_topk_val[k] - mx) * inv_t) / std::max(sp, 1e-12f);
-                            break;
-                        }
-                    }
-                }
-                mtp_pos++;
-                n_draft_tot++;
+            int rem = max_new - st.pred_n;
+            bool can_spec = !jsc.active() && !req.has_penalties() && !req.logprobs && rem >= 2;
+            if (can_spec) {
+                auto ts0 = std::chrono::steady_clock::now();
+                int32_t batch[MAX_VERIFY];
+                batch[0] = cur_tok;
+                float q_prob_d[MAX_VERIFY] = {};
+                int n_draft = 0;
+                bool from_lookup = false;
+                size_t matched_start = ResumePromptLookup::kNoResume;
+                int saved_mtp = mtp_pos;
 
-                forward_verify_t2(cur_tok, draft_tok);
-                int32_t target0 = sample_from_slot(0, req, rng, jsc, false, gen_counts);
-                bool accepted = false;
-                if (req.temperature <= 1e-5f) {
-                    accepted = (target0 == draft_tok);
-                } else {
-                    float mx = h_topk_val[0], inv_t = 1.0f / req.temperature, sp = 0.0f, p_d = 0.0f;
-                    for (int k = 0; k < 32; ++k) sp += std::exp((h_topk_val[k] - mx) * inv_t);
-                    for (int k = 0; k < 32; ++k) {
-                        if (h_topk_idx[k] == draft_tok) {
-                            p_d = std::exp((h_topk_val[k] - mx) * inv_t) / std::max(sp, 1e-12f);
-                            break;
+                // 1. Zero-GPU-cost O(1) prompt/history lookup (up to 5 tokens!)
+                int max_d = std::min(MAX_VERIFY - 1, rem - 1);
+                int lk = lookup.propose(hist, cur_tok, is_greedy, max_d, batch + 1, matched_start);
+                if (lk >= 2) {
+                    from_lookup = true;
+                    n_draft = lk;
+                    for (int d = 0; d < n_draft; ++d) q_prob_d[d] = 1.0f;
+                } else if (mtp.loaded) {
+                    // 2. Adaptive multi-step MTP drafting (up to d=5 tokens!)
+                    int target_d = draft_ctrl.choose_depth(max_d, false);
+                    int32_t prev_dt = cur_tok;
+                    float cum_conf = 1.0f;
+                    const float step_floor = is_greedy ? 0.25f : 0.34f;
+                    const float cum_floor  = is_greedy ? 0.12f : 0.20f;
+                    for (int d = 0; d < target_d; ++d) {
+                        int32_t dt = run_mtp_step(prev_dt, last_h_slot, (d > 0), saved_mtp + d);
+                        float qp[32]; int32_t qi[32];
+                        build_slot_probs(0, is_greedy ? 0.7f : req.temperature, qp, qi);
+                        float conf = qp[0];
+                        if (!is_greedy) {
+                            dt = sample_from_slot(0, req, rng, jsc, false, gen_counts);
+                            conf = 0.0f;
+                            for (int k = 0; k < 32; ++k) if (qi[k] == dt) { conf = qp[k]; break; }
+                        }
+                        batch[1 + d] = dt;
+                        q_prob_d[d]  = is_greedy ? 1.0f : conf;
+                        n_draft = d + 1;
+                        prev_dt = dt;
+                        cum_conf *= conf;
+                        if (conf < step_floor || (d >= 1 && cum_conf < cum_floor)) break;
+                    }
+                }
+
+                if (n_draft > 0) {
+                    if (from_lookup && mtp.loaded) {
+                        // Populate MTP KV for batch[0] while d_trunk_h[last_h_slot] still holds previous step's h!
+                        run_mtp_kv_catchup(batch[0], last_h_slot, saved_mtp);
+                    }
+                    n_draft_tot += n_draft;
+                    int T = 1 + n_draft;
+                    bool cap = forward_verify_t(batch, T);
+
+                    int acc = 0;
+                    int32_t bonus = 0;
+                    bool rejected = false;
+                    for (int d = 0; d < n_draft; ++d) {
+                        if (is_greedy) {
+                            int32_t target = sample_from_slot(d, req, rng, jsc, false, gen_counts);
+                            if (target == batch[1 + d]) {
+                                acc++;
+                            } else {
+                                bonus = target;
+                                rejected = true;
+                                break;
+                            }
+                        } else {
+                            float pp[32]; int32_t pi[32];
+                            build_slot_probs(d, req.temperature, pp, pi);
+                            float p_d = 0.0f;
+                            for (int k = 0; k < 32; ++k) if (pi[k] == batch[1 + d]) { p_d = pp[k]; break; }
+                            std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+                            if (q_prob_d[d] > 0.0f && u01(rng) <= std::min(1.0f, p_d / q_prob_d[d])) {
+                                acc++;
+                            } else {
+                                bonus = sample_from_slot(d, req, rng, jsc, false, gen_counts);
+                                rejected = true;
+                                break;
+                            }
                         }
                     }
-                    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
-                    accepted = (q_prob_draft > 0.0f && u01(rng) <= std::min(1.0f, p_d / q_prob_draft));
+                    if (!rejected) {
+                        bonus = sample_from_slot(n_draft, req, rng, jsc, false, gen_counts);
+                    }
+
+                    n_accept_tot += acc;
+                    if (acc < n_draft) {
+                        rollback_gdp_to_snap(acc);
+                    }
+                    cur_pos += (acc + 1);
+                    for (int d = 0; d <= acc; ++d) hist.push_back(batch[d]);
+
+                    if (from_lookup) {
+                        lookup.observe(matched_start, n_draft, acc);
+                        if (mtp.loaded) {
+                            for (int c = 1; c <= acc; ++c) {
+                                run_mtp_kv_catchup(batch[c], c - 1, saved_mtp + c);
+                            }
+                            mtp_pos = saved_mtp + acc + 1;
+                        }
+                    } else if (mtp.loaded) {
+                        draft_ctrl.observe(n_draft, acc);
+                        if (acc == n_draft && n_draft > 0) {
+                            run_mtp_kv_catchup(batch[n_draft], n_draft - 1, saved_mtp + n_draft);
+                        }
+                        mtp_pos = saved_mtp + acc + 1;
+                    }
+
+                    double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                    if (!cap && !from_lookup && mtp.loaded && n_draft <= DraftCostModel::kMaxSingleDepth) {
+                        draft_cost_model.observe_step(false, n_draft, float(step_ms));
+                    }
+
+                    last_h_slot = acc;
+                    for (int d = 0; d < acc; ++d) {
+                        if (!emit_tok(batch[1 + d])) { keep_going = false; break; }
+                        if (st.pred_n >= max_new) { keep_going = false; break; }
+                    }
+                    if (keep_going && st.pred_n < max_new) {
+                        cur_tok = bonus;
+                        keep_going = emit_tok(cur_tok);
+                    }
+                    continue;
                 }
-                if (accepted) {
-                    n_accept_tot++;
-                    cur_pos += 2;
-                    if (!emit_tok(draft_tok)) { keep_going = false; break; }
-                    if (st.pred_n >= max_new) break;
-                    // Bonus token from slot 1!
-                    int32_t target1 = sample_from_slot(1, req, rng, jsc, false, gen_counts);
-                    cur_tok = target1;
-                    last_h_slot = 1;
-                    keep_going = emit_tok(cur_tok);
-                } else {
-                    // Reject draft_tok: restore GDP recurrent & conv states to post-tok0 snapshot!
-                    rollback_gdp_to_snap0();
-                    cur_pos += 1;
-                    cur_tok = target0;
-                    last_h_slot = 0;
-                    keep_going = emit_tok(cur_tok);
-                }
-                continue;
             }
 
+            hist.push_back(cur_tok);
             forward_decode_t1(cur_tok);
             last_h_slot = 0;
             TokenLogprobInfo lp{};
