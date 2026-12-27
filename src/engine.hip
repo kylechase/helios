@@ -6880,7 +6880,9 @@ int main(int argc, char** argv) {
         } else {
             halo::NemoChonkHipEngine neng;
             bool q4_dense = (quant_profile == "q4" || quant_profile == "q4-fast");
+            if (draft_vocab_n >= 0) neng.draft_n_vocab = draft_vocab_n;
             neng.load(main_gguf, max_ctx_len, mtp_gguf, q4_dense);
+            if (do_microprof) { neng.run_microprof(); return 0; }
             return run_native_serve(neng, halo::ChatFormat::NEMOCHONK, "helios-nemochonk");
         }
     }
