@@ -207,7 +207,7 @@ struct Qwen4Engine {
 
     int32_t* d_pos0 = nullptr, *d_pos1 = nullptr;
     int32_t* d_mtp_slot = nullptr, *d_mtp_slot1 = nullptr;
-    int32_t* d_mtp_slots = nullptr, *d_mtp_slots1 = nullptr; // [4] per-step KV slots for GPU-chained MTP
+    int32_t* d_mtp_slots = nullptr, *d_mtp_slots1 = nullptr; // [8] per-step KV slots for GPU-chained MTP
     MtpChainParams* d_mtp_params = nullptr;                  // [2] greedy/sampled chain params (slot 0 & 1)
     int32_t* d_mtp_picked = nullptr, *h_mtp_picked = nullptr; // [8] picked draft_idx per chained step
     uint8_t* d_draft_tok_emb = nullptr;                      // GPU copy of draft_n_vocab rows of token_embd
@@ -216,7 +216,7 @@ struct Qwen4Engine {
     SyclGraphExec decode_graphs_s1[MAX_VERIFY + 1][2][4] = {};
     SyclGraphExec mtp_graph[2] = {};
     SyclGraphExec mtp_s1_graph[2] = {};
-    SyclGraphExec mtp_chain_graph[2][5][2] = {}; // [sid][K in 2..4][sp_m]
+    SyclGraphExec mtp_chain_graph[2][MAX_VERIFY][2] = {}; // [sid][K in 2..7][sp_m]
     float draft_temp_scale = 0.75f;
     SyclGraphExec dual_graphs[4][4][2][2] = {};
     SyclGraphExec mtp_2slot_graph;
@@ -915,8 +915,8 @@ struct Qwen4Engine {
         sycl_alloc_dev(d_pos1, sizeof(int32_t), q);
         sycl_alloc_dev(d_mtp_slot, sizeof(int32_t), q);
         sycl_alloc_dev(d_mtp_slot1, sizeof(int32_t), q);
-        sycl_alloc_dev(d_mtp_slots, 4 * sizeof(int32_t), q);
-        sycl_alloc_dev(d_mtp_slots1, 4 * sizeof(int32_t), q);
+        sycl_alloc_dev(d_mtp_slots, 8 * sizeof(int32_t), q);
+        sycl_alloc_dev(d_mtp_slots1, 8 * sizeof(int32_t), q);
         sycl_alloc_dev(d_mtp_params, 2 * sizeof(MtpChainParams), q);
         sycl_alloc_dev(d_mtp_picked, 8 * sizeof(int32_t), q);
         sycl_alloc_host(h_mtp_picked, 8 * sizeof(int32_t), q);
@@ -4633,7 +4633,7 @@ struct Qwen4Engine {
         int& mlen = (sid == 0) ? mtp_kv_len : s1_mtp_kv_len;
         int base_slot = mlen;
         // Fallback for K==1, unavailable GPU draft_tok_emb, or single-step sp_m=0->1 boundary crossing at slot 511
-        if (K <= 1 || K > 4 || !d_draft_tok_emb || (base_slot < 512 && base_slot + K - 1 >= 512)) {
+        if (K <= 1 || K >= MAX_VERIFY || !d_draft_tok_emb || (base_slot < 512 && base_slot + K - 1 >= 512)) {
             int32_t dt = tok_in;
             for (int d = 0; d < K; ++d) {
                 float c = 1.0f;
@@ -4651,7 +4651,8 @@ struct Qwen4Engine {
         ev_tok_copied = q.ext_oneapi_submit_barrier();
         ev_tok_pending = true;
 
-        int32_t slots_h[4] = {base_slot, base_slot + 1, base_slot + 2, base_slot + 3};
+        int32_t slots_h[MAX_VERIFY] = {};
+        for (int d = 0; d < K; ++d) slots_h[d] = base_slot + d;
         mlen += K;
         int32_t* d_sl_arr = (sid == 0) ? d_mtp_slots : d_mtp_slots1;
         q.memcpy(d_sl_arr, slots_h, size_t(K) * sizeof(int32_t));
@@ -6250,7 +6251,7 @@ int main(int argc, char** argv) {
     int max_ctx_len = 262144;
     int dense_q4_mode = 1; // 0=none, 1=HALO_Q4_1 (gs=32 asym, verified 95% GSM8K!), 2=HALO_Q4_0, 3=HALO_Q4_1_64
     uint32_t dense_mask = 0xFDu; // GDN(q4_1_64) + QSA/MoE_sh/PLE/HC_up(q4_1) + F16 rtr + blk.40 (HC w_down_inj lossless Q8_0!)
-    int draft_vocab_n = 16384;
+    int draft_vocab_n = 65536;
     int moe_q4_mode = 3; // 0=none (UD-Q4_K_XL / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64 (4.50 bpw asym)
     int lm_q4_mode = 3;  // 0=none (Q6_K / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64
     std::string quant_profile = "q4";

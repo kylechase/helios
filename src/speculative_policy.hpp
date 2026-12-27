@@ -217,12 +217,12 @@ private:
 // ============================================================================
 class DraftCostModel {
 public:
-    static constexpr int kMaxSingleDepth = 4; // d in 0..4 (T = 1..5)
+    static constexpr int kMaxSingleDepth = 7; // d in 0..7 (T = 1..8)
     static constexpr int kMaxDualDepth   = 2; // d in 0..2 (T = 1+1..3+3)
 
     // Prior ratios from measured gfx1151 step latencies (used before first
     // observation and for proportional scaling when only 1 depth is seen).
-    static constexpr float kPriorSingle[kMaxSingleDepth + 1] = {14.38f, 18.10f, 21.10f, 24.35f, 27.96f};
+    static constexpr float kPriorSingle[kMaxSingleDepth + 1] = {14.38f, 18.10f, 21.10f, 24.35f, 27.96f, 31.60f, 35.30f, 39.10f};
     static constexpr float kPriorDual[kMaxDualDepth + 1]     = {18.00f, 24.85f, 31.10f};
 
     DraftCostModel() { reset(); }
@@ -433,11 +433,13 @@ public:
 
         // Geometric survival parameter p from running mean accepted tokens:
         // E[acc] = p / (1 - p)  =>  p = E[acc] / (E[acc] + 1)
-        float p = std::clamp(ema_acc_ / (ema_acc_ + 1.0f), 0.15f, 0.94f);
-        // Censored full-acceptance probe: if the last 2+ steps accepted ALL drafts,
-        // probe upward rather than getting stuck below the true run length.
+        float p = std::clamp(ema_acc_ / (ema_acc_ + 1.0f), 0.15f, 0.96f);
+        // Censored full-acceptance probe: if the last step(s) accepted ALL drafts,
+        // probe upward quickly rather than getting stuck below the true run length.
         if (last_censored_ && full_streak_ >= 2) {
-            p = std::min(0.95f, std::max(0.84f, p + 0.14f));
+            p = std::min(0.97f, std::max(0.88f, p + 0.15f));
+        } else if (last_censored_ && full_streak_ == 1) {
+            p = std::min(0.95f, p + 0.06f);
         }
 
         float survival = 1.0f;
@@ -463,14 +465,14 @@ public:
             full_streak_++;
             last_censored_ = true;
             // Full acceptance is right-censored: true geometric run is likely > drafted
-            float target = float(accepted) + 0.65f;
-            ema_acc_ = 0.78f * ema_acc_ + 0.22f * target;
+            float target = float(accepted) + 0.95f;
+            ema_acc_ = 0.72f * ema_acc_ + 0.28f * target;
         } else {
             full_streak_ = 0;
             last_censored_ = false;
             ema_acc_ = 0.80f * ema_acc_ + 0.20f * float(accepted);
         }
-        ema_acc_ = std::clamp(ema_acc_, 0.15f, 6.0f);
+        ema_acc_ = std::clamp(ema_acc_, 0.15f, 8.5f);
     }
 
     float ema_accepted() const { return ema_acc_; }

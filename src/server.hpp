@@ -2021,7 +2021,8 @@ inline std::string format_nemochonk_prompt(const std::vector<ChatMessage>& msgs,
     bool active_tools = !tools.empty() && tool_choice != "none";
     std::string eff = reasoning_effort;
     for (char& c : eff) c = char(std::tolower((unsigned char)c));
-    if (!enable_thinking || eff == "off" || eff == "none" || eff == "low" || eff == "minimal" || eff.empty()) eff = "low";
+    if (!enable_thinking || eff == "off" || eff == "none") eff = "none";
+    else if (eff == "low" || eff == "minimal" || eff.empty()) eff = "low";
     else if (eff == "xhigh" || eff == "max") eff = "max";
     else eff = "high";
 
