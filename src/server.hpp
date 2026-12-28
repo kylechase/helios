@@ -2285,6 +2285,7 @@ struct OpenAIServer {
             std::string nspk_str    = extract_multipart_field(body, "num_speakers");
             std::string minspk_str  = extract_multipart_field(body, "min_speakers");
             std::string maxspk_str  = extract_multipart_field(body, "max_speakers");
+            std::string tmode_str   = extract_multipart_field(body, "transcript_mode");
             if (req_model.empty() && !body.empty() && body[0] == '{') {
                 JsonParser jp{body, 0};
                 JsonVal root = jp.parse();
@@ -2294,8 +2295,10 @@ struct OpenAIServer {
             int num_spk = nspk_str.empty() ? 0 : std::atoi(nspk_str.c_str());
             int min_spk = minspk_str.empty() ? 1 : std::atoi(minspk_str.c_str());
             int max_spk = maxspk_str.empty() ? 8 : std::atoi(maxspk_str.c_str());
-            if ((mgr.can_serve_model("qwen3-asr-1.7b") || mgr.can_serve_model("qwen3-asr-0.6b")) && !file_data.empty()) {
-                return mgr.execute_transcriptions(req_model, file_data, lang, prompt, fmt, diarize, num_spk, min_spk, max_spk);
+            if ((mgr.can_serve_model("cohere-transcribe-2-nano") ||
+                 mgr.can_serve_model("qwen3-asr-1.7b") ||
+                 mgr.can_serve_model("qwen3-asr-0.6b")) && !file_data.empty()) {
+                return mgr.execute_transcriptions(req_model, file_data, lang, prompt, fmt, diarize, num_spk, min_spk, max_spk, tmode_str);
             }
             return mgr.dispatch_endpoint("/v1/audio/transcriptions", req_model, halo::npu::NpuModelKind::ASR);
         }

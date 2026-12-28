@@ -70,9 +70,10 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       (m) => m.capabilities.audio && !m.id.includes('tts') && !m.id.includes('diarize')
     );
     return [...list].sort((a, b) => {
-      if (a.id === 'qwen3-asr-1.7b') return -1;
-      if (b.id === 'qwen3-asr-1.7b') return 1;
-      return a.id.localeCompare(b.id);
+      const rank = (id: string) =>
+        id === 'cohere-transcribe-2-nano' ? 0 : id === 'qwen3-asr-1.7b' ? 1 : id === 'qwen3-asr-0.6b' ? 2 : 3;
+      const diff = rank(a.id) - rank(b.id);
+      return diff !== 0 ? diff : a.id.localeCompare(b.id);
     });
   }, [models]);
   const hasTts = useMemo(() => models.some((m) => m.id.includes('tts')), [models]);
@@ -556,7 +557,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
   };
 
   const handleAudioUpload = async (file: File) => {
-    const model = asrModel || asrModels[0]?.id || 'qwen3-asr-1.7b';
+    const model = asrModel || asrModels[0]?.id || 'cohere-transcribe-2-nano';
     setBusy(true);
     setError(null);
     try {
@@ -579,7 +580,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
       return;
     }
     try {
-      const model = asrModel || asrModels[0]?.id || 'qwen3-asr-1.7b';
+      const model = asrModel || asrModels[0]?.id || 'cohere-transcribe-2-nano';
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mr = new MediaRecorder(stream);
       chunksRef.current = [];
@@ -1048,6 +1049,7 @@ export const Studio: React.FC<StudioProps> = ({ models }) => {
                 ))}
                 {asrModels.length === 0 && (
                   <>
+                    <option value="cohere-transcribe-2-nano">cohere-transcribe-2-nano</option>
                     <option value="qwen3-asr-1.7b">qwen3-asr-1.7b</option>
                     <option value="qwen3-asr-0.6b">qwen3-asr-0.6b</option>
                   </>

@@ -20,6 +20,7 @@
 
 #include "fabric_guard.hpp"
 #include "model_asr.hpp"
+#include "model_cohere_asr.hpp"
 #include "model_diarize.hpp"
 #include "model_flux2.hpp"
 #include "model_qwen3.hpp"
@@ -89,6 +90,7 @@ struct NpuManager {
     std::unique_ptr<Qwen35NpuModel> chat2b_model;
     std::unique_ptr<Qwen3AsrNpuModel> asr_model;
     std::unique_ptr<Qwen3AsrNpuModel> asr_17b_model;
+    std::unique_ptr<CohereAsrV2NpuModel> cohere_asr_model;
     std::unique_ptr<EcapaTdnnModel> diarize_model;
     std::unique_ptr<Qwen3TtsNpuModel> tts_model;
     std::unique_ptr<Flux2KleinNpuModel> flux2_model;
@@ -110,9 +112,10 @@ struct NpuManager {
             {"qwen3-reranker-0.6b",  "qwen3_0.6b", NpuModelKind::RERANKER,  NpuPriority::HIGH,            1, "/v1/rerank",               "Qwen/Qwen3-Reranker-0.6B"},
             {"decider-0.8b",         "qwen35",     NpuModelKind::DECIDER,   NpuPriority::HIGH,            2, "/v1/systemone",            "Mapika/decider-0.8b"},
             {"qwen3.5-2b",           "qwen35",     NpuModelKind::CHAT,      NpuPriority::NORMAL,          2, "/v1/chat/completions",     "Qwen/Qwen3.5-2B"},
-            {"qwen3-asr-0.6b",       "qwen3_asr",  NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-0.6B"},
-            {"qwen3-asr-1.7b",       "qwen3_asr",  NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-1.7B"},
-            {"ecapa-tdnn-diarize",   "ecapa_tdnn", NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "kjarni-ai/ecapa-voxceleb"},
+            {"qwen3-asr-0.6b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-0.6B"},
+            {"qwen3-asr-1.7b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-1.7B"},
+            {"cohere-transcribe-2-nano", "cohere_asr_v2", NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "CohereLabs/cohere-transcribe-2.0-nano"},
+            {"ecapa-tdnn-diarize",       "ecapa_tdnn",    NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "kjarni-ai/ecapa-voxceleb"},
             {"qwen3-tts",            "qwen3_tts",  NpuModelKind::TTS,       NpuPriority::NORMAL,          3, "/v1/audio/speech",         "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
             {"flux2-klein-4b",       "flux2_dit",  NpuModelKind::IMAGE_GEN, NpuPriority::LOW_PREEMPTIBLE, 4, "/v1/images/generations",   "black-forest-labs/FLUX.2-klein-4B"},
         };
@@ -225,9 +228,10 @@ struct NpuManager {
                     preset_map["qwen3-reranker-0.6b"]  = NpuModelTtl{0, false};
                     preset_map["decider-0.8b"]         = NpuModelTtl{0, false};
                     preset_map["qwen3.5-2b"]           = NpuModelTtl{600, true};
-                    preset_map["qwen3-asr-0.6b"]       = NpuModelTtl{300, true};
-                    preset_map["qwen3-asr-1.7b"]       = NpuModelTtl{300, true};
-                    preset_map["ecapa-tdnn-diarize"]   = NpuModelTtl{300, true};
+                    preset_map["qwen3-asr-0.6b"]           = NpuModelTtl{300, true};
+                    preset_map["qwen3-asr-1.7b"]           = NpuModelTtl{300, true};
+                    preset_map["cohere-transcribe-2-nano"] = NpuModelTtl{300, true};
+                    preset_map["ecapa-tdnn-diarize"]       = NpuModelTtl{300, true};
                     preset_map["qwen3-tts"]            = NpuModelTtl{300, true};
                     preset_map["flux2-klein-4b"]       = NpuModelTtl{300, true};
                     continue;
@@ -281,9 +285,10 @@ struct NpuManager {
         if (id == "qwen3-reranker-0.6b")  return rerank_model && rerank_model->loaded;
         if (id == "decider-0.8b")         return decider_model && decider_model->loaded;
         if (id == "qwen3.5-2b")           return chat2b_model && chat2b_model->loaded;
-        if (id == "qwen3-asr-0.6b")       return asr_model && asr_model->loaded;
-        if (id == "qwen3-asr-1.7b")       return asr_17b_model && asr_17b_model->loaded;
-        if (id == "ecapa-tdnn-diarize")   return diarize_model && diarize_model->loaded;
+        if (id == "qwen3-asr-0.6b")           return asr_model && asr_model->loaded;
+        if (id == "qwen3-asr-1.7b")           return asr_17b_model && asr_17b_model->loaded;
+        if (id == "cohere-transcribe-2-nano") return cohere_asr_model && cohere_asr_model->loaded;
+        if (id == "ecapa-tdnn-diarize")       return diarize_model && diarize_model->loaded;
         if (id == "qwen3-tts")            return tts_model && tts_model->loaded;
         if (id == "flux2-klein-4b")       return flux2_model && flux2_model->loaded;
         return false;
@@ -327,6 +332,16 @@ struct NpuManager {
                                             std::string("/models/qwen3-asr-1.7b")}) {
                 if (fs::is_regular_file(cand + "/model.safetensors", ec) ||
                     fs::is_regular_file(cand + "/model-00001-of-00002.safetensors", ec)) return true;
+            }
+            return false;
+        }
+        if (id == "cohere-transcribe-2-nano") {
+            for (const std::string& cand : {cfg.models_dir + "/cohere-transcribe-2-nano",
+                                            cfg.models_dir + "/cohere-transcribe-2.0-nano",
+                                            std::string("/models/CohereLabs/cohere-transcribe-2.0-nano"),
+                                            std::string("/models/cohere-transcribe-2-nano")}) {
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) &&
+                    fs::is_regular_file(cand + "/tokenizer.json", ec)) return true;
             }
             return false;
         }
@@ -466,6 +481,24 @@ struct NpuManager {
             } else {
                 fprintf(stderr, "[helios-npu] Note: qwen3-asr-1.7b safetensors not found under %s/qwen3-asr-1.7b\n", cfg.models_dir.c_str());
             }
+        } else if (id == "cohere-transcribe-2-nano") {
+            if (cohere_asr_model && cohere_asr_model->loaded) return true;
+            namespace fs = std::filesystem;
+            std::string dir;
+            for (const std::string& cand : {cfg.models_dir + "/cohere-transcribe-2-nano",
+                                            cfg.models_dir + "/cohere-transcribe-2.0-nano",
+                                            std::string("/models/CohereLabs/cohere-transcribe-2.0-nano"),
+                                            std::string("/models/cohere-transcribe-2-nano")}) {
+                std::error_code ec;
+                if (fs::is_regular_file(cand + "/model.safetensors", ec) &&
+                    fs::is_regular_file(cand + "/tokenizer.json", ec)) { dir = cand; break; }
+            }
+            if (!dir.empty()) {
+                auto m = std::make_unique<CohereAsrV2NpuModel>();
+                if (m->load_dir(dir, &shared_xdna)) { cohere_asr_model = std::move(m); ok = true; }
+            } else {
+                fprintf(stderr, "[helios-npu] Note: cohere-transcribe-2-nano safetensors not found under %s/cohere-transcribe-2-nano\n", cfg.models_dir.c_str());
+            }
         } else if (id == "ecapa-tdnn-diarize") {
             if (diarize_model && diarize_model->loaded) return true;
             namespace fs = std::filesystem;
@@ -540,6 +573,7 @@ struct NpuManager {
         else if (id == "qwen3.5-2b" && chat2b_model) { chat2b_model.reset(); did = true; }
         else if (id == "qwen3-asr-0.6b" && asr_model) { asr_model.reset(); did = true; }
         else if (id == "qwen3-asr-1.7b" && asr_17b_model) { asr_17b_model.reset(); did = true; }
+        else if (id == "cohere-transcribe-2-nano" && cohere_asr_model) { cohere_asr_model.reset(); did = true; }
         else if (id == "ecapa-tdnn-diarize" && diarize_model) { diarize_model.reset(); did = true; }
         else if (id == "qwen3-tts" && tts_model) { tts_model.reset(); did = true; }
         else if (id == "flux2-klein-4b" && flux2_model) { flux2_model.reset(); did = true; }
@@ -1110,13 +1144,15 @@ struct NpuManager {
     }
 
     std::string preferred_asr_model() const {
+        if (can_serve_model("cohere-transcribe-2-nano")) return "cohere-transcribe-2-nano";
         if (can_serve_model("qwen3-asr-1.7b")) return "qwen3-asr-1.7b";
         if (can_serve_model("qwen3-asr-0.6b")) return "qwen3-asr-0.6b";
+        if (has_model("cohere-transcribe-2-nano")) return "cohere-transcribe-2-nano";
         if (has_model("qwen3-asr-1.7b")) return "qwen3-asr-1.7b";
         return "qwen3-asr-0.6b";
     }
 
-    // Execute OpenAI /v1/audio/transcriptions for qwen3-asr-1.7b / qwen3-asr-0.6b
+    // Execute OpenAI /v1/audio/transcriptions for cohere-transcribe-2-nano / qwen3-asr-1.7b / qwen3-asr-0.6b
     // with optional native ECAPA-TDNN speaker diarization (diarize=true or response_format=diarized_json)
     NpuHttpResponse execute_transcriptions(const std::string& requested_model,
                                            const std::string& wav_bytes,
@@ -1126,7 +1162,8 @@ struct NpuManager {
                                            bool diarize = false,
                                            int num_speakers = 0,
                                            int min_speakers = 1,
-                                           int max_speakers = 8) {
+                                           int max_speakers = 8,
+                                           const std::string& transcript_mode = "") {
         if (device.breaker.is_open()) {
             return {503, "application/json",
                     "{\"error\":{\"type\":\"npu_circuit_open\",\"message\":\"NPU isolated after repeated hardware faults: " +
@@ -1135,8 +1172,11 @@ struct NpuManager {
         if (response_format == "diarized_json") diarize = true;
 
         std::string target = requested_model.empty() ? preferred_asr_model() : to_lower_trim(requested_model);
-        if (target == "qwen3-asr") target = preferred_asr_model();
-        if (target != "qwen3-asr-0.6b" && target != "qwen3-asr-1.7b") {
+        if (target == "qwen3-asr") target = can_serve_model("qwen3-asr-1.7b") ? "qwen3-asr-1.7b" : "qwen3-asr-0.6b";
+        if (target == "cohere-transcribe-2.0-nano" || target == "cohere-transcribe" || target == "cohere-asr") {
+            target = "cohere-transcribe-2-nano";
+        }
+        if (target != "qwen3-asr-0.6b" && target != "qwen3-asr-1.7b" && target != "cohere-transcribe-2-nano") {
             return dispatch_endpoint("/v1/audio/transcriptions", target, NpuModelKind::ASR);
         }
         if (!has_model(target)) {
@@ -1172,20 +1212,35 @@ struct NpuManager {
         bool ok = false;
 
         scheduler.run_sync(NpuPriority::NORMAL, target.c_str(), [&]() {
-            Qwen3AsrNpuModel* mdl = nullptr;
-            if (target == "qwen3-asr-1.7b") {
+            Qwen3AsrNpuModel* qwen_mdl = nullptr;
+            CohereAsrV2NpuModel* cohere_mdl = nullptr;
+            if (target == "cohere-transcribe-2-nano") {
+                if (!cohere_asr_model || !cohere_asr_model->loaded) load_model_by_id("cohere-transcribe-2-nano", true);
+                cohere_mdl = (cohere_asr_model && cohere_asr_model->loaded) ? cohere_asr_model.get() : nullptr;
+            } else if (target == "qwen3-asr-1.7b") {
                 if (!asr_17b_model || !asr_17b_model->loaded) load_model_by_id("qwen3-asr-1.7b", true);
-                mdl = (asr_17b_model && asr_17b_model->loaded) ? asr_17b_model.get() : nullptr;
+                qwen_mdl = (asr_17b_model && asr_17b_model->loaded) ? asr_17b_model.get() : nullptr;
             } else {
                 if (!asr_model || !asr_model->loaded) load_model_by_id("qwen3-asr-0.6b", true);
-                mdl = (asr_model && asr_model->loaded) ? asr_model.get() : nullptr;
+                qwen_mdl = (asr_model && asr_model->loaded) ? asr_model.get() : nullptr;
             }
-            if (!mdl) return;
+            if (!qwen_mdl && !cohere_mdl) return;
             ready = true;
 
+            const std::string cohere_mode = !transcript_mode.empty() ? transcript_mode : prompt;
+            auto run_pcm = [&](const float* pcm_ptr, int pcm_len, Qwen3AsrNpuModel::TranscribeResult& out_r) -> bool {
+                if (cohere_mdl) return cohere_mdl->transcribe_pcm16k(pcm_ptr, pcm_len, language, cohere_mode, out_r);
+                return qwen_mdl->transcribe_pcm16k(pcm_ptr, pcm_len, language, prompt, out_r);
+            };
+
             if (!diarize) {
-                ok = mdl->transcribe_audio(reinterpret_cast<const uint8_t*>(wav_bytes.data()),
-                                           wav_bytes.size(), language, prompt, tr, err);
+                if (cohere_mdl) {
+                    ok = cohere_mdl->transcribe_audio(reinterpret_cast<const uint8_t*>(wav_bytes.data()),
+                                                      wav_bytes.size(), language, cohere_mode, tr, err);
+                } else {
+                    ok = qwen_mdl->transcribe_audio(reinterpret_cast<const uint8_t*>(wav_bytes.data()),
+                                                    wav_bytes.size(), language, prompt, tr, err);
+                }
                 return;
             }
 
@@ -1222,7 +1277,7 @@ struct NpuManager {
                 int len = seg.end_sample - seg.start_sample;
                 if (len <= 0) continue;
                 Qwen3AsrNpuModel::TranscribeResult sr;
-                mdl->transcribe_pcm16k(pcm.data() + seg.start_sample, len, language, prompt, sr);
+                run_pcm(pcm.data() + seg.start_sample, len, sr);
                 if (tr.language.empty() && !sr.language.empty()) tr.language = sr.language;
                 tr.enc_ms += sr.enc_ms;
                 tr.prefill_ms += sr.prefill_ms;
