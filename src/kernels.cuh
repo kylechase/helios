@@ -662,8 +662,8 @@ __global__ void k_gemv_halo_q4_4row_t1(
         int32_t d1 = dot32_q4_u4_hip(q1, xlo, xhi);
         int32_t d2 = dot32_q4_u4_hip(q2, xlo, xhi);
         int32_t d3 = dot32_q4_u4_hip(q3, xlo, xhi);
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             float2 s2 = __half22float2(reinterpret_cast<const __half2*>(r2 + sc_off)[sb]);
@@ -721,8 +721,8 @@ __global__ void k_gemv_halo_q4_4row_mt(
         uint4 q2 = *reinterpret_cast<const uint4*>(r2 + qoff);
         uint4 q3 = *reinterpret_cast<const uint4*>(r3 + qoff);
         float d0, mq0, d1, mq1, d2, mq2, d3, mq3;
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             float2 s2 = __half22float2(reinterpret_cast<const __half2*>(r2 + sc_off)[sb]);
@@ -796,8 +796,8 @@ __global__ void k_gemv_halo_q4_2row_mt(
         int32_t ql1x = int32_t(q1.x & 0x0F0F0F0Fu), qh1x = int32_t((q1.x >> 4) & 0x0F0F0F0Fu);
         int32_t ql1y = int32_t(q1.y & 0x0F0F0F0Fu), qh1y = int32_t((q1.y >> 4) & 0x0F0F0F0Fu);
         float d0, mq0, d1, mq1;
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             d0 = s0.x; mq0 = 0.5f * s0.y; d1 = s1.x; mq1 = 0.5f * s1.y;
@@ -1192,8 +1192,8 @@ __global__ void k_gemv_halo_q4_2row_ksplit_mt(
         uint4 q0 = *reinterpret_cast<const uint4*>(r0 + qoff);
         uint4 q1 = *reinterpret_cast<const uint4*>(r1 + qoff);
         float d0, mq0, d1, mq1;
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 s0 = __half22float2(reinterpret_cast<const __half2*>(r0 + sc_off)[sb]);
             float2 s1 = __half22float2(reinterpret_cast<const __half2*>(r1 + sc_off)[sb]);
             d0 = s0.x; mq0 = s0.y; d1 = s1.x; mq1 = s1.y;
@@ -1250,14 +1250,14 @@ __device__ __forceinline__ void dequant_row_fp16_dev(
         const int8_t* qs = reinterpret_cast<const int8_t*>(ptr);
         const __half* ds = reinterpret_cast<const __half*>(ptr + size_t(nb) * 32);
         for (int b = 0; b < nb; ++b) out[(b << 5) + lane] = __float2half(__half2float(ds[b]) * float(qs[(b << 5) + lane]));
-    } else if (type == GGML_HALO_Q4_1 || type == GGML_HALO_Q4_1_64) {
+    } else if (type == GGML_HALO_Q4_1 || type == GGML_HALO_Q4_1_64 || type == GGML_HALO_Q4_1_128) {
         int nb = K >> 5;
-        bool is64 = (type == GGML_HALO_Q4_1_64);
+        int sh = (type == GGML_HALO_Q4_1_128) ? 2 : ((type == GGML_HALO_Q4_1_64) ? 1 : 0);
         const uint8_t* qs = ptr;
         const __half2* dm = reinterpret_cast<const __half2*>(ptr + size_t(nb) * 16);
         int q_i = lane & 15; bool hi = (lane >= 16);
         for (int b = 0; b < nb; ++b) {
-            float2 v = __half22float2(dm[is64 ? (b >> 1) : b]);
+            float2 v = __half22float2(dm[b >> sh]);
             uint8_t byte = qs[(b << 4) + q_i];
             int q = hi ? (byte >> 4) : (byte & 0xF);
             out[(b << 5) + lane] = __float2half(v.x * float(q) + v.y);
@@ -5133,8 +5133,8 @@ __global__ void k_moe_gate_up_silu_t1_halo_q4(
         du = __builtin_amdgcn_sudot4(true, int32_t((qu.x >> 4) & 0x0F0F0F0Fu), true, xhi.x, du, false);
         du = __builtin_amdgcn_sudot4(true, int32_t(qu.y & 0x0F0F0F0Fu), true, xlo.y, du, false);
         du = __builtin_amdgcn_sudot4(true, int32_t((qu.y >> 4) & 0x0F0F0F0Fu), true, xhi.y, du, false);
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 sg = __half22float2(reinterpret_cast<const __half2*>(rg + SC_OFF)[sb]);
             float2 su = __half22float2(reinterpret_cast<const __half2*>(ru + SC_OFF)[sb]);
             ag += sg.x * dx * float(dg) + 0.5f * sg.y * xs;
@@ -5245,8 +5245,8 @@ __global__ void k_moe_gate_up_dedup_halo_q4(
         uint4 qg1 = *reinterpret_cast<const uint4*>(rg1 + qoff);
         uint4 qu1 = *reinterpret_cast<const uint4*>(ru1 + qoff);
         float dg0, mg0, du0, mu0, dg1, mg1, du1, mu1;
-        if constexpr (QMODE == 2 || QMODE == 1) {
-            int sb = (QMODE == 2) ? (b >> 1) : b;
+        if constexpr (QMODE == 4 || QMODE == 2 || QMODE == 1) {
+            int sb = (QMODE == 4) ? (b >> 2) : ((QMODE == 2) ? (b >> 1) : b);
             float2 sg0 = __half22float2(reinterpret_cast<const __half2*>(rg0 + SC_OFF)[sb]);
             float2 su0 = __half22float2(reinterpret_cast<const __half2*>(ru0 + SC_OFF)[sb]);
             float2 sg1 = __half22float2(reinterpret_cast<const __half2*>(rg1 + SC_OFF)[sb]);
