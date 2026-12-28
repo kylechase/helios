@@ -350,7 +350,7 @@ export const heliosApi = {
   },
   transcribeAudio: async (
     file: File | Blob,
-    model = 'qwen3-asr-1.7b',
+    model = 'cohere-transcribe-2-nano',
     options?: { language?: string; diarize?: boolean; numSpeakers?: number }
   ) => {
     const fd = new FormData();

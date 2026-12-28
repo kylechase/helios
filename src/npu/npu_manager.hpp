@@ -112,9 +112,9 @@ struct NpuManager {
             {"qwen3-reranker-0.6b",  "qwen3_0.6b", NpuModelKind::RERANKER,  NpuPriority::HIGH,            1, "/v1/rerank",               "Qwen/Qwen3-Reranker-0.6B"},
             {"decider-0.8b",         "qwen35",     NpuModelKind::DECIDER,   NpuPriority::HIGH,            2, "/v1/systemone",            "Mapika/decider-0.8b"},
             {"qwen3.5-2b",           "qwen35",     NpuModelKind::CHAT,      NpuPriority::NORMAL,          2, "/v1/chat/completions",     "Qwen/Qwen3.5-2B"},
-            {"qwen3-asr-0.6b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-0.6B"},
-            {"qwen3-asr-1.7b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-1.7B"},
             {"cohere-transcribe-2-nano", "cohere_asr_v2", NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "CohereLabs/cohere-transcribe-2.0-nano"},
+            {"qwen3-asr-1.7b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-1.7B"},
+            {"qwen3-asr-0.6b",           "qwen3_asr",     NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "Qwen/Qwen3-ASR-0.6B"},
             {"ecapa-tdnn-diarize",       "ecapa_tdnn",    NpuModelKind::ASR,       NpuPriority::NORMAL,          3, "/v1/audio/transcriptions", "kjarni-ai/ecapa-voxceleb"},
             {"qwen3-tts",            "qwen3_tts",  NpuModelKind::TTS,       NpuPriority::NORMAL,          3, "/v1/audio/speech",         "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"},
             {"flux2-klein-4b",       "flux2_dit",  NpuModelKind::IMAGE_GEN, NpuPriority::LOW_PREEMPTIBLE, 4, "/v1/images/generations",   "black-forest-labs/FLUX.2-klein-4B"},
@@ -1172,6 +1172,10 @@ struct NpuManager {
         if (response_format == "diarized_json") diarize = true;
 
         std::string target = requested_model.empty() ? preferred_asr_model() : to_lower_trim(requested_model);
+        if (target == "default" || target == "asr" || target == "whisper-1" ||
+            target == "gpt-4o-transcribe" || target == "gpt-4o-mini-transcribe") {
+            target = preferred_asr_model();
+        }
         if (target == "qwen3-asr") target = can_serve_model("qwen3-asr-1.7b") ? "qwen3-asr-1.7b" : "qwen3-asr-0.6b";
         if (target == "cohere-transcribe-2.0-nano" || target == "cohere-transcribe" || target == "cohere-asr") {
             target = "cohere-transcribe-2-nano";
