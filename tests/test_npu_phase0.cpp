@@ -118,7 +118,7 @@ static void test_model_config_parser() {
     assert(halo::npu::NpuManager::parse_model_list("").empty());
     assert(halo::npu::NpuManager::parse_model_list("none").empty());
     auto all = halo::npu::NpuManager::parse_model_list("all");
-    assert(all.size() == 9);
+    assert(all.size() == 10);
     auto sub = halo::npu::NpuManager::parse_model_list(" qwen3-embedding-0.6b , decider-0.8b, qwen3-embedding-0.6b ");
     assert(sub.size() == 2);
     assert(sub[0] == "qwen3-embedding-0.6b");
@@ -2693,6 +2693,125 @@ static void test_qwen3_asr_17b_and_ecapa_diarization() {
     fprintf(stderr, "[PASS] test_qwen3_asr_17b_and_ecapa_diarization (1.7B dims + VAD 3-turn + 2-speaker clustering)\n");
 }
 
+static void test_cohere_transcribe_2_nano() {
+    // 1. Verify catalog + balanced TTL preset include cohere-transcribe-2-nano
+    const auto* spec = halo::npu::NpuManager::find_spec("cohere-transcribe-2-nano");
+    assert(spec != nullptr);
+    assert(spec->kind == halo::npu::NpuModelKind::ASR);
+    assert(spec->endpoint == "/v1/audio/transcriptions");
+    assert(spec->upstream_hf == "CohereLabs/cohere-transcribe-2.0-nano");
+    bool ttl_ok = false;
+    auto ttls = halo::npu::NpuManager::parse_ttl_spec("balanced", &ttl_ok);
+    assert(ttl_ok);
+    assert(ttls["cohere-transcribe-2-nano"].ttl_sec == 300 && ttls["cohere-transcribe-2-nano"].lazy);
+
+    // 2. Verify CohereAsrV2NpuModel auto-detects Nano (24L d=768 + 4L d=1024) tensor shapes
+    {
+        halo::npu::SafetensorsArchive st;
+        st.tensors["encoder.pre_encode.conv.0.weight"].shape = {256, 1, 3, 3};
+        st.tensors["encoder.pre_encode.out.weight"].shape = {768, 4096};
+        st.tensors["encoder.layers.0.self_attn.q_norm.weight"].shape = {96};
+        st.tensors["encoder.layers.0.conv.depthwise_conv.weight"].shape = {768, 1, 9};
+        for (int i = 0; i < 24; ++i) {
+            st.tensors["encoder.layers." + std::to_string(i) + ".feed_forward1.gate_proj.weight"].shape = {2304, 768};
+        }
+        st.tensors["transf_decoder._decoder.embedding.token_embedding.weight"].shape = {16384, 1024};
+        st.tensors["transf_decoder._decoder.layers.0.self_attention.q_proj.weight"].shape = {1024, 1024};
+        st.tensors["transf_decoder._decoder.layers.0.self_attention.k_proj.weight"].shape = {512, 1024};
+        st.tensors["transf_decoder._decoder.layers.0.self_attention.q_norm.weight"].shape = {128};
+        st.tensors["transf_decoder._decoder.layers.0.cross_attention.k_proj.weight"].shape = {1024, 1024};
+        st.tensors["transf_decoder._decoder.layers.0.ffn.gate_proj.weight"].shape = {3072, 1024};
+        for (int i = 0; i < 4; ++i) {
+            st.tensors["transf_decoder._decoder.layers." + std::to_string(i) + ".self_norm.weight"].shape = {1024};
+        }
+        halo::npu::CohereAsrV2NpuModel m;
+        assert(m.detect_dims_from_safetensors(st));
+        assert(m.SUB_CH == 256 && m.ENC_LAYERS == 24 && m.ENC_DIM == 768 && m.ENC_HEADS == 8 && m.ENC_HD == 96 && m.ENC_FFN == 2304 && m.CONV_K == 9);
+        assert(m.DEC_LAYERS == 4 && m.DEC_DIM == 1024 && m.DEC_Q_HEADS == 8 && m.DEC_KV_HEADS == 4 && m.DEC_CROSS_HEADS == 8 && m.DEC_HD == 128 && m.DEC_FFN == 3072);
+        assert(m.vocab_size == 16384 && m.model_label == "cohere-transcribe-2-nano");
+    }
+
+    // 3. Verify CohereSpTokenizer JSON parsing, special tokens, ▁ decoding, and <0xXX> UTF-8 byte fallback
+    {
+        std::string tj_path = "/tmp/test_cohere_tok.json";
+        {
+            std::ofstream ofs(tj_path);
+            ofs << R"({
+                "added_tokens": [
+                    {"id": 3, "content": "<|endoftext|>", "special": true},
+                    {"id": 4, "content": "<|startoftranscript|>", "special": true},
+                    {"id": 5, "content": "<|pnc|>", "special": true},
+                    {"id": 7, "content": "<|startofcontext|>", "special": true},
+                    {"id": 21, "content": "<|unklang|>", "special": true},
+                    {"id": 62, "content": "<|en|>", "special": true},
+                    {"id": 221, "content": "<|verbatim|>", "special": true},
+                    {"id": 222, "content": "<|clean|>", "special": true}
+                ],
+                "model": {
+                    "type": "BPE",
+                    "vocab": {
+                        "<|endoftext|>": 3,
+                        "<|startoftranscript|>": 4,
+                        "<|pnc|>": 5,
+                        "<|startofcontext|>": 7,
+                        "<|unklang|>": 21,
+                        "<|en|>": 62,
+                        "<|verbatim|>": 221,
+                        "<|clean|>": 222,
+                        "<0xC3>": 300,
+                        "<0xA9>": 301,
+                        "\u2581Hello": 500,
+                        "\u2581caf": 501,
+                        "!": 502,
+                        "\u2581": 13764
+                    }
+                }
+            })";
+        }
+        halo::npu::CohereAsrV2NpuModel m;
+        assert(m.tok.load_tokenizer_json(tj_path));
+        std::remove(tj_path.c_str());
+
+        assert(m.tok.id_start == 13764 && m.tok.id_eos == 3 && m.tok.id_verbatim == 221 && m.tok.id_clean == 222);
+        auto prompt_en = m.build_decoder_prompt("en", "verbatim");
+        assert(prompt_en.size() == 6);
+        assert(prompt_en[0] == 13764 && prompt_en[1] == 7 && prompt_en[2] == 4 &&
+               prompt_en[3] == 5 && prompt_en[4] == 221 && prompt_en[5] == 62);
+        auto prompt_auto = m.build_decoder_prompt("", "clean");
+        assert(prompt_auto[4] == 222 && prompt_auto[5] == 21);
+
+        // Decode with special tokens skipped + UTF-8 byte fallback (<0xC3><0xA9> == "é")
+        std::string decoded = m.tok.decode_ids({13764, 7, 4, 5, 221, 62, 500, 501, 300, 301, 502, 3}, true);
+        assert(decoded == "Hello caf\xC3\xA9!");
+    }
+
+    // 4. Verify language/mode canonicalization, mel spectrogram normalization, and 8x subsampling math
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_language("English") == "en");
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_language("FR") == "fr");
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_language("mandarin") == "zh");
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_language("").empty());
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_transcript_mode("CLEAN") == "clean");
+    assert(halo::npu::CohereAsrV2NpuModel::canonicalize_transcript_mode("") == "verbatim");
+    assert(halo::npu::CohereAsrV2NpuModel::subsampling_out_len(100) == 13);
+    assert(halo::npu::CohereAsrV2NpuModel::subsampling_out_len(400) == 50);
+
+    halo::npu::CohereAsrV2NpuModel mel_mod;
+    mel_mod.init_tables();
+    std::vector<float> sine(16000);
+    for (int i = 0; i < 16000; ++i) sine[size_t(i)] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / 16000.0f);
+    std::vector<float> mel;
+    int T_mel = mel_mod.compute_mel_spectrogram(sine.data(), int(sine.size()), mel);
+    assert(T_mel == 100);
+    assert(mel.size() == size_t(T_mel) * 128);
+    // Check per-feature zero-mean normalization on mel bin 10
+    double mean10 = 0.0;
+    for (int t = 0; t < T_mel; ++t) mean10 += mel[size_t(t) * 128 + 10];
+    mean10 /= double(T_mel);
+    assert(std::abs(mean10) < 1e-4);
+
+    fprintf(stderr, "[PASS] test_cohere_transcribe_2_nano (catalog + dims + SP/byte-fallback tok + mel norm + subsampling)\n");
+}
+
 static void test_admin_api_telemetry_sse_and_hub_routing(const char* self_exe) {
     halo::HubConfig cfg;
     cfg.ram_headroom_gb = 0.0;
@@ -4977,6 +5096,7 @@ int main(int argc, char** argv) {
     test_mxfp4_and_muse_nemochonk_templates_and_parsers();
     test_orchestrator_concurrent_load_unload_no_deadlock(argv[0]);
     test_qwen3_asr_17b_and_ecapa_diarization();
-    fprintf(stderr, "ALL 59 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 + DIARIZE/ASR1.7B UNIT TESTS PASSED!\n");
+    test_cohere_transcribe_2_nano();
+    fprintf(stderr, "ALL 60 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 + DIARIZE/ASR1.7B/COHERE-ASR2 UNIT TESTS PASSED!\n");
     return 0;
 }
