@@ -190,7 +190,7 @@ inline std::string wav_extract_pcm16(const std::string& wav_bytes, int& sample_r
     return wav_bytes.substr(44);
 }
 
-inline std::string build_wav_multipart_body(const std::string& wav_bytes, const std::string& model_name = "qwen3-asr-0.6b") {
+inline std::string build_wav_multipart_body(const std::string& wav_bytes, const std::string& model_name = "cohere-transcribe-2-nano") {
     const std::string b = "----HeliosRealtimeBoundary7e2a";
     std::string out;
     out.reserve(wav_bytes.size() + 512);
@@ -419,7 +419,7 @@ struct ServerVadState {
 struct RealtimeCallbacks {
     std::string default_model = "helios";
     std::string default_voice = "default";
-    std::string default_asr_model = "qwen3-asr-0.6b";
+    std::string default_asr_model = "cohere-transcribe-2-nano";
     std::function<std::string(const std::string& wav_bytes, const std::string& asr_model)> transcribe_wav;
     std::function<std::string(const std::string& model,
                               const std::vector<ChatMessage>& messages,

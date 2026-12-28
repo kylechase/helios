@@ -2809,7 +2809,12 @@ static void test_cohere_transcribe_2_nano() {
     mean10 /= double(T_mel);
     assert(std::abs(mean10) < 1e-4);
 
-    fprintf(stderr, "[PASS] test_cohere_transcribe_2_nano (catalog + dims + SP/byte-fallback tok + mel norm + subsampling)\n");
+    // 5. Verify cohere-transcribe-2-nano is the default ASR engine for realtime WS and NpuManager
+    halo::RealtimeCallbacks rt_cb;
+    assert(rt_cb.default_asr_model == "cohere-transcribe-2-nano");
+    assert(halo::build_wav_multipart_body("RIFF").find("cohere-transcribe-2-nano") != std::string::npos);
+
+    fprintf(stderr, "[PASS] test_cohere_transcribe_2_nano (catalog + dims + SP/byte-fallback tok + mel norm + subsampling + default)\n");
 }
 
 static void test_admin_api_telemetry_sse_and_hub_routing(const char* self_exe) {
