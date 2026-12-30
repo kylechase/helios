@@ -165,12 +165,12 @@ struct Qwen4Tokenizer {
         if (auto it = special_to_id.find("<|eom|>");           it != special_to_id.end()) id_eom = it->second;
         if (auto it = special_to_id.find("<|start|>");         it != special_to_id.end()) id_msg_start = it->second;
         if (auto it = special_to_id.find("<|message|>");       it != special_to_id.end()) id_msg_sep = it->second;
-        // Mistral / NemoChonk special tokens
-        if (auto it = special_to_id.find("<s>");          it != special_to_id.end()) id_bos = it->second;
-        if (auto it = special_to_id.find("</s>");         it != special_to_id.end()) { id_eos = it->second; if (id_eot < 0) id_eot = it->second; }
-        if (auto it = special_to_id.find("[THINK]");      it != special_to_id.end()) id_think_s = it->second;
-        if (auto it = special_to_id.find("[/THINK]");     it != special_to_id.end()) id_think_e = it->second;
-        if (auto it = special_to_id.find("[TOOL_CALLS]"); it != special_to_id.end()) id_tool_call_s = it->second;
+        // Mistral / NemoChonk special tokens (only if ChatML/XML special tokens weren't already matched!)
+        if (auto it = special_to_id.find("<s>");          it != special_to_id.end()) { if (id_bos < 0) id_bos = it->second; }
+        if (auto it = special_to_id.find("</s>");         it != special_to_id.end()) { if (id_eos < 0) id_eos = it->second; if (id_eot < 0) id_eot = it->second; }
+        if (auto it = special_to_id.find("[THINK]");      it != special_to_id.end()) { if (id_think_s < 0) id_think_s = it->second; }
+        if (auto it = special_to_id.find("[/THINK]");     it != special_to_id.end()) { if (id_think_e < 0) id_think_e = it->second; }
+        if (auto it = special_to_id.find("[TOOL_CALLS]"); it != special_to_id.end()) { if (id_tool_call_s < 0) id_tool_call_s = it->second; }
     }
 
     void configure_from_kv(const std::unordered_map<std::string, uint64_t>& kv_u64,
