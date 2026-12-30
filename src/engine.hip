@@ -14,6 +14,7 @@
 #include "dflash.hpp"
 #include "muse_glimmer_hip.cuh"
 #include "nemochonk_hip.cuh"
+#include "dory2_hip.cuh"
 #include "admin_api.hpp"
 #include <algorithm>
 #include <chrono>
@@ -6242,6 +6243,9 @@ int main(int argc, char** argv) {
     int moe_q4_mode = 3; // 0=none (UD-Q4_K_XL / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64 (4.50 bpw asym)
     int lm_q4_mode = 3;  // 0=none (Q6_K / Q8_0), 1=HALO_Q4_1, 2=HALO_Q4_0, 3=HALO_Q4_1_64
     std::string quant_profile = "q4";
+    bool quant_profile_explicit = false;
+    int dory_loops_override = 0;
+    std::string dory_kv_mode_override;
     std::string ple_mode_str = "ram";
     size_t ple_cache_mb = 512;
     bool ple_use_uring = true;
@@ -6256,6 +6260,7 @@ int main(int argc, char** argv) {
     std::vector<halo::LoraCliSpec> lora_specs;
     auto apply_quant_profile = [&](const std::string& p) {
         quant_profile = p;
+        quant_profile_explicit = true;
         if (p == "q4") {
             dense_q4_mode = 1; moe_q4_mode = 3; lm_q4_mode = 3;
         } else if (p == "q4-fast") {
@@ -6342,6 +6347,8 @@ int main(int argc, char** argv) {
             else dflash_quant_opt = 2;
         }
         else if (a == "--dflash-conf" && i + 1 < argc) dflash_conf_opt = std::atof(argv[++i]);
+        else if (a == "--dory-loops" && i + 1 < argc) dory_loops_override = std::atoi(argv[++i]);
+        else if (a == "--dory-kv-mode" && i + 1 < argc) dory_kv_mode_override = argv[++i];
         else if (a == "--bench") do_bench = true;
         else if (a == "--microprof") { do_microprof = true; do_verify = false; }
         else if (a == "--decode-bench") do_decode_bench = true;
@@ -6805,10 +6812,10 @@ int main(int argc, char** argv) {
     }
 
     // =========================================================================
-    // Multi-Architecture Auto-Dispatch: Muse Glimmer 1.5 & Mistral 5 Nano (NemoChonk)
+    // Multi-Architecture Auto-Dispatch: Muse Glimmer 1.5, Mistral 5 Nano, Dory 2.0
     // =========================================================================
     const std::string detected_arch = halo::GGUFFile::peek_architecture(main_gguf);
-    if (detected_arch == "muse-glimmer" || detected_arch == "nemochonk") {
+    if (detected_arch == "muse-glimmer" || detected_arch == "nemochonk" || detected_arch == "dory2") {
         auto run_native_serve = [&](auto& arch_eng, halo::ChatFormat cfmt, const char* arch_label) -> int {
             if (!do_serve) {
                 halo::GenRequest r;
@@ -6877,6 +6884,19 @@ int main(int argc, char** argv) {
             halo::MuseGlimmerHipEngine meng;
             meng.load(main_gguf, max_ctx_len, dflash_dir);
             return run_native_serve(meng, halo::ChatFormat::MUSE_GLIMMER, "helios-muse");
+        } else if (detected_arch == "dory2") {
+            halo::Dory2HipEngine deng;
+            std::string qp = quant_profile_explicit ? quant_profile : std::string();
+            deng.load(main_gguf, max_ctx_len, qp, dory_loops_override, dory_kv_mode_override);
+            if (do_microprof) {
+                deng.run_microprof();
+                if (!do_bench && !do_serve) return 0;
+            }
+            if (do_bench) {
+                deng.run_verify_and_bench();
+                if (!do_serve) return 0;
+            }
+            return run_native_serve(deng, halo::ChatFormat::DORY2, "helios-dory2");
         } else {
             halo::NemoChonkHipEngine neng;
             bool q4_dense = (quant_profile == "q4" || quant_profile == "q4-fast");

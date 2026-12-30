@@ -409,7 +409,7 @@ public:
         p.estimated_ram_gb = std::max(4.0, std::round((sz_gb + 6.0) * 10.0) / 10.0);
         p.tier = (sz_gb > 40.0) ? "heavy" : (sz_gb > 12.0 ? "standard" : "light");
         p.exclusive_group = "chat-llm";
-        p.context_length = (arch == "muse-glimmer" || arch == "nemochonk") ? 131072 : 65536;
+        p.context_length = (arch == "muse-glimmer" || arch == "nemochonk" || arch == "dory2") ? 131072 : 65536;
         p.cap_vision = !mmproj_path.empty();
         p.cap_tools = true;
         p.cap_reasoning = true;
@@ -426,9 +426,14 @@ public:
             p.compact_before_load = true;
             p.startup_timeout_s = 300;
             p.aliases = {"mistral-5-nano", "nemochonk-nano"};
+        } else if (arch == "dory2") {
+            p.tier = "light";
+            p.estimated_ram_gb = std::max(10.0, std::round((sz_gb + 8.0) * 10.0) / 10.0);
+            p.startup_timeout_s = 120;
+            p.aliases = {"dory2-4b", "dory-2.0-4b"};
         }
 
-        if (arch == "qwen4exp" || arch == "muse-glimmer" || arch == "nemochonk") {
+        if (arch == "qwen4exp" || arch == "muse-glimmer" || arch == "nemochonk" || arch == "dory2") {
             p.runner = "helios";
             if (arch == "muse-glimmer" && !dflash_path.empty()) p.dflash_dir = dflash_path;
             if (arch == "nemochonk") p.quant_profile = "q8";

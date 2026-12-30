@@ -5018,6 +5018,89 @@ static void test_mxfp4_and_muse_nemochonk_templates_and_parsers() {
     fprintf(stderr, "[PASS] test_mxfp4_and_muse_nemochonk_templates_and_parsers (MXFP4 + dynamic tokenizer + Muse ATEM + Mistral TOOL_CALLS)\n");
 }
 
+static void test_dory2_template_tokenizer_and_hub_integration() {
+    // 1. Scanner arch detection & Hub puller auto-profile
+    assert(halo::detect_gguf_arch_hint("NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q8_0.gguf") == "dory2");
+    assert(halo::detect_gguf_arch_hint("/models/nvidia/dory-2.0-4b-Q4_K_M.gguf") == "dory2");
+
+    halo::PullJob pj;
+    pj.repo_id = "javiermtinez/NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-GGUF";
+    pj.filename = "NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q8_0.gguf";
+    pj.dest_path = "/models/javiermtinez/NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-GGUF/" + pj.filename;
+    pj.total_bytes = 4390000000ULL;
+    auto prof = halo::ModelPullManager::build_profile_for_pull(pj);
+    assert(prof.runner == "helios");
+    assert(prof.tier == "light");
+    assert(prof.context_length == 131072);
+    assert(prof.cap_tools && prof.cap_reasoning);
+    assert(!prof.aliases.empty() && prof.aliases[0] == "dory2-4b");
+
+    // 2. Tokenizer special-token precedence (Dory2 vocab contains BOTH Mistral [TOOL_CALLS] and ChatML <tool_call>!)
+    halo::Qwen4Tokenizer tok;
+    std::vector<std::string> vocab = {
+        "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]",
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>", "hello"
+    };
+    std::vector<int32_t> ttype(vocab.size(), 3);
+    ttype[12] = 4; ttype[13] = 4; ttype[14] = 4; ttype[15] = 4; ttype[16] = 4; ttype[17] = 4;
+    ttype[18] = 1;
+    tok.init(vocab, {}, ttype);
+    std::unordered_map<std::string, uint64_t> kv_u64 = {
+        {"tokenizer.ggml.bos_token_id", 1},
+        {"tokenizer.ggml.eos_token_id", 11},
+        {"tokenizer.ggml.add_bos_token", 0}
+    };
+    std::unordered_map<std::string, std::string> kv_str = {{"tokenizer.ggml.pre", "pixtral"}};
+    tok.configure_from_kv(kv_u64, kv_str);
+    assert(tok.id_eos == 11);
+    assert(tok.id_im_start == 10 && tok.id_im_end == 11);
+    assert(tok.id_think_s == 12 && tok.id_think_e == 13);
+    assert(tok.id_tool_call_s == 14 && tok.id_tool_call_e == 15);
+    assert(!tok.add_bos);
+
+    // 3. Dory2 ChatML prompt formatting (thinking on/off, efficient effort, XML tools, tool_response, history truncation)
+    std::vector<halo::ChatMessage> msgs;
+    {
+        halo::ChatMessage s; s.role = "system"; s.content = "Be concise."; msgs.push_back(s);
+        halo::ChatMessage u0; u0.role = "user"; u0.content = "Hi"; msgs.push_back(u0);
+        halo::ChatMessage a0; a0.role = "assistant"; a0.reasoning = "Old thought"; a0.content = "Hello!"; msgs.push_back(a0);
+        halo::ChatMessage u1; u1.role = "user"; u1.content = "Weather in Tokyo?"; msgs.push_back(u1);
+    }
+    halo::JsonParser tjp{R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City"}},"required":["city"]}}})", 0};
+    std::vector<halo::JsonVal> tools = {tjp.parse()};
+
+    std::string p_think = halo::format_chat_prompt(halo::ChatFormat::DORY2, msgs, true, tools, "auto", "", "medium");
+    assert(p_think.find("<|im_start|>system\nBe concise.\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>") != std::string::npos);
+    assert(p_think.find("<function>\n<name>get_weather</name>") != std::string::npos);
+    assert(p_think.find("<required>[\"city\"]</required>") != std::string::npos);
+    assert(p_think.find("Old thought") == std::string::npos); // history thinking truncated before last user msg
+    assert(p_think.find("<|im_start|>assistant\n<think></think>Hello!<|im_end|>\n") != std::string::npos);
+    assert(p_think.find("Weather in Tokyo?\n\n{reasoning effort: efficient}<|im_end|>\n") != std::string::npos);
+    assert(p_think.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    std::string p_nothink = halo::format_chat_prompt(halo::ChatFormat::DORY2, msgs, false, {}, "none");
+    assert(p_nothink.ends_with("<|im_start|>assistant\n<think></think>"));
+    assert(p_nothink.find("{reasoning effort: efficient}") == std::string::npos);
+
+    // 4. StreamingToolCallParser roundtrip on Dory2 XML tool call output
+    std::string emitted_text, parsed_name, parsed_args;
+    halo::StreamingToolCallParser parser(tools);
+    parser.on_text = [&](const std::string& s) { emitted_text += s; };
+    parser.on_tool_start = [&](size_t, const std::string&, const std::string& name) { parsed_name = name; };
+    parser.on_tool_args_delta = [&](size_t, const std::string& d) { parsed_args += d; };
+    std::string dory_out = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>\n";
+    parser.feed(dory_out);
+    parser.finish();
+    assert(parsed_name == "get_weather");
+    assert(parsed_args.find("\"city\"") != std::string::npos && parsed_args.find("Tokyo") != std::string::npos);
+    assert(parsed_args.find("\"unit\"") != std::string::npos && parsed_args.find("celsius") != std::string::npos);
+    assert(emitted_text.find("get_weather") == std::string::npos);
+
+    fprintf(stderr, "[PASS] test_dory2_template_tokenizer_and_hub_integration (arch hint + puller + XML/Mistral special tok precedence + Dory2 prompt + tool parser)\n");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--mock-http-worker") {
         return run_mock_http_worker(std::atoi(argv[2]));
@@ -5102,6 +5185,7 @@ int main(int argc, char** argv) {
     test_orchestrator_concurrent_load_unload_no_deadlock(argv[0]);
     test_qwen3_asr_17b_and_ecapa_diarization();
     test_cohere_transcribe_2_nano();
-    fprintf(stderr, "ALL 60 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 + DIARIZE/ASR1.7B/COHERE-ASR2 UNIT TESTS PASSED!\n");
+    test_dory2_template_tokenizer_and_hub_integration();
+    fprintf(stderr, "ALL 61 NPU + SERVER + OFFLOAD + DFLASH2 + GGUF + HUB + ADMIN + AUTH/AUDIT + ANTHROPIC + OLLAMA + REALTIME + PULLER + ALERTS + BATCHES + BENCH + CACHE + OPS + GLIMMER/M5 + DIARIZE/ASR1.7B/COHERE-ASR2 + DORY2 UNIT TESTS PASSED!\n");
     return 0;
 }

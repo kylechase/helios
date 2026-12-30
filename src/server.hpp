@@ -1859,7 +1859,8 @@ inline std::string format_qwen4_prompt(const std::vector<ChatMessage>& msgs,
 enum class ChatFormat {
     QWEN4        = 0,
     MUSE_GLIMMER = 1,
-    NEMOCHONK    = 2
+    NEMOCHONK    = 2,
+    DORY2        = 3
 };
 
 inline std::string muse_glimmer_esc(const std::string& v) {
@@ -2072,6 +2073,205 @@ inline std::string format_nemochonk_prompt(const std::vector<ChatMessage>& msgs,
     return out;
 }
 
+inline std::string format_dory2_prompt(const std::vector<ChatMessage>& msgs,
+                                       bool enable_thinking,
+                                       const std::vector<JsonVal>& tools = {},
+                                       const std::string& tool_choice = "auto",
+                                       const std::string& tool_choice_name = "",
+                                       const std::string& reasoning_effort = "",
+                                       const std::string& json_schema_str = "",
+                                       size_t* sys_boundary_byte_out = nullptr) {
+    auto trim_ws = [](const std::string& s) -> std::string {
+        size_t a = 0, b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) a++;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) b--;
+        return s.substr(a, b - a);
+    };
+    auto render_extra_keys = [&](const JsonVal& obj, const std::vector<std::string>& handled) -> std::string {
+        std::string r;
+        if (obj.type != JsonVal::J_OBJ) return r;
+        for (const auto& kv : obj.obj) {
+            bool skip = false;
+            for (const auto& h : handled) { if (kv.first == h) { skip = true; break; } }
+            if (skip) continue;
+            r += "\n<" + kv.first + ">";
+            if (kv.second.type == JsonVal::J_STR) r += kv.second.str;
+            else r += json_stringify(kv.second);
+            r += "</" + kv.first + ">";
+        }
+        return r;
+    };
+
+    std::string eff = reasoning_effort;
+    for (char& c : eff) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (eff == "off" || eff == "none" || eff == "disabled") enable_thinking = false;
+    bool medium_effort = enable_thinking && (eff == "medium" || eff == "med" || eff == "low" || eff == "minimal" || eff == "efficient");
+
+    std::string system_message;
+    size_t start_idx = 0;
+    if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+        system_message = msgs[0].content;
+        start_idx = 1;
+    }
+    if (!json_schema_str.empty()) {
+        if (!system_message.empty()) system_message += "\n\n";
+        system_message += "You MUST respond with valid JSON matching this JSON schema:\n" + json_schema_str;
+    }
+
+    int last_user_idx = -1;
+    for (size_t i = start_idx; i < msgs.size(); ++i) {
+        if (msgs[i].role == "user") last_user_idx = int(i - start_idx);
+    }
+
+    bool active_tools = !tools.empty() && tool_choice != "none";
+    std::string out = "<|im_start|>system\n" + system_message;
+    if (active_tools) {
+        if (!system_message.empty()) out += "\n\n";
+        out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        for (const auto& t : tools) {
+            const JsonVal& fn = t.has("function") ? t.at("function") : t;
+            std::string name = fn.has("name") ? fn.at("name").str : "";
+            if (tool_choice == "function" && !tool_choice_name.empty() && name != tool_choice_name) continue;
+            out += "\n<function>\n<name>" + name + "</name>";
+            if (fn.has("description") && fn.at("description").type == JsonVal::J_STR) {
+                out += "\n<description>" + trim_ws(fn.at("description").str) + "</description>";
+            }
+            out += "\n<parameters>";
+            if (fn.has("parameters") && fn.at("parameters").type == JsonVal::J_OBJ) {
+                const JsonVal& params = fn.at("parameters");
+                if (params.has("properties") && params.at("properties").type == JsonVal::J_OBJ) {
+                    for (const auto& pk : params.at("properties").obj) {
+                        const JsonVal& pf = pk.second;
+                        out += "\n<parameter>\n<name>" + pk.first + "</name>";
+                        if (pf.has("type")) {
+                            out += "\n<type>" + (pf.at("type").type == JsonVal::J_STR ? pf.at("type").str : json_stringify(pf.at("type"))) + "</type>";
+                        }
+                        if (pf.has("description") && pf.at("description").type == JsonVal::J_STR) {
+                            out += "\n<description>" + trim_ws(pf.at("description").str) + "</description>";
+                        }
+                        if (pf.has("enum")) {
+                            out += "\n<enum>" + json_stringify(pf.at("enum")) + "</enum>";
+                        }
+                        out += render_extra_keys(pf, {"name", "type", "description", "enum"});
+                        out += "\n</parameter>";
+                    }
+                }
+                out += render_extra_keys(params, {"type", "properties", "required"});
+                if (params.has("required")) {
+                    out += "\n<required>" + json_stringify(params.at("required")) + "</required>";
+                }
+            }
+            out += "\n</parameters>";
+            out += render_extra_keys(fn, {"type", "name", "description", "parameters"});
+            out += "\n</function>";
+        }
+        out += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+               "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+               "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n"
+               "</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+               "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+               "- Required parameters MUST be specified\n"
+               "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+               "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+               "</IMPORTANT>";
+        if (tool_choice == "required") {
+            out += "\nYou MUST call at least one function.";
+        } else if (tool_choice == "function" && !tool_choice_name.empty()) {
+            out += "\nYou MUST call the function " + tool_choice_name + ".";
+        }
+    }
+    out += "<|im_end|>\n";
+    if (sys_boundary_byte_out) *sys_boundary_byte_out = out.size();
+
+    for (size_t i = start_idx; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        int rel_idx = int(i - start_idx);
+        bool trunc_think = (rel_idx < last_user_idx);
+
+        if (m.role == "assistant") {
+            std::string content;
+            if (!m.reasoning.empty()) {
+                content = "<think>\n" + m.reasoning + "</think>" + m.content;
+            } else {
+                content = m.content;
+                if (content.find("<think>") == std::string::npos && content.find("</think>") == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+            }
+            if (!m.tool_calls.empty()) {
+                out += "<|im_start|>assistant\n";
+                std::string tc_body = trim_ws(content);
+                if (!tc_body.empty()) {
+                    if (!trunc_think) {
+                        out += tc_body + "\n";
+                    } else {
+                        std::string c = content;
+                        size_t ep = c.rfind("</think>");
+                        if (ep != std::string::npos) c = c.substr(ep + 8);
+                        else {
+                            size_t sp = c.find("<think>");
+                            if (sp != std::string::npos) c = c.substr(0, sp);
+                        }
+                        out += "<think></think>" + c + "\n";
+                    }
+                } else {
+                    out += "<think></think>";
+                }
+                for (const auto& tc : m.tool_calls) {
+                    out += "<tool_call>\n<function=" + tc.name + ">\n";
+                    JsonParser jp{tc.arguments, 0};
+                    JsonVal obj = jp.parse();
+                    if (obj.type == JsonVal::J_OBJ) {
+                        for (const auto& kv : obj.obj) {
+                            out += "<parameter=" + kv.first + ">\n";
+                            if (kv.second.type == JsonVal::J_STR) out += kv.second.str;
+                            else out += json_stringify(kv.second);
+                            out += "\n</parameter>\n";
+                        }
+                    }
+                    out += "</function>\n</tool_call>\n";
+                }
+                out += "<|im_end|>\n";
+            } else {
+                if (!trunc_think) {
+                    out += "<|im_start|>assistant\n" + trim_ws(content) + "<|im_end|>\n";
+                } else {
+                    std::string c = content;
+                    size_t sp = c.find("<think>");
+                    size_t ep = c.rfind("</think>");
+                    if (sp != std::string::npos && ep != std::string::npos && ep > sp) {
+                        c = "<think></think>" + c.substr(ep + 8);
+                    }
+                    c = trim_ws(c);
+                    out += "<|im_start|>assistant\n" + c + "<|im_end|>\n";
+                }
+            }
+        } else if (m.role == "user" || m.role == "system" || m.role == "developer") {
+            std::string role = (m.role == "developer") ? "system" : m.role;
+            out += "<|im_start|>" + role + "\n" + m.content;
+            if (role == "user" && rel_idx == last_user_idx && medium_effort) {
+                out += "\n\n{reasoning effort: efficient}";
+            }
+            out += "<|im_end|>\n";
+        } else if (m.role == "tool") {
+            bool prev_is_tool = (i > start_idx && msgs[i - 1].role == "tool");
+            bool next_is_tool = (i + 1 < msgs.size() && msgs[i + 1].role == "tool");
+            if (!prev_is_tool) out += "<|im_start|>user\n";
+            out += "<tool_response>\n" + m.content + "\n</tool_response>\n";
+            if (!next_is_tool) out += "<|im_end|>\n";
+        } else {
+            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+        }
+    }
+
+    if (enable_thinking) {
+        out += "<|im_start|>assistant\n<think>\n";
+    } else {
+        out += "<|im_start|>assistant\n<think></think>";
+    }
+    return out;
+}
+
 inline std::string format_chat_prompt(ChatFormat fmt,
                                       const std::vector<ChatMessage>& msgs,
                                       bool enable_thinking,
@@ -2086,6 +2286,9 @@ inline std::string format_chat_prompt(ChatFormat fmt,
     }
     if (fmt == ChatFormat::NEMOCHONK) {
         return format_nemochonk_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, json_schema_str, sys_boundary_byte_out);
+    }
+    if (fmt == ChatFormat::DORY2) {
+        return format_dory2_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, json_schema_str, sys_boundary_byte_out);
     }
     return format_qwen4_prompt(msgs, enable_thinking, tools, tool_choice, tool_choice_name, reasoning_effort, true, sys_boundary_byte_out);
 }

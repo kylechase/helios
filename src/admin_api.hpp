@@ -923,11 +923,11 @@ public:
                 ModelProfile suggested;
                 suggested.id = b.suggested_id;
                 suggested.display_name = b.suggested_id;
-                suggested.runner = (b.arch_hint == "qwen4exp" || b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk") ? "helios" : "command";
+                suggested.runner = (b.arch_hint == "qwen4exp" || b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk" || b.arch_hint == "dory2") ? "helios" : "command";
                 suggested.tier = tier;
                 suggested.exclusive_group = "chat-llm";
                 suggested.estimated_ram_gb = std::max(4.0, std::round((b.total_size_gb + 6.0) * 10.0) / 10.0);
-                suggested.context_length = (b.arch_hint == "qwen4exp") ? 262144 : ((b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk") ? 131072 : 65536);
+                suggested.context_length = (b.arch_hint == "qwen4exp") ? 262144 : ((b.arch_hint == "muse-glimmer" || b.arch_hint == "nemochonk" || b.arch_hint == "dory2") ? 131072 : 65536);
                 suggested.model_path = b.model_path;
                 suggested.ple_path = b.ple_path;
                 suggested.mtp_path = b.mtp_path;
@@ -945,6 +945,10 @@ public:
                     suggested.quant_profile = "q8";
                     suggested.compact_before_load = true;
                     suggested.startup_timeout_s = 300;
+                } else if (b.arch_hint == "dory2") {
+                    suggested.tier = "light";
+                    suggested.estimated_ram_gb = std::max(10.0, std::round((b.total_size_gb + 8.0) * 10.0) / 10.0);
+                    suggested.startup_timeout_s = 120;
                 }
                 if (suggested.runner == "command") {
                     suggested.command = build_llama_server_command(

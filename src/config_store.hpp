@@ -542,6 +542,9 @@ inline std::string detect_gguf_arch_hint(const std::string& path_or_name) {
     if (low.find("nemochonk") != std::string::npos || low.find("mistral-5") != std::string::npos || low.find("mistral5") != std::string::npos) {
         return "nemochonk";
     }
+    if (low.find("dory2") != std::string::npos || low.find("dory-2") != std::string::npos || low.find("dory_2") != std::string::npos) {
+        return "dory2";
+    }
     return "gguf";
 }
 
