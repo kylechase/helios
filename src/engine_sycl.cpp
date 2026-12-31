@@ -6780,6 +6780,26 @@ int main(int argc, char** argv) {
             };
         }
         srv.hub_models_provider = [&]() { return orch.list_advertised_names(); };
+        srv.hub_model_entries_provider = [&]() {
+            std::vector<halo::OpenAIServer::ModelListEntry> out;
+            for (const auto& info : orch.list_advertised_entries()) {
+                halo::OpenAIServer::ModelListEntry e;
+                e.id = info.id;
+                e.backend = "hub";
+                e.kind = info.kind;
+                e.context_window = info.context_window;
+                e.max_tokens = info.max_tokens;
+                e.has_reasoning = true;
+                e.reasoning = info.reasoning;
+                e.reasoning_efforts = info.reasoning_efforts;
+                e.input_modalities = info.input_modalities;
+                e.has_loaded = true;
+                e.loaded = info.loaded;
+                e.state = info.state;
+                out.push_back(std::move(e));
+            }
+            return out;
+        };
         srv.metrics_provider = [&]() { return admin.metrics.render_prometheus(); };
         srv.admin_http_handler = [&](int cfd, const std::string& m, const std::string& p, const std::string& q,
                                      const std::map<std::string, std::string>& hdrs, const std::string& b) {

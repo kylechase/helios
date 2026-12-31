@@ -4225,7 +4225,25 @@ struct NemoChonkHipEngine {
         const auto& tv = g.get(name);
         size_t n = size_t(tv.ne[0]) * size_t(tv.ne[1]) * size_t(tv.ne[2]) * size_t(tv.ne[3]);
         float* d = reinterpret_cast<float*>(gpu_alloc(n * sizeof(float)));
-        HELIOS_NC_HIP_CHECK(hipMemcpy(d, tv.data, n * sizeof(float), hipMemcpyHostToDevice));
+        if (tv.type == GGML_F32) {
+            HELIOS_NC_HIP_CHECK(hipMemcpy(d, tv.data, n * sizeof(float), hipMemcpyHostToDevice));
+        } else if (tv.type == GGML_F16) {
+            std::vector<float> tmp(n);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
+            for (size_t i = 0; i < n; ++i) tmp[i] = fp16_to_fp32_host(src[i]);
+            HELIOS_NC_HIP_CHECK(hipMemcpy(d, tmp.data(), n * sizeof(float), hipMemcpyHostToDevice));
+        } else if (tv.type == GGML_BF16) {
+            std::vector<float> tmp(n);
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u = uint32_t(src[i]) << 16;
+                std::memcpy(&tmp[i], &u, sizeof(float));
+            }
+            HELIOS_NC_HIP_CHECK(hipMemcpy(d, tmp.data(), n * sizeof(float), hipMemcpyHostToDevice));
+        } else {
+            throw std::runtime_error("[helios-nemochonk] upload_f32 unsupported type " +
+                                     std::to_string(tv.type) + " for tensor '" + name + "'");
+        }
         return d;
     }
 
@@ -4233,8 +4251,7 @@ struct NemoChonkHipEngine {
         const auto& tv = g.get(name);
         int K = int(tv.ne[0]), N = int(tv.ne[1]);
         size_t rb = size_t(K) * sizeof(float);
-        void* d = gpu_alloc(size_t(N) * rb);
-        HELIOS_NC_HIP_CHECK(hipMemcpy(d, tv.data, size_t(N) * rb, hipMemcpyHostToDevice));
+        void* d = upload_f32(g, name);
         return WRef{d, GGML_F32, rb, K, N};
     }
 
@@ -4374,6 +4391,10 @@ struct NemoChonkHipEngine {
 
     uint8_t* upload_raw_mxfp4(const GGUFFile& g, const std::string& name, size_t& exp_stride, size_t& row_bytes) {
         const auto& tv = g.get(name);
+        if (tv.type != GGML_MXFP4) {
+            throw std::runtime_error("[helios-nemochonk] Tensor '" + name + "' must be MXFP4 (got ggml_type=" +
+                                     std::to_string(tv.type) + "). Use the MXFP4_MOE / UD-Q4_K_XL quant with the native helios nemochonk engine.");
+        }
         row_bytes = ggml_row_bytes(tv.type, tv.ne[0]);
         exp_stride = row_bytes * size_t(tv.ne[1]);
         size_t total_bytes = exp_stride * size_t(tv.ne[2]);

@@ -80,6 +80,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
   const [hfFilesLoading, setHfFilesLoading] = useState(false);
   const [hfFiles, setHfFiles] = useState<{ path: string; size_bytes: number; size_gb: number; is_mmproj: boolean; url: string }[]>([]);
   const [hfAutoReg, setHfAutoReg] = useState(true);
+  const [hfShowIncompatible, setHfShowIncompatible] = useState(false);
   const [hfToken, setHfToken] = useState('');
   const [pullDisk, setPullDisk] = useState<{ dir: string; total_gb: number; free_gb: number; available_gb: number } | null>(null);
   const [pullJobs, setPullJobs] = useState<Awaited<ReturnType<typeof heliosApi.getPullJobs>>['jobs']>([]);
@@ -1287,6 +1288,7 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
                   [
                     ['Muse Glimmer 1.5', 'unsloth/Muse-Glimmer-1.5-30B-GGUF'],
                     ['Mistral 5 Nano', 'unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF'],
+                    ['Mistral 5 Nano Uncensored', 'AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF'],
                   ] as const
                 ).map(([label, repo]) => (
                   <button
@@ -1369,54 +1371,129 @@ export const Registry: React.FC<RegistryProps> = ({ hubMode, onConfigSaved }) =>
             </div>
 
             <div className="lg:col-span-7 h-panel p-3 space-y-2 max-h-[420px] overflow-y-auto">
-              <div className="flex items-center justify-between px-1">
-                <span className="text-[12px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
-                  {hfSelectedRepo ? `GGUF files in ${hfSelectedRepo}` : 'GGUF files'}
-                </span>
-                {hfFilesLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent)' }} />}
-              </div>
-              {hfFiles.length === 0 && !hfFilesLoading ? (
-                <div className="py-12 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
-                  Select a repository on the left to inspect available GGUF quants and sizes.
-                </div>
-              ) : (
-                hfFiles.map((f) => (
-                  <div
-                    key={f.path}
-                    className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12.5px]"
-                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono truncate">{f.path}</div>
-                      <div className="flex items-center gap-2 text-[12px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
-                        <span>{f.size_gb.toFixed(2)} GiB</span>
-                        {f.is_mmproj && (
-                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
-                            vision mmproj
-                          </span>
+              {(() => {
+                const detectArch = (s: string) => {
+                  const l = s.toLowerCase();
+                  if (l.includes('qwen4') || l.includes('qwen3.8') || l.includes('qwen38')) return 'qwen4exp';
+                  if (l.includes('glimmer') || l.includes('muse-glimmer') || l.includes('muse_glimmer')) return 'muse-glimmer';
+                  if (l.includes('nemochonk') || l.includes('mistral-5') || l.includes('mistral5')) return 'nemochonk';
+                  if (l.includes('dory2') || l.includes('dory-2') || l.includes('dory_2')) return 'dory2';
+                  return 'gguf';
+                };
+                const classify = (repoId: string, f: { path: string; is_mmproj?: boolean }) => {
+                  const low = f.path.toLowerCase();
+                  const isSidecar = Boolean(f.is_mmproj) || low.includes('mmproj') || low.includes('dflash') || low.includes('mtp') || low.includes('engram');
+                  if (isSidecar) return { recommended: false, incompatible: false, note: '' };
+                  const arch = detectArch(`${repoId}/${f.path}`);
+                  if (arch === 'nemochonk') {
+                    if (low.includes('mxfp4') || low.includes('ud-q4_k_xl')) {
+                      return { recommended: true, incompatible: false, note: 'Ideal · native MXFP4' };
+                    }
+                    return { recommended: false, incompatible: true, note: 'Incompatible · requires MXFP4 experts' };
+                  }
+                  if (arch === 'qwen4exp' || arch === 'muse-glimmer') {
+                    if (low.includes('ud-q4_k_xl')) {
+                      return { recommended: true, incompatible: false, note: 'Ideal · native q4' };
+                    }
+                  }
+                  if (arch === 'dory2') {
+                    if (low.includes('q8_0')) {
+                      return { recommended: true, incompatible: false, note: 'Ideal · lossless Q8_0' };
+                    }
+                  }
+                  return { recommended: false, incompatible: false, note: '' };
+                };
+
+                const annotated = hfFiles.map((f) => ({ f, meta: classify(hfSelectedRepo, f) }));
+                const incompatibleCount = annotated.filter((x) => x.meta.incompatible).length;
+                const visible = annotated
+                  .filter((x) => hfShowIncompatible || !x.meta.incompatible)
+                  .sort((a, b) => Number(b.meta.recommended) - Number(a.meta.recommended) || Number(a.meta.incompatible) - Number(b.meta.incompatible));
+
+                return (
+                  <>
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span className="text-[12px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                        {hfSelectedRepo ? `GGUF files in ${hfSelectedRepo}` : 'GGUF files'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {incompatibleCount > 0 && (
+                          <label className="flex items-center gap-1.5 text-[11.5px] cursor-pointer" style={{ color: 'var(--ink-muted)' }}>
+                            <input
+                              type="checkbox"
+                              checked={hfShowIncompatible}
+                              onChange={(e) => setHfShowIncompatible(e.target.checked)}
+                            />
+                            Show incompatible ({incompatibleCount})
+                          </label>
                         )}
-                        {f.path.toLowerCase().includes('dflash') && (
-                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
-                            dflash drafter
-                          </span>
-                        )}
-                        {f.path.toLowerCase().includes('mtp') && (
-                          <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
-                            mtp drafter
-                          </span>
-                        )}
+                        {hfFilesLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" style={{ color: 'var(--accent)' }} />}
                       </div>
                     </div>
-                    <button
-                      onClick={() => void handleStartPull(hfSelectedRepo, f)}
-                      className="h-btn h-btn-primary px-3 py-1 text-[12px] shrink-0"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Pull
-                    </button>
-                  </div>
-                ))
-              )}
+                    {hfFiles.length === 0 && !hfFilesLoading ? (
+                      <div className="py-12 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                        Select a repository on the left to inspect available GGUF quants and sizes.
+                      </div>
+                    ) : visible.length === 0 ? (
+                      <div className="py-10 text-center text-[12.5px]" style={{ color: 'var(--ink-muted)' }}>
+                        All {incompatibleCount} GGUF file(s) in this repo are incompatible with the native engine.
+                      </div>
+                    ) : (
+                      visible.map(({ f, meta }) => (
+                        <div
+                          key={f.path}
+                          className="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[12.5px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: meta.recommended ? 'var(--accent)' : 'var(--border-subtle)',
+                            opacity: meta.incompatible ? 0.65 : 1,
+                          }}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono truncate">{f.path}</div>
+                            <div className="flex flex-wrap items-center gap-2 text-[12px] font-mono mt-0.5" style={{ color: 'var(--ink-muted)' }}>
+                              <span>{f.size_gb.toFixed(2)} GiB</span>
+                              {meta.recommended && (
+                                <span className="rounded px-1.5 py-0.2 font-semibold" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
+                                  ★ {meta.note}
+                                </span>
+                              )}
+                              {meta.incompatible && (
+                                <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--err)' }}>
+                                  {meta.note}
+                                </span>
+                              )}
+                              {f.is_mmproj && (
+                                <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
+                                  vision mmproj
+                                </span>
+                              )}
+                              {f.path.toLowerCase().includes('dflash') && (
+                                <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
+                                  dflash drafter
+                                </span>
+                              )}
+                              {f.path.toLowerCase().includes('mtp') && (
+                                <span className="rounded px-1.5 py-0.2" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--ok)' }}>
+                                  mtp drafter
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => void handleStartPull(hfSelectedRepo, f)}
+                            disabled={meta.incompatible}
+                            className="h-btn h-btn-primary px-3 py-1 text-[12px] shrink-0 disabled:opacity-40"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Pull
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </>
+                );
+              })()}
             </div>
           </div>
 

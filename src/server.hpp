@@ -2330,7 +2330,23 @@ struct OpenAIServer {
                        const std::map<std::string, std::string>&, const std::string&)> hub_proxy_handler;
     std::function<bool(int, const std::string&, const std::string&,
                        const std::map<std::string, std::string>&)> ui_asset_handler;
-    std::function<std::vector<std::string>()> hub_models_provider;
+    struct ModelListEntry {
+        std::string              id;
+        std::string              backend;           // "hub" | "gpu" | "npu"
+        std::string              kind = "chat";     // "chat" | "classifier" | "image" | "embedding" | "rerank" | "asr" | "tts" | "diarize" | "ocr"
+        int                      context_window = 0;
+        int                      max_tokens = 0;
+        bool                     has_reasoning = false;
+        bool                     reasoning = false;
+        std::vector<std::string> reasoning_efforts;
+        std::vector<std::string> input_modalities;
+        bool                     has_loaded = false;
+        bool                     loaded = false;
+        std::string              state;
+    };
+
+    std::function<std::vector<std::string>()>    hub_models_provider;
+    std::function<std::vector<ModelListEntry>()> hub_model_entries_provider;
 
     // HTTP transport hardening & keep-alive limits
     int    max_connections          = 128;
@@ -3223,65 +3239,131 @@ struct OpenAIServer {
             send_json(fd, 200, body_l, want_ka, req_id_hdr);
             return want_ka;
         }
-        if (path == "/v1/models") {
-            std::ostringstream j;
-            j << "{\"object\":\"list\",\"data\":[";
-            bool first_m = true;
-            std::vector<std::string> emitted_ids;
-            auto emit_model = [&](const std::string& id, const char* backend) {
-                if (id.empty() || id == "none") return;
-                for (const auto& ex : emitted_ids) if (ex == id) return;
-                emitted_ids.push_back(id);
-                if (!first_m) j << ",";
-                j << "{\"id\":\"" << json_escape(id)
-                  << "\",\"object\":\"model\",\"backend\":\"" << backend << "\"}";
-                first_m = false;
+        if (path == "/v1/models" || (method == "GET" && path.rfind("/v1/models/", 0) == 0 && path.size() > 11)) {
+            auto fill_npu_meta = [](ModelListEntry& e) {
+                e.backend = "npu";
+                if (e.id == "qwen3-embedding-0.6b") {
+                    e.kind = "embedding"; e.context_window = 32768; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"text"};
+                } else if (e.id == "qwen3-reranker-0.6b") {
+                    e.kind = "rerank"; e.context_window = 32768; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"text"};
+                } else if (e.id == "decider-0.8b") {
+                    e.kind = "classifier"; e.context_window = 32768; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"text"};
+                } else if (e.id == "qwen3.5-2b") {
+                    e.kind = "chat"; e.context_window = 32768; e.has_reasoning = true; e.reasoning = true;
+                    e.reasoning_efforts = {"off", "low", "high", "xhigh"}; e.input_modalities = {"text"};
+                } else if (e.id == "cohere-transcribe-2-nano" || e.id == "qwen3-asr-1.7b" || e.id == "qwen3-asr-0.6b") {
+                    e.kind = "asr"; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"audio"};
+                } else if (e.id == "ecapa-tdnn-diarize") {
+                    e.kind = "diarize"; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"audio"};
+                } else if (e.id == "qwen3-tts") {
+                    e.kind = "tts"; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"text"};
+                } else if (e.id == "flux2-klein-4b") {
+                    e.kind = "image"; e.has_reasoning = true; e.reasoning = false; e.input_modalities = {"text"};
+                } else {
+                    e.kind = "chat"; e.input_modalities = {"text"};
+                }
             };
-            if (hub_models_provider) {
+            auto append_entry_json = [&](std::ostringstream& o, const ModelListEntry& e, bool include_owned_by) {
+                o << "{\"id\":\"" << json_escape(e.id)
+                  << "\",\"object\":\"model\"";
+                if (include_owned_by) o << ",\"owned_by\":\"helios\"";
+                o << ",\"backend\":\"" << json_escape(e.backend) << "\""
+                  << ",\"kind\":\"" << json_escape(e.kind.empty() ? "chat" : e.kind) << "\"";
+                if (e.context_window > 0) o << ",\"context_window\":" << e.context_window;
+                if (e.max_tokens > 0) o << ",\"max_tokens\":" << e.max_tokens;
+                if (e.has_reasoning) o << ",\"reasoning\":" << (e.reasoning ? "true" : "false");
+                if (!e.reasoning_efforts.empty()) {
+                    o << ",\"reasoning_effort\":[";
+                    for (size_t ri = 0; ri < e.reasoning_efforts.size(); ++ri) {
+                        if (ri) o << ",";
+                        o << "\"" << json_escape(e.reasoning_efforts[ri]) << "\"";
+                    }
+                    o << "]";
+                }
+                if (!e.input_modalities.empty()) {
+                    o << ",\"input_modalities\":[";
+                    for (size_t mi = 0; mi < e.input_modalities.size(); ++mi) {
+                        if (mi) o << ",";
+                        o << "\"" << json_escape(e.input_modalities[mi]) << "\"";
+                    }
+                    o << "]";
+                }
+                if (e.has_loaded) {
+                    o << ",\"loaded\":" << (e.loaded ? "true" : "false");
+                    if (!e.state.empty()) o << ",\"state\":\"" << json_escape(e.state) << "\"";
+                }
+                o << "}";
+            };
+
+            std::vector<ModelListEntry> entries;
+            std::vector<std::string> emitted_ids;
+            auto push_entry = [&](ModelListEntry e) {
+                if (e.id.empty() || e.id == "none") return;
+                for (const auto& ex : emitted_ids) if (ex == e.id) return;
+                emitted_ids.push_back(e.id);
+                entries.push_back(std::move(e));
+            };
+            if (hub_model_entries_provider) {
+                for (auto e : hub_model_entries_provider()) {
+                    if (e.backend.empty()) e.backend = "hub";
+                    push_entry(std::move(e));
+                }
+            } else if (hub_models_provider) {
                 for (const auto& hid : hub_models_provider()) {
-                    emit_model(hid, "hub");
+                    ModelListEntry e; e.id = hid; e.backend = "hub"; e.kind = "chat"; e.input_modalities = {"text"};
+                    push_entry(std::move(e));
                 }
             }
-            emit_model(model_name, "gpu");
-            if (mirage_enabled) emit_model("cactus-mirage-51m", "gpu");
+            if (!model_name.empty() && model_name != "none") {
+                ModelListEntry e;
+                e.id = model_name; e.backend = "gpu"; e.kind = "chat";
+                e.has_reasoning = true; e.reasoning = true;
+                e.reasoning_efforts = {"off", "low", "high", "xhigh"};
+                e.input_modalities = {"text"};
+                e.has_loaded = true; e.loaded = true; e.state = "ready";
+                push_entry(std::move(e));
+            }
+            if (mirage_enabled) {
+                ModelListEntry e;
+                e.id = "cactus-mirage-51m"; e.backend = "gpu"; e.kind = "ocr";
+                e.has_reasoning = true; e.reasoning = false;
+                e.input_modalities = {"image"};
+                e.has_loaded = true; e.loaded = true; e.state = "ready";
+                push_entry(std::move(e));
+            }
             if (npu_sup) {
-                for (const auto& nid : npu_sup->configured_models) emit_model(nid, "npu");
+                for (const auto& nid : npu_sup->configured_models) {
+                    ModelListEntry e; e.id = nid; fill_npu_meta(e);
+                    push_entry(std::move(e));
+                }
             } else if (npu) {
-                for (const auto& nid : npu->model_ids()) emit_model(nid, "npu");
-            }
-            j << "]}";
-            send_json(fd, 200, j.str(), want_ka, req_id_hdr);
-            return want_ka;
-        }
-        // GET /v1/models/{id} single-model lookup
-        if (method == "GET" && path.rfind("/v1/models/", 0) == 0 && path.size() > 11) {
-            std::string target = path.substr(11);
-            std::string found_backend;
-            if (hub_models_provider) {
-                for (const auto& hid : hub_models_provider()) {
-                    if (hid == target) { found_backend = "hub"; break; }
+                for (const auto& nid : npu->model_ids()) {
+                    ModelListEntry e; e.id = nid; fill_npu_meta(e);
+                    push_entry(std::move(e));
                 }
             }
-            if (found_backend.empty() && !model_name.empty() && model_name != "none" && model_name == target) {
-                found_backend = "gpu";
-            }
-            if (found_backend.empty() && mirage_enabled && target == "cactus-mirage-51m") {
-                found_backend = "gpu";
-            }
-            if (found_backend.empty()) {
-                if (npu_sup) {
-                    for (const auto& nid : npu_sup->configured_models) if (nid == target) { found_backend = "npu"; break; }
-                } else if (npu) {
-                    for (const auto& nid : npu->model_ids()) if (nid == target) { found_backend = "npu"; break; }
+
+            if (path == "/v1/models") {
+                std::ostringstream j;
+                j << "{\"object\":\"list\",\"data\":[";
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    if (i) j << ",";
+                    append_entry_json(j, entries[i], false);
                 }
-            }
-            if (found_backend.empty()) {
-                send_json(fd, 404, "{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(target) + "' not found\"}}", want_ka, req_id_hdr);
+                j << "]}";
+                send_json(fd, 200, j.str(), want_ka, req_id_hdr);
                 return want_ka;
             }
-            send_json(fd, 200,
-                      "{\"id\":\"" + json_escape(target) + "\",\"object\":\"model\",\"owned_by\":\"helios\",\"backend\":\"" + found_backend + "\"}",
-                      want_ka, req_id_hdr);
+            std::string target = path.substr(11);
+            for (const auto& e : entries) {
+                if (e.id == target) {
+                    std::ostringstream j;
+                    append_entry_json(j, e, true);
+                    send_json(fd, 200, j.str(), want_ka, req_id_hdr);
+                    return want_ka;
+                }
+            }
+            send_json(fd, 404, "{\"error\":{\"type\":\"model_not_found\",\"message\":\"Model '" + json_escape(target) + "' not found\"}}", want_ka, req_id_hdr);
             return want_ka;
         }
         // GET / DELETE / POST cancel on stateful /v1/responses/{id}

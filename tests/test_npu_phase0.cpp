@@ -4933,6 +4933,24 @@ static void test_muse_glimmer_and_mistral5_nano_scanner_and_puller() {
     auto np = halo::ModelPullManager::build_profile_for_pull(nj);
     assert(np.runner == "helios" && np.cap_vision && np.compact_before_load && np.tier == "heavy");
     assert(!np.mtp_path.empty() && !np.mmproj_path.empty());
+    assert(np.aliases.size() == 2 && np.aliases[0] == "mistral-5-nano" && np.aliases[1] == "nemochonk-nano");
+
+    // 4. Mistral 5 Nano Uncensored (abliterated NemoChonk variant): distinct aliases, native helios runner
+    assert(halo::detect_gguf_arch_hint("AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF") == "nemochonk");
+    assert(halo::ModelPullManager::is_sidecar_gguf("NemoChonk-Nano-95B-A7B-Uncensored-MXFP4_MOE-00002-of-00002.gguf"));
+    assert(!halo::ModelPullManager::is_sidecar_gguf("NemoChonk-Nano-95B-A7B-Uncensored-MXFP4_MOE-00001-of-00002.gguf"));
+    std::string nudir = dir + "/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF";
+    write_text(nudir + "/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf", "nu-1");
+    write_text(nudir + "/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", "mmproj-nu");
+    halo::PullJob nuj;
+    nuj.repo_id = "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF";
+    nuj.filename = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf";
+    nuj.dest_path = nudir + "/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-Uncensored-MXFP4_MOE-00001-of-00002.gguf";
+    nuj.total_bytes = 53ULL * 1024ULL * 1024ULL * 1024ULL;
+    auto nup = halo::ModelPullManager::build_profile_for_pull(nuj);
+    assert(nup.runner == "helios" && nup.compact_before_load && nup.tier == "heavy" && nup.context_length == 131072);
+    assert(nup.quant_profile == "q4" && nup.cap_vision && !nup.mmproj_path.empty());
+    assert(nup.aliases.size() == 2 && nup.aliases[0] == "mistral-5-nano-uncensored" && nup.aliases[1] == "nemochonk-nano-uncensored");
 
     fs::remove_all(dir);
     fprintf(stderr, "[PASS] test_muse_glimmer_and_mistral5_nano_scanner_and_puller (Muse Glimmer 1.5 + Mistral 5 Nano/NemoChonk native helios auto-pairing)\n");
