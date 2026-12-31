@@ -338,6 +338,89 @@ public:
         return {};
     }
 
+    struct AdvertisedModelInfo {
+        std::string              id;
+        std::string              kind;              // "chat" | "classifier" | "image" | "embedding" | "rerank" | "asr" | "tts" | "diarize" | "ocr"
+        int                      context_window = 0;
+        int                      max_tokens = 0;
+        bool                     reasoning = false;
+        std::vector<std::string> reasoning_efforts;
+        std::vector<std::string> input_modalities;
+        bool                     loaded = false;
+        std::string              state;
+    };
+
+    static std::string infer_profile_kind(const ModelProfile& m) {
+        if (m.cap_image_gen) return "image";
+        if (m.cap_embed) return "embedding";
+        if (m.cap_audio) {
+            std::string low = m.id + " " + m.display_name + " " + m.description;
+            for (char& c : low) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (low.find("tts") != std::string::npos || low.find("speech") != std::string::npos) return "tts";
+            if (low.find("diarize") != std::string::npos) return "diarize";
+            return "asr";
+        }
+        return "chat";
+    }
+
+    std::vector<AdvertisedModelInfo> list_advertised_entries() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<AdvertisedModelInfo> out;
+        std::set<std::string> seen;
+        auto fill_from_profile = [&](AdvertisedModelInfo& info, const ModelProfile& m) {
+            info.kind = infer_profile_kind(m);
+            info.context_window = m.context_length;
+            info.reasoning = m.cap_reasoning;
+            if (m.cap_reasoning && info.kind == "chat") {
+                info.reasoning_efforts = {"off", "low", "high", "xhigh"};
+            }
+            if (info.kind == "asr" || info.kind == "diarize") {
+                info.input_modalities = {"audio"};
+            } else if (m.cap_vision) {
+                info.input_modalities = {"text", "image"};
+            } else {
+                info.input_modalities = {"text"};
+            }
+            auto it = slots_.find(m.id);
+            if (it != slots_.end() && it->second) {
+                info.loaded = (it->second->state == ModelRunState::READY);
+                info.state = model_state_str(it->second->state);
+            } else {
+                info.loaded = false;
+                info.state = "unloaded";
+            }
+        };
+        auto push_info = [&](AdvertisedModelInfo info) {
+            if (info.id.empty() || !seen.insert(info.id).second) return;
+            out.push_back(std::move(info));
+        };
+        for (const auto& m : config_.models) {
+            AdvertisedModelInfo base;
+            fill_from_profile(base, m);
+            AdvertisedModelInfo primary = base;
+            primary.id = m.id;
+            push_info(std::move(primary));
+            for (const auto& a : m.aliases) {
+                AdvertisedModelInfo alias_info = base;
+                alias_info.id = a;
+                push_info(std::move(alias_info));
+            }
+        }
+        for (const auto& r : config_.routes) {
+            AdvertisedModelInfo ri;
+            ri.id = r.name;
+            ri.kind = "chat";
+            ri.input_modalities = {"text"};
+            if (!r.targets.empty()) {
+                for (const auto& m : config_.models) {
+                    if (m.id == r.targets[0]) { fill_from_profile(ri, m); break; }
+                }
+            }
+            push_info(std::move(ri));
+        }
+        return out;
+    }
+
     std::vector<std::string> list_advertised_names() const {
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<std::string> out;

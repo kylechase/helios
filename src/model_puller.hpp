@@ -381,7 +381,13 @@ public:
             search_dirs.push_back(fp.parent_path());
             if (!fp.parent_path().parent_path().empty()) {
                 std::string par = fp.parent_path().filename().string();
-                if (par.rfind("UD-", 0) == 0 || par.rfind("Q", 0) == 0) {
+                std::string lpar = par;
+                for (char& c : lpar) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (par.rfind("UD-", 0) == 0 || par.rfind("Q", 0) == 0 ||
+                    lpar.find("mxfp4") != std::string::npos || lpar.find("q4_") != std::string::npos ||
+                    lpar.find("q3_") != std::string::npos || lpar.find("q5_") != std::string::npos ||
+                    lpar.find("q6_") != std::string::npos || lpar.find("q8_") != std::string::npos ||
+                    lpar.find("iq") != std::string::npos) {
                     search_dirs.push_back(fp.parent_path().parent_path());
                 }
             }
@@ -425,7 +431,13 @@ public:
             p.estimated_ram_gb = std::max(58.0, std::round((sz_gb + 12.0) * 10.0) / 10.0);
             p.compact_before_load = true;
             p.startup_timeout_s = 300;
-            p.aliases = {"mistral-5-nano", "nemochonk-nano"};
+            std::string low_name = j.repo_id + "/" + j.filename;
+            for (char& c : low_name) c = char(std::tolower(static_cast<unsigned char>(c)));
+            if (low_name.find("uncensored") != std::string::npos || low_name.find("abliterated") != std::string::npos) {
+                p.aliases = {"mistral-5-nano-uncensored", "nemochonk-nano-uncensored"};
+            } else {
+                p.aliases = {"mistral-5-nano", "nemochonk-nano"};
+            }
         } else if (arch == "dory2") {
             p.tier = "light";
             p.estimated_ram_gb = std::max(10.0, std::round((sz_gb + 8.0) * 10.0) / 10.0);
@@ -436,7 +448,7 @@ public:
         if (arch == "qwen4exp" || arch == "muse-glimmer" || arch == "nemochonk" || arch == "dory2") {
             p.runner = "helios";
             if (arch == "muse-glimmer" && !dflash_path.empty()) p.dflash_dir = dflash_path;
-            if (arch == "nemochonk") p.quant_profile = "q8";
+            if (arch == "nemochonk") p.quant_profile = "q4";
         } else {
             p.runner = "command";
             p.command = build_llama_server_command(j.dest_path, arch, mmproj_path, dflash_path, mtp_path, p.context_length);

@@ -1054,7 +1054,7 @@ struct NpuManager {
             oss << "\"" << esc(q.id) << "\":{";
             if (q.type == "noul" || q.type == "bool") {
                 float p_yes = (probs[rm.row_start].size() >= 2) ? probs[rm.row_start][1] : 0.0f;
-                oss << "\"noul\":" << p_yes << ",\"value\":" << (p_yes >= 0.5f ? "true" : "false");
+                oss << "\"type\":\"noul\",\"noul\":" << p_yes << ",\"value\":" << (p_yes >= 0.5f ? "true" : "false");
             } else if (rm.isolated_score) {
                 std::vector<float> py(rm.row_cnt);
                 float tot = 0.0f;
@@ -1064,12 +1064,15 @@ struct NpuManager {
                 }
                 if (tot < 1e-9f) tot = 1e-9f;
                 float expected = 0.0f;
+                float max_py = 0.0f;
                 for (size_t j = 0; j < rm.row_cnt; ++j) {
                     py[j] /= tot;
                     expected += float(j) * py[j];
+                    if (py[j] > max_py) max_py = py[j];
                 }
                 float norm_score = (rm.row_cnt > 1) ? (expected / float(rm.row_cnt - 1)) : expected;
-                oss << "\"score\":" << norm_score << ",\"expected_level\":" << expected << ",\"probabilities\":{";
+                oss << "\"type\":\"score\",\"score\":" << norm_score << ",\"confidence\":" << max_py
+                    << ",\"expected_level\":" << expected << ",\"probabilities\":{";
                 for (size_t j = 0; j < rm.row_cnt; ++j) {
                     if (j) oss << ",";
                     std::string nm = (j < q.names.size()) ? q.names[j] : std::to_string(j);
@@ -1081,7 +1084,7 @@ struct NpuManager {
                 size_t best = 0;
                 for (size_t j = 1; j < pr.size(); ++j) if (pr[j] > pr[best]) best = j;
                 std::string best_nm = (best < q.names.size()) ? q.names[best] : std::to_string(best);
-                oss << "\"choice\":\"" << esc(best_nm) << "\",\"confidence\":" << (pr.empty() ? 0.0f : pr[best])
+                oss << "\"type\":\"choice\",\"choice\":\"" << esc(best_nm) << "\",\"confidence\":" << (pr.empty() ? 0.0f : pr[best])
                     << ",\"probabilities\":{";
                 for (size_t j = 0; j < pr.size(); ++j) {
                     if (j) oss << ",";
